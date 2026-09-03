@@ -18,9 +18,12 @@ exactly what the words say.
 
 ## Voiceover (TTS)
 
-The agent picks a voice engine in a fixed order. HeyGen Starfish goes first if
-your HeyGen account is configured. ElevenLabs is next if that key is set.
-Otherwise the local Kokoro model runs, and it needs no API key.
+The agent picks a voice engine in a fixed order. **Voxtral** (Mistral) goes first
+if `$MISTRAL_API_KEY` is set — it auto-selects a voice from its 30-voice catalog
+based on the video's `language` and an optional `tone` hint, so a French video
+gets a French voice and a confident read gets the confident variant. HeyGen
+Starfish is next if your HeyGen account is configured. ElevenLabs follows if that
+key is set. Otherwise the local Kokoro model runs, and it needs no API key.
 
 Describe the content and let the agent pick a fitting voice. Or name the voice,
 tone, and speed yourself:
@@ -28,6 +31,10 @@ tone, and speed yourself:
 > Generate narration for this script with a professional female voice.
 
 > Add TTS voiceover, British male voice, at 1.1× speed.
+
+Set `language: fr` (or `en`, `en_gb`) in your storyboard frontmatter and the
+Voxtral engine picks the right voice automatically — no `--voice` flag needed.
+Add a `tone:` hint (`confident`, `cheerful`, `tense`, …) for an emotional variant.
 
 The [Vocabulary](/prompting/vocabulary#text-to-speech-voices) table maps content
 types to Kokoro voices. `af_heart` and `af_nova` suit a product demo. `am_adam`

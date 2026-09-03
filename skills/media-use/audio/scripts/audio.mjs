@@ -42,7 +42,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { heygenAuthHeaders, heygenCredential, loadEnvFromDir } from "./lib/heygen.mjs";
+import { loadEnvFromDir } from "./lib/heygen.mjs";
 import {
   ffprobeDuration,
   pickProvider,
@@ -109,10 +109,8 @@ const lines = Array.isArray(request.lines) ? request.lines : [];
 const lang = langOverride || request.lang || "en";
 const speed = Number(speedOverride ?? request.speed ?? 1.0) || 1.0;
 
-// ── env + HeyGen availability (the single switch) ─────────────────────────────
+// ── env (TTS still uses HeyGen as one provider in the chain) ───────────────────
 loadEnvFromDir(hyperframesDir);
-const heygenOK = heygenCredential() !== null;
-const headers = heygenOK ? heygenAuthHeaders() : null;
 
 // ── merge base: preserve sections not selected by --only ──────────────────────
 const prev = existsSync(outPath) ? JSON.parse(readFileSync(outPath, "utf8")) : {};
@@ -134,6 +132,7 @@ if (only.has("tts") && lines.length) {
     provider: ttsProvider,
     userVoice: voiceOverride || request.voice,
     lang,
+    tone: request.tone,
   });
   console.error(`· tts: ${ttsProvider} · voice ${voiceId} · ${lines.length} line(s)`);
   const synthLine = async (line) => {
@@ -193,24 +192,18 @@ if (only.has("bgm")) {
   // Mode resolution. An EXPLICIT mode (flag or request.bgm.mode) is strict:
   // "retrieve" means retrieve-or-nothing — it never silently starts a detached
   // generate (a caller with no wait-bgm step, e.g. product-launch, must not get
-  // a pending job it can't await). Only the UNSET/auto default picks generate
-  // when HeyGen is absent.
+  // a pending job it can't await). Only the UNSET/auto default picks retrieve
+  // (free sources: Pixabay, FreeSound, Incompetech).
   const explicitMode = bgmModeOverride || request.bgm?.mode || null;
-  let mode = noBgm ? "none" : explicitMode || (heygenOK ? "retrieve" : "generate");
-  if (mode === "retrieve" && !heygenOK) {
-    anomalies.push(
-      "bgm: retrieve requires a HeyGen credential — skipped (no generate fallback for an explicit retrieve)",
-    );
-    mode = "none";
-  }
+  let mode = noBgm ? "none" : explicitMode || "retrieve";
 
   if (mode === "none") {
     console.error(`· bgm: disabled`);
   } else if (mode === "retrieve") {
     try {
-      bgm = await retrieveBgm({ query: request.bgm?.query, headers, hyperframesDir, hasVoice });
+      bgm = await retrieveBgm({ query: request.bgm?.query, hyperframesDir, hasVoice });
       if (bgm) {
-        bgmFields.bgm_provider = "heygen";
+        bgmFields.bgm_provider = "free";
         bgmFields.bgm_mode = "retrieve";
         console.error(`  bgm: ${bgm.path} (retrieve "${bgm.query}")`);
       } else {
@@ -260,11 +253,13 @@ if (only.has("sfx")) {
       .map((name) => ({ id: String(l.id), name: String(name).trim() }))
       .filter((c) => c.name),
   );
-  const res = await resolveSfx({ cues, heygenOK, headers, hyperframesDir, sfxLibDir });
+  const res = await resolveSfx({ cues, hyperframesDir, sfxLibDir });
   sfx = res.sfx;
   anomalies.push(...res.anomalies);
+  const freeCount = sfx.filter((s) => s.source === "free").length;
+  const localCount = sfx.filter((s) => s.source === "local").length;
   console.error(
-    `· sfx: ${sfx.length} cue(s) resolved (${heygenOK ? "heygen retrieval" : "bundled library"})`,
+    `· sfx: ${sfx.length} cue(s) resolved (free: ${freeCount}, bundled: ${localCount})`,
   );
 }
 
@@ -282,7 +277,7 @@ mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, JSON.stringify(meta, null, 2));
 
 console.log(`✓ audio engine → ${outPath}`);
-console.log(`  heygen: ${heygenOK ? "yes" : "no"}  ·  ran: ${[...only].join(",")}`);
+console.log(`  tts: ${ttsProvider}  ·  ran: ${[...only].join(",")}`);
 console.log(
   `  voices: ${voices.length}  ·  bgm: ${bgm ? `${bgmFields.bgm_provider}${bgmFields.bgm_pending ? " (pending)" : ""}` : "none"}  ·  sfx: ${sfx.length}`,
 );

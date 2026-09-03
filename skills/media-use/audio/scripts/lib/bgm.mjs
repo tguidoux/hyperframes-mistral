@@ -1,9 +1,10 @@
-// bgm.mjs — background music for the media audio engine. Two routes, gated the
-// same way as TTS/SFX:
+// bgm.mjs — background music for the media audio engine. Two routes:
 //
-//   retrieve (default when HeyGen is configured) — search HeyGen's music library
-//        by mood, download the top track. Synchronous. assets/bgm/track.mp3.
-//   generate (the alternative; the automatic choice when HeyGen is absent) —
+//   retrieve (default) — search free / CC-licensed music catalogs (Pixabay,
+//        FreeSound, Incompetech) by mood, download the top track. Synchronous.
+//        assets/bgm/track.mp3. No API key required (but Pixabay/FreeSound API
+//        keys improve results if set via $PIXABAY_API_KEY / $FREESOUND_API_KEY).
+//   generate (the alternative; the automatic choice when retrieval fails) —
 //        Lyria (cloud, $GEMINI_API_KEY/$GOOGLE_API_KEY + google-genai) preferred,
 //        else local MusicGen (facebook/musicgen-small via transformers). Spawned
 //        DETACHED so the engine can return while audio renders; the caller marks
@@ -14,7 +15,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, openSync, closeSync } from "node:fs";
 import { join } from "node:path";
-import { downloadTo, searchSounds } from "./heygen.mjs";
+import { downloadTo, searchFreeMedia } from "./free-media.mjs";
 import { pythonInvocation } from "./python.mjs";
 
 const r3 = (x) => Number(x.toFixed(3));
@@ -48,10 +49,10 @@ function pipInstall(deps) {
   return spawnSync(cmd, args, { stdio: "ignore" }).status === 0;
 }
 
-// ── retrieval (HeyGen music library) ──────────────────────────────────────────
-export async function retrieveBgm({ query, headers, hyperframesDir, hasVoice }) {
+// ── retrieval (free / CC-licensed music catalogs) ──────────────────────────────
+export async function retrieveBgm({ query, hyperframesDir, hasVoice }) {
   const q = query || "calm cinematic underscore";
-  const results = await searchSounds(q, "music", headers, { limit: 5 });
+  const results = await searchFreeMedia(q, "music", { limit: 5 });
   if (!results.length) return null;
   const top = results[0];
   const rel = "assets/bgm/track.mp3";

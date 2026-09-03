@@ -131,10 +131,21 @@ function runGenerate(argv) {
   const userVoice = flag(argv, "voice", null);
   const provider = flag(argv, "provider", process.env.HF_TTS_PROVIDER || "auto");
   const speed = Number(flag(argv, "speed", "1.0")) || 1.0;
+  const langOverride = flag(argv, "lang", null);
+  const toneOverride = flag(argv, "tone", null);
 
   if (!existsSync(storyboardPath)) die(`STORYBOARD.md not found at ${storyboardPath}`);
   const manifest = parseStoryboard(readFileSync(storyboardPath, "utf8"));
   const g = manifest.globals;
+
+  // Language: --lang flag → storyboard `language:` → BRIEF.md `language:` → "en".
+  // The storyboard parser puts unknown frontmatter keys in `g.extra`, so
+  // `language` lives at `g.extra.language` when present.
+  const lang = langOverride || g.extra?.language || "en";
+
+  // Tone: --tone flag → storyboard `tone:` → brief `tone:` → undefined (neutral).
+  // Maps to the closest Voxtral emotional variant (e.g. "tense" → "frustrated").
+  const tone = toneOverride || g.extra?.tone || undefined;
 
   const lines = existsSync(scriptPath)
     ? parseScript(readFileSync(scriptPath, "utf8")).map((l) => ({
@@ -166,11 +177,13 @@ function runGenerate(argv) {
   const request = {
     provider,
     speed,
+    lang,
     lines,
     bgm: bgmOff
       ? { mode: "none" }
       : { mode: "retrieve", query, blob: g.message || "", arc: g.arc || "" },
   };
+  if (tone) request.tone = tone;
   if (userVoice) request.voice = userVoice;
 
   const neutral = neutralPath(outPath);

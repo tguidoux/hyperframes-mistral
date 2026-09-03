@@ -1,13 +1,17 @@
 // tts.mjs — multi-provider TTS for the media audio engine. The provider chain,
 // auto-detected from env, is the one documented in ../SKILL.md:
 //
-//   1. HeyGen (Starfish)  — $HEYGEN_API_KEY / $HYPERFRAMES_API_KEY / ~/.heygen.
+//   1. Voxtral (Mistral)  — $MISTRAL_API_KEY. Direct REST to
+//        POST https://api.mistral.ai/v1/audio/speech (model voxtral-mini-tts-2603).
+//        Returns base64-encoded mp3/wav; no word timings → caller chains
+//        transcribeWav(). Ask the user for the API key if not set.
+//   2. HeyGen (Starfish)  — $HEYGEN_API_KEY / $HYPERFRAMES_API_KEY / ~/.heygen.
 //        Direct v3 REST (NOT `hyperframes tts`, which in the published build is
 //        Kokoro-only and silently ignores a HeyGen key). Returns word_timestamps
 //        in the same call, so no separate transcribe pass.
-//   2. ElevenLabs         — $ELEVENLABS_API_KEY + `pip install elevenlabs`. No
+//   3. ElevenLabs         — $ELEVENLABS_API_KEY + `pip install elevenlabs`. No
 //        word timings → caller chains transcribeWav().
-//   3. Kokoro-82M (local) — always available, via the published `hyperframes tts`
+//   4. Kokoro-82M (local) — always available, via the published `hyperframes tts`
 //        CLI. No word timings → caller chains transcribeWav().
 //
 // "HeyGen available" is decided by CREDENTIAL presence (heygenCredential), never
@@ -21,6 +25,9 @@ import { heygenAuthHeaders, heygenCredential, heygenJSON } from "./heygen.mjs";
 import { pythonInvocation } from "./python.mjs";
 
 // ── provider detection ────────────────────────────────────────────────────────
+export function voxtralAvailable() {
+  return !!process.env.MISTRAL_API_KEY;
+}
 export function heygenAvailable() {
   return heygenCredential() !== null;
 }
@@ -36,8 +43,12 @@ export function elevenlabsAvailable() {
 // First available provider wins; an explicit choice is honored (and validated).
 export function pickProvider(userProvider) {
   if (userProvider) {
-    if (!["heygen", "elevenlabs", "kokoro"].includes(userProvider))
-      throw new Error(`invalid provider "${userProvider}" (heygen | elevenlabs | kokoro)`);
+    if (!["voxtral", "heygen", "elevenlabs", "kokoro"].includes(userProvider))
+      throw new Error(`invalid provider "${userProvider}" (voxtral | heygen | elevenlabs | kokoro)`);
+    if (userProvider === "voxtral" && !voxtralAvailable())
+      throw new Error(
+        "provider=voxtral but $MISTRAL_API_KEY is not set — ask the user for their Mistral API key",
+      );
     if (userProvider === "heygen" && !heygenAvailable())
       throw new Error(
         "provider=heygen but no HeyGen credentials (set $HEYGEN_API_KEY or run `npx hyperframes auth login`)",
@@ -46,15 +57,110 @@ export function pickProvider(userProvider) {
       throw new Error("provider=elevenlabs but $ELEVENLABS_API_KEY is not set");
     return userProvider;
   }
-  return heygenAvailable() ? "heygen" : elevenlabsAvailable() ? "elevenlabs" : "kokoro";
+  return voxtralAvailable()
+    ? "voxtral"
+    : heygenAvailable()
+      ? "heygen"
+      : elevenlabsAvailable()
+        ? "elevenlabs"
+        : "kokoro";
+}
+
+// ── Voxtral voice catalog ────────────────────────────────────────────────────
+// The 30 voices Mistral exposes (as of 2026-09). Three speaker families
+// (en_us Paul, en_gb Oliver + Jane, fr_fr Marie) each with emotional variants.
+// Auto-pick uses the `lang` code and an optional `tone` hint to choose the
+// most fitting voice without requiring the caller to know the catalog.
+//
+// lang codes accepted: "en", "en_us", "en_gb", "fr", "fr_fr" (case-insensitive).
+// tone hints: "neutral" (default), "confident", "excited", "calm", "happy",
+// "cheerful", "curious", "sad", "angry", "frustrated", "sarcasm", "tense".
+// "tense" maps to "frustrated" (closest available emotional match for a tense
+// opening that settles into calm — the caller can still pass an explicit voice).
+const VOXTRAL_VOICES = [
+  // en_us — Paul
+  { slug: "en_paul_neutral", lang: "en_us", tone: "neutral" },
+  { slug: "en_paul_confident", lang: "en_us", tone: "confident" },
+  { slug: "en_paul_happy", lang: "en_us", tone: "happy" },
+  { slug: "en_paul_excited", lang: "en_us", tone: "excited" },
+  { slug: "en_paul_cheerful", lang: "en_us", tone: "cheerful" },
+  { slug: "en_paul_sad", lang: "en_us", tone: "sad" },
+  { slug: "en_paul_frustrated", lang: "en_us", tone: "frustrated" },
+  { slug: "en_paul_angry", lang: "en_us", tone: "angry" },
+  // en_gb — Oliver (male)
+  { slug: "gb_oliver_neutral", lang: "en_gb", tone: "neutral" },
+  { slug: "gb_oliver_confident", lang: "en_gb", tone: "confident" },
+  { slug: "gb_oliver_excited", lang: "en_gb", tone: "excited" },
+  { slug: "gb_oliver_cheerful", lang: "en_gb", tone: "cheerful" },
+  { slug: "gb_oliver_curious", lang: "en_gb", tone: "curious" },
+  { slug: "gb_oliver_sad", lang: "en_gb", tone: "sad" },
+  { slug: "gb_oliver_angry", lang: "en_gb", tone: "angry" },
+  // en_gb — Jane (female)
+  { slug: "gb_jane_neutral", lang: "en_gb", tone: "neutral" },
+  { slug: "gb_jane_confident", lang: "en_gb", tone: "confident" },
+  { slug: "gb_jane_curious", lang: "en_gb", tone: "curious" },
+  { slug: "gb_jane_sarcasm", lang: "en_gb", tone: "sarcasm" },
+  { slug: "gb_jane_shameful", lang: "en_gb", tone: "sad" },
+  { slug: "gb_jane_sad", lang: "en_gb", tone: "sad" },
+  { slug: "gb_jane_jealousy", lang: "en_gb", tone: "angry" },
+  { slug: "gb_jane_frustrated", lang: "en_gb", tone: "frustrated" },
+  { slug: "gb_jane_confused", lang: "en_gb", tone: "curious" },
+  // fr_fr — Marie (female)
+  { slug: "fr_marie_neutral", lang: "fr_fr", tone: "neutral" },
+  { slug: "fr_marie_happy", lang: "fr_fr", tone: "happy" },
+  { slug: "fr_marie_excited", lang: "fr_fr", tone: "excited" },
+  { slug: "fr_marie_curious", lang: "fr_fr", tone: "curious" },
+  { slug: "fr_marie_sad", lang: "fr_fr", tone: "sad" },
+  { slug: "fr_marie_angry", lang: "fr_fr", tone: "angry" },
+];
+
+// Map a lang code to the Voxtral voice-family lang prefix. "en" defaults to
+// en_us (Paul) since it's the larger catalog; "en_gb" stays en_gb.
+function voxtralLangFamily(lang) {
+  const l = String(lang || "en").toLowerCase().replace("-", "_");
+  if (l.startsWith("fr")) return "fr_fr";
+  if (l === "en_gb" || l === "gb") return "en_gb";
+  return "en_us"; // "en", "en_us", and anything else → Paul
+}
+
+// Map a tone hint to the closest emotional variant available for a given family.
+// "tense" → "frustrated" (the tense→calm arc's opening leg); "calm" → "neutral".
+const TONE_ALIASES = {
+  tense: "frustrated",
+  calm: "neutral",
+  reassuring: "neutral",
+  warm: "neutral",
+  serious: "neutral",
+  energetic: "excited",
+  playful: "cheerful",
+  dramatic: "sad",
+};
+
+function pickVoxtralVoice(lang, tone) {
+  const family = voxtralLangFamily(lang);
+  const desiredTone = TONE_ALIASES[tone] || tone || "neutral";
+  const pool = VOXTRAL_VOICES.filter((v) => v.lang === family);
+  // Exact tone match first
+  let pick = pool.find((v) => v.tone === desiredTone);
+  // Fall back to neutral (always exists for every family)
+  if (!pick) pick = pool.find((v) => v.tone === "neutral");
+  // Last resort: first voice in the family
+  if (!pick) pick = pool[0];
+  return pick.slug;
 }
 
 // ── voice resolution ──────────────────────────────────────────────────────────
 // HeyGen /v3/voices/speech only accepts STARFISH voice_ids; auto-pick the first
 // English public starfish voice when none is pinned. ElevenLabs/Kokoro have
-// their own defaults.
-export async function resolveVoiceId({ provider, userVoice, lang = "en" }) {
+// their own defaults. Voxtral auto-selects from the built-in catalog using
+// `lang` and an optional `tone` hint.
+export async function resolveVoiceId({ provider, userVoice, lang = "en", tone } = {}) {
   if (userVoice) return userVoice;
+  if (provider === "voxtral") {
+    // Auto-select from the built-in voice catalog based on lang + tone.
+    // The caller can still pin a specific voice with --voice / request.voice.
+    return pickVoxtralVoice(lang, tone);
+  }
   if (provider === "elevenlabs") return "21m00Tcm4TlvDq8ikWAM"; // Rachel
   if (provider === "kokoro") {
     if (lang === "en") return "am_michael";
@@ -250,6 +356,7 @@ export async function synthesizeOne({
   wavAbs,
   hyperframesDir,
 }) {
+  if (provider === "voxtral") return synthesizeVoxtral({ text, voiceId, lang, speed, wavAbs });
   if (provider === "heygen") return synthesizeHeygen({ text, voiceId, lang, speed, wavAbs });
   if (provider === "elevenlabs") {
     // The Python helper writes straight to wavAbs; unlike heygen (transcodeToWav)
@@ -289,6 +396,66 @@ export function synthResult(r, wavAbs, label) {
   const why =
     r.status !== 0 ? `${label} exited with status ${r.status}` : `${label} produced no wav file`;
   return { ok: false, words: null, error: why };
+}
+
+// ── Voxtral (Mistral) ──────────────────────────────────────────────────────────
+// POST https://api.mistral.ai/v1/audio/speech with { model, input, voice_id,
+// response_format }. The response is JSON with base64-encoded audio in
+// `audio_data`. No word timestamps → caller chains transcribeWav().
+// `deps` is injectable for tests.
+export async function synthesizeVoxtral({ text, voiceId, lang: _lang, speed: _speed, wavAbs }, deps = {}) {
+  const fetchImpl = deps.fetch ?? fetch;
+  const transcode = deps.transcodeToWav ?? transcodeToWav;
+  const apiKey = process.env.MISTRAL_API_KEY;
+  if (!apiKey)
+    return {
+      ok: false,
+      words: null,
+      error: "no $MISTRAL_API_KEY — ask the user for their Mistral API key",
+    };
+  try {
+    const body = {
+      model: "voxtral-mini-tts-2603",
+      input: text,
+      voice_id: voiceId,
+      response_format: wavAbs.endsWith(".wav") ? "wav" : "mp3",
+    };
+    const res = await fetchImpl("https://api.mistral.ai/v1/audio/speech", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      return {
+        ok: false,
+        words: null,
+        error: `Voxtral TTS HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`,
+      };
+    }
+    const payload = await res.json();
+    const audioB64 = payload.audio_data ?? payload.audio;
+    if (!audioB64) {
+      return { ok: false, words: null, error: "Voxtral response missing audio_data" };
+    }
+    const bytes = Buffer.from(audioB64, "base64");
+    if (wavAbs.endsWith(".wav")) {
+      // The API can return wav directly, but we still normalize to 44.1k mono
+      // via ffmpeg for downstream ffprobe/Whisper compatibility.
+      if (!transcode(bytes, wavAbs)) {
+        return { ok: false, words: null, error: "wav transcode failed (ffmpeg)" };
+      }
+    } else {
+      mkdirSync(dirname(wavAbs), { recursive: true });
+      writeFileSync(wavAbs, bytes);
+    }
+    return { ok: true, words: null };
+  } catch (e) {
+    return { ok: false, words: null, error: e?.message ? String(e.message) : String(e) };
+  }
 }
 
 // `deps` is injectable for tests; production uses the real network/ffmpeg impls.

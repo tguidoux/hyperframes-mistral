@@ -122,11 +122,18 @@ Goal: Generate narration, word timings, music, and audio metadata from the appro
 
 Start audio after Step 3 approval. Run it in the background, then continue to Step 4.
 
-**Choose the narration provider and voice from the user's ask before invoking.** Pass the provider selected in Step 0 with `--provider <provider>` (or set `HF_TTS_PROVIDER`). If the request named a voice, gender, or tone, pick a matching voice id and pass it with `--voice <id>`. The pipeline default is otherwise **Marcia (female)** on HeyGen / `am_michael` on Kokoro — so a request like "a male voice" is silently ignored unless you pass the flag. Voice ids are provider-specific; resolve against whichever provider Step 0's sign-in status selected: **HeyGen** (signed in) via `node <MEDIA_DIR>/audio/scripts/heygen-tts.mjs --list` (or `GET /v3/voices?engine=starfish`); **Kokoro** (offline) via the voice table in `<MEDIA_DIR>/audio/references/tts.md` (prefixes `am_`/`bm_` male, `af_`/`bf_` female). When the user expressed no preference, fall back to the remembered voice (brief contract § 2) before the pipeline default, and say which one you used; omit `--voice` only when neither names one. When the user explicitly picked a voice this run, record it (`prefs.mjs record --key voice`).
+**Voice selection is automatic when you don't pin a voice.** The adapter reads `language` from the storyboard frontmatter (or `--lang`) and `tone` (or `--tone`) to auto-pick the best matching voice from the provider's catalog. You only need `--voice <id>` when the user explicitly names a specific voice, gender, or persona.
 
-`node <SKILL_DIR>/scripts/audio.mjs --script ./SCRIPT.md --storyboard ./STORYBOARD.md --hyperframes . --out ./audio_meta.json --provider <provider> --voice <voice-id> &`
+- **Voxtral** (default when `$MISTRAL_API_KEY` is set): auto-selects from the 30-voice catalog by language + tone. `lang: fr` → `fr_marie_neutral`; `lang: en` → `en_paul_neutral`; `tone: confident` → `en_paul_confident`; `tone: tense` → `frustrated` variant. See `<MEDIA_DIR>/audio/references/tts.md` for the full catalog.
+- **HeyGen** (signed in): defaults to **Marcia** (female, English). Non-English falls back to the first matching catalog voice. Use `--voice <id>` to override.
+- **Kokoro** (offline): defaults to `am_michael` (English). Non-English needs an explicit `--voice`.
+- **ElevenLabs**: defaults to Rachel (`21m00Tcm4TlvDq8ikWAM`).
 
-The audio script handles narration, word timings, BGM lookup from HeyGen's music library, and timing metadata. BGM mood comes from the storyboard's `music:` field; **`music: none` turns BGM off**. This uses the HeyGen Audio API for retrieval, not generation, and uses the same `~/.heygen` credential as TTS. For provider details, read `../media-use/audio/references/tts.md`.
+Pass the provider selected in Step 0 with `--provider <provider>` (or set `HF_TTS_PROVIDER`). When the user expressed no preference, fall back to the remembered voice (brief contract § 2) before the auto-pick, and say which one you used. When the user explicitly picked a voice this run, record it (`prefs.mjs record --key voice`).
+
+`node <SKILL_DIR>/scripts/audio.mjs --script ./SCRIPT.md --storyboard ./STORYBOARD.md --hyperframes . --out ./audio_meta.json --provider <provider> [--voice <voice-id>] [--lang <code>] [--tone <hint>] &`
+
+The audio script handles narration, word timings, BGM lookup, and timing metadata. BGM mood comes from the storyboard's `music:` field; **`music: none` turns BGM off**. For provider details, read `../media-use/audio/references/tts.md`.
 
 If there is no narration and no `SCRIPT.md`, skip voice generation. BGM may still run if the storyboard has a music mood.
 

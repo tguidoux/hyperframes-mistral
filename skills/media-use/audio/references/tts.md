@@ -1,10 +1,63 @@
 # Text To Speech
 
 `npx hyperframes tts` synthesizes locally with Kokoro. It does not accept a
-`--provider` or `--words` flag. For HeyGen audio plus word timestamps, use the
-bundled `heygen-tts.mjs` script below.
+`--provider` or `--words` flag. For cloud TTS (Voxtral, HeyGen, ElevenLabs), use the audio engine (`scripts/audio.mjs`) which auto-detects providers by available API keys.
 
-> **Run the Preflight first — no credential is not a green light to silently use the local voice.** Before generating a voiceover, complete the sign-in **Preflight** (see `../SKILL.md` → Preflight): run `npx hyperframes auth status`, recommend signing in, and **STOP for the user's choice** (sign in for HeyGen voices, or continue offline with local Kokoro). This applies to a one-off "generate a voiceover" request just as much as inside a full workflow.
+> **Set API keys before generating a voiceover.** The engine tries providers in order: Voxtral (`$MISTRAL_API_KEY`) → HeyGen (`$HEYGEN_API_KEY`) → ElevenLabs (`$ELEVENLABS_API_KEY`) → Kokoro (local, always available). Set the key for your preferred provider in a project `.env` or shell environment. When no `--voice` is passed, the engine auto-selects the best voice from the provider's catalog based on the video's `language` and optional `tone` hint.
+
+## Voxtral voice catalog and auto-selection
+
+When Voxtral is the active provider and no `--voice` is pinned, the engine auto-selects a voice using the `lang` (from `--lang`, the storyboard's `language:` frontmatter, or the request's `lang` field) and an optional `tone` hint. This means a French video (`language: fr`) automatically gets `fr_marie_neutral`, an English video gets `en_paul_neutral`, and a video with `tone: confident` gets the confident variant for its language.
+
+**Tone aliases** map imprecise hints to available emotional variants:
+
+| Requested tone | Maps to | Reason |
+| -------------- | ------- | ------ |
+| `tense` | `frustrated` | Closest available for a tense→calm arc opening |
+| `calm`, `reassuring`, `warm`, `serious` | `neutral` | Neutral is the calm baseline |
+| `energetic` | `excited` | |
+| `playful` | `cheerful` | |
+| `dramatic` | `sad` | |
+| (exact match) | same | `confident` → `confident`, `curious` → `curious`, etc. |
+
+**Full voice catalog** (30 voices, as of 2026-09):
+
+| Voice slug | Language | Tone | Speaker |
+| ---------- | -------- | ---- | ------- |
+| `en_paul_neutral` | en_us | neutral | Paul (male) |
+| `en_paul_confident` | en_us | confident | Paul |
+| `en_paul_happy` | en_us | happy | Paul |
+| `en_paul_excited` | en_us | excited | Paul |
+| `en_paul_cheerful` | en_us | cheerful | Paul |
+| `en_paul_sad` | en_us | sad | Paul |
+| `en_paul_frustrated` | en_us | frustrated | Paul |
+| `en_paul_angry` | en_us | angry | Paul |
+| `gb_oliver_neutral` | en_gb | neutral | Oliver (male) |
+| `gb_oliver_confident` | en_gb | confident | Oliver |
+| `gb_oliver_excited` | en_gb | excited | Oliver |
+| `gb_oliver_cheerful` | en_gb | cheerful | Oliver |
+| `gb_oliver_curious` | en_gb | curious | Oliver |
+| `gb_oliver_sad` | en_gb | sad | Oliver |
+| `gb_oliver_angry` | en_gb | angry | Oliver |
+| `gb_jane_neutral` | en_gb | neutral | Jane (female) |
+| `gb_jane_confident` | en_gb | confident | Jane |
+| `gb_jane_curious` | en_gb | curious | Jane |
+| `gb_jane_sarcasm` | en_gb | sarcasm | Jane |
+| `gb_jane_shameful` | en_gb | sad | Jane |
+| `gb_jane_sad` | en_gb | sad | Jane |
+| `gb_jane_jealousy` | en_gb | angry | Jane |
+| `gb_jane_frustrated` | en_gb | frustrated | Jane |
+| `gb_jane_confused` | en_gb | curious | Jane |
+| `fr_marie_neutral` | fr_fr | neutral | Marie (female) |
+| `fr_marie_happy` | fr_fr | happy | Marie |
+| `fr_marie_excited` | fr_fr | excited | Marie |
+| `fr_marie_curious` | fr_fr | curious | Marie |
+| `fr_marie_sad` | fr_fr | sad | Marie |
+| `fr_marie_angry` | fr_fr | angry | Marie |
+
+**Lang code resolution:** `en` / `en_us` → Paul family; `en_gb` → Oliver/Jane family; `fr` / `fr_fr` → Marie family. When no exact tone match exists for a family, falls back to `neutral`.
+
+To override auto-selection, pass `--voice <slug>` explicitly.
 
 ## Narrating a HyperFrames docs video
 
@@ -38,9 +91,10 @@ Use another voice only for a documented reason, and write the reason down.
 
 | Order | Provider          | Env trigger                                 | Voice IDs                                   | Word timestamps                           | Audio format         |
 | ----- | ----------------- | ------------------------------------------- | ------------------------------------------- | ----------------------------------------- | -------------------- |
-| 1     | HeyGen (Starfish) | `$HEYGEN_API_KEY` / `~/.heygen/credentials` | UUIDs from `GET /v3/voices?engine=starfish` | **Yes** (`word_timestamps[]` in response) | mp3 → wav via ffmpeg |
-| 2     | ElevenLabs        | `$ELEVENLABS_API_KEY`                       | UUIDs from elevenlabs.io dashboard          | No                                        | mp3 → wav via ffmpeg |
-| 3     | Kokoro-82M        | always (local fallback)                     | `am_michael`, `af_heart`, … (54 voices)     | No                                        | wav direct           |
+| 1     | Mistral Voxtral   | `$MISTRAL_API_KEY`                          | Auto-selected by lang + tone (see catalog above), or `--voice <slug>` | No                                        | mp3/wav/pcm/flac/opus |
+| 2     | HeyGen (Starfish) | `$HEYGEN_API_KEY` / `~/.heygen/credentials` | UUIDs from `GET /v3/voices?engine=starfish` | **Yes** (`word_timestamps[]` in response) | mp3 → wav via ffmpeg |
+| 3     | ElevenLabs        | `$ELEVENLABS_API_KEY`                       | UUIDs from elevenlabs.io dashboard          | No                                        | mp3 → wav via ffmpeg |
+| 4     | Kokoro-82M        | always (local fallback)                     | `am_michael`, `af_heart`, … (54 voices)     | No                                        | wav direct           |
 
 ```bash
 # Local Kokoro CLI
@@ -85,10 +139,21 @@ node skills/media-use/audio/scripts/heygen-tts.mjs --list   # public starfish vo
 
 | Goal                                                      | Use                                                 |
 | --------------------------------------------------------- | --------------------------------------------------- |
+| Open-source TTS with zero-shot voice cloning              | **Voxtral** (`$MISTRAL_API_KEY`)                    |
 | Best voice quality + word timestamps in one call          | **HeyGen**                                          |
 | Drop-in cloud TTS, big voice catalog                      | **ElevenLabs**                                      |
 | Offline, no API key, fast iteration                       | **Kokoro**                                          |
 | Non-English multilingual with deterministic phonemization | **Kokoro** (`ef_dora`, `jf_alpha`, `zf_xiaobei`, …) |
+
+### Voxtral setup
+
+Voxtral TTS requires a `voice_id` — create one in the [Mistral console](https://console.mistral.ai/), then pass it via `--voice <id>` or the `voice` field in `audio_request.json`. Without a `voice_id`, the engine throws with a link to the console.
+
+```bash
+export MISTRAL_API_KEY=...   # or put it in a project .env
+```
+
+The engine calls `POST https://api.mistral.ai/v1/audio/speech` with model `voxtral-mini-tts-2603`. The response is JSON with base64 `audio_data`, decoded and written to disk. Supports mp3, wav, pcm, flac, and opus output formats.
 
 ## ffmpeg requirement
 

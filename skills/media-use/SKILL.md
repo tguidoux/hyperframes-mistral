@@ -7,7 +7,7 @@ description: Agent Media OS, the single skill for every media need in a HyperFra
 
 The media OS for HyperFrames: resolve · generate · operate · remember — every media type, one skill, zero context noise.
 
-First run: install and sign in to the `heygen` CLI (the free-usage path), then verify with `node <SKILL_DIR>/scripts/resolve.mjs --doctor`. Setup and providers: `references/setup-providers.md`.
+First run: set `$MISTRAL_API_KEY` for TTS (Voxtral) and optionally `$PIXABAY_API_KEY` / `$FREESOUND_API_KEY` for BGM/SFX retrieval, then verify with `node <SKILL_DIR>/scripts/resolve.mjs --doctor`. Setup and providers: `references/setup-providers.md`.
 
 ## Resolve — the one verb
 
@@ -19,12 +19,12 @@ Returns one line: `resolved <id> → <path> (<type>, <metadata>)`. All search no
 
 | Type    | One-line intent                                                                     |
 | ------- | ----------------------------------------------------------------------------------- |
-| `bgm`   | background music (HeyGen catalog, 10k+ tracks)                                      |
-| `sfx`   | sound effects (bundled 19-file library + catalog)                                   |
+| `bgm`   | background music (free / CC-licensed: Pixabay, FreeSound, Incompetech)               |
+| `sfx`   | sound effects (free retrieval: Pixabay, FreeSound + bundled 19-file library)         |
 | `image` | photos, backgrounds (HeyGen asset search, 75k+ vectors)                             |
 | `icon`  | icons, symbols (transparent)                                                        |
 | `logo`  | official brand marks (svgl → simple-icons → GitHub avatar → favicon; never redrawn) |
-| `voice` | TTS voiceover (HeyGen free-usage path; optional local Kokoro)                       |
+| `voice` | TTS voiceover (Voxtral → HeyGen → ElevenLabs → Kokoro)                               |
 | `grade` | measured correction candidate; broad polish/stylization follows Media Treatments    |
 | `lut`   | user-provided or explicitly chosen reusable validated `.cube` file                  |
 

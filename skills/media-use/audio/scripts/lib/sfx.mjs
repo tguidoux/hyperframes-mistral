@@ -1,11 +1,9 @@
-// sfx.mjs — sound effects for the media audio engine. Provider-gated (NOT a
-// per-cue merge): the decision is made once, by whether HeyGen is configured —
-// mirroring how TTS and BGM degrade.
+// sfx.mjs — sound effects for the media audio engine. Two routes:
 //
-//   HeyGen credential present  →  retrieve EVERY cue from HeyGen's audio library
-//        (/v3/audio/sounds, type=sound_effects, min_score=0.4). The bundled
-//        library is NOT consulted.
-//   HeyGen credential absent   →  resolve cues against the bundled 21-file
+//   Free / CC-licensed retrieval (default) — search Pixabay and FreeSound for
+//        each cue, download the top match. No API key required (but
+//        $PIXABAY_API_KEY / $FREESOUND_API_KEY improve results if set).
+//   Bundled library (fallback) — resolve cues against the bundled 21-file
 //        library (assets/sfx/manifest.json), copying matched files into the
 //        project. Offline, deterministic, free.
 //
@@ -14,7 +12,7 @@
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { downloadTo, searchSounds } from "./heygen.mjs";
+import { downloadTo, searchFreeMedia } from "./free-media.mjs";
 
 const SFX_VOLUME = 0.35;
 const slug = (s) =>
@@ -27,7 +25,7 @@ const r3 = (x) => Number(x.toFixed(3));
 
 // cues: [{ id, name }] (id = the line/frame/scene the cue fires in). Returns
 // { sfx: [{ id, name, file, source, offset_s, duration_s, volume }], anomalies }.
-export async function resolveSfx({ cues, heygenOK, headers, hyperframesDir, sfxLibDir }) {
+export async function resolveSfx({ cues, hyperframesDir, sfxLibDir }) {
   const sfx = [];
   const anomalies = [];
   const destDir = join(hyperframesDir, "assets", "sfx");
@@ -42,44 +40,39 @@ export async function resolveSfx({ cues, heygenOK, headers, hyperframesDir, sfxL
     return true;
   });
 
-  if (heygenOK) {
-    for (const { id, name } of uniq) {
-      try {
-        // SFX hits score low (~0.5–0.67), below the API's default 0.7 which
-        // silently drops most named cues — floor to 0.4. (BGM/music score high
-        // and keep the default.)
-        const results = await searchSounds(name, "sound_effects", headers, {
-          limit: 3,
-          minScore: 0.4,
-        });
-        if (!results.length) {
-          anomalies.push(`sfx "${name}" (id ${id}): no HeyGen match — skipped`);
-          continue;
-        }
-        const top = results[0];
-        const file = `assets/sfx/${slug(name)}.mp3`;
-        await downloadTo(top.audio_url, join(hyperframesDir, file));
-        sfx.push({
-          id,
-          name,
-          file,
-          source: "heygen",
-          offset_s: 0,
-          duration_s: typeof top.duration === "number" ? r3(top.duration) : 1.0,
-          volume: SFX_VOLUME,
-        });
-      } catch (e) {
-        anomalies.push(`sfx "${name}" (id ${id}): retrieval failed — ${e.message}`);
+  // ── free / CC-licensed retrieval (Pixabay, FreeSound) ──
+  for (const { id, name } of uniq) {
+    try {
+      const results = await searchFreeMedia(name, "sound_effects", { limit: 3 });
+      if (!results.length) {
+        // Fall through to the bundled library below
+        continue;
       }
+      const top = results[0];
+      const file = `assets/sfx/${slug(name)}.mp3`;
+      await downloadTo(top.audio_url, join(hyperframesDir, file));
+      sfx.push({
+        id,
+        name,
+        file,
+        source: "free",
+        offset_s: 0,
+        duration_s: typeof top.duration === "number" ? r3(top.duration) : 1.0,
+        volume: SFX_VOLUME,
+      });
+    } catch (e) {
+      anomalies.push(`sfx "${name}" (id ${id}): retrieval failed — ${e.message}`);
     }
-    return { sfx, anomalies };
   }
 
-  // ── offline: bundled library ──
+  // ── fallback: bundled library for cues not resolved by free retrieval ──
+  const resolved = new Set(sfx.map((s) => s.name));
+  const remaining = uniq.filter((c) => !resolved.has(c.name));
+  if (remaining.length === 0) return { sfx, anomalies };
   const manifestPath = join(sfxLibDir, "manifest.json");
   if (!existsSync(manifestPath)) {
-    if (uniq.length)
-      anomalies.push(`no HeyGen credential and no SFX library at ${sfxLibDir} — all cues dropped`);
+    if (remaining.length)
+      anomalies.push(`no SFX library at ${sfxLibDir} — unresolved cues dropped`);
     return { sfx, anomalies };
   }
   let manifest;
@@ -101,7 +94,7 @@ export async function resolveSfx({ cues, heygenOK, headers, hyperframesDir, sfxL
     byKey.set(slug(entry.file.replace(/\.\w+$/, "")), rec);
   }
   mkdirSync(destDir, { recursive: true });
-  for (const { id, name } of uniq) {
+  for (const { id, name } of remaining) {
     const hit = byKey.get(name) ?? byKey.get(slug(name));
     if (!hit) {
       const known = [...new Set([...byKey.values()].map((v) => v.key))].slice(0, 8).join(", ");
@@ -123,7 +116,7 @@ export async function resolveSfx({ cues, heygenOK, headers, hyperframesDir, sfxL
         anomalies.push(
           `sfx "${name}" (id ${id}): bundled file ${hit.file} missing from the offline ` +
             `library (${sfxLibDir}) — skipped. Reinstall the media-use skill to ` +
-            `restore assets/sfx/*.mp3, or configure a HeyGen credential for retrieval.`,
+            `restore assets/sfx/*.mp3.`,
         );
         continue;
       }

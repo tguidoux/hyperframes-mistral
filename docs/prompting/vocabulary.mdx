@@ -432,13 +432,17 @@ The five modes on the same sentence:
 
 ## Text-to-speech voices
 
-TTS runs locally via Kokoro (no API key needed). Describe the content and the agent picks a voice, or request one directly:
+The engine tries providers in order: **Voxtral** (`$MISTRAL_API_KEY`, cloud, auto voice selection) → HeyGen → ElevenLabs → **Kokoro** (local, no API key). Describe the content and the agent picks a voice, or request one directly:
 
 | Content type  | Recommended voices         |
 | ------------- | -------------------------- |
 | Product demo  | `af_heart`, `af_nova`      |
 | Tutorial      | `am_adam`, `bf_emma`       |
 | Marketing     | `af_sky`, `am_michael`     |
+
+With Voxtral, set `language: fr` in your storyboard and the engine auto-selects
+`fr_marie_neutral`. Add `tone: confident` for the confident variant. The
+Kokoro voices above apply when no cloud provider key is set.
 
 ```
 "Generate narration for this script"

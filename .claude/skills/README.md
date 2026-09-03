@@ -33,11 +33,13 @@ Weekly usage:
 3. Accept, and the agent produces `weekly-changelog-<range>.mp4` gated by
    `hyperframes check` (0 errors) + `seam-gate verify` (0 fail/warn).
 
-TTS uses the tracked `skills/hyperframes-media/scripts/heygen-tts.mjs`
-(no extra install needed). Runtime dependencies you need on PATH:
+TTS uses the shared audio engine (`skills/media-use/audio/scripts/audio.mjs`)
+with Voxtral (`$MISTRAL_API_KEY`) as the default cloud provider — voice is
+auto-selected from the 30-voice catalog by language + tone. Without a key it
+falls back to local Kokoro (no API key). Runtime dependencies you need on PATH:
 
 - Node ≥ 22
-- HeyGen CLI ≥ 0.3.0, authenticated via `heygen auth login --oauth`
+- `$MISTRAL_API_KEY` for Voxtral TTS (optional — Kokoro runs locally without it)
 - `ffmpeg` (for VO wav conversion + frame QA)
 - A headless Chrome for HyperFrames rendering (`hyperframes doctor` will
   point out the exact ask if it's missing)
