@@ -1,5 +1,7 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { usePlayerStore, liveTime, type TimelineElement } from "./playerStore";
+import { usePlayerStore, liveTime, whenPreviewBooted, type TimelineElement } from "./playerStore";
+import { thumbnailRevisionOf } from "./thumbnailSlice";
 
 /** The playback/selection state `reset()` restores (persistent prefs asserted separately). */
 function expectResettableDefaults(state: ReturnType<typeof usePlayerStore.getState>): void {
@@ -13,7 +15,7 @@ function expectResettableDefaults(state: ReturnType<typeof usePlayerStore.getSta
 
 describe("usePlayerStore", () => {
   beforeEach(() => {
-    usePlayerStore.getState().reset();
+    usePlayerStore.setState(usePlayerStore.getInitialState());
   });
 
   describe("initial state", () => {
@@ -31,25 +33,38 @@ describe("usePlayerStore", () => {
   });
 
   describe("thumbnail content revision", () => {
-    it("advances once per accepted persisted file event", () => {
-      const before = usePlayerStore.getState().thumbnailContentRevision;
+    const revisionOf = (path: string) =>
+      thumbnailRevisionOf(usePlayerStore.getState().thumbnailRevisions, path);
 
-      usePlayerStore.getState().bumpThumbnailContentRevision();
+    it("advances only the compositions an accepted file event names", () => {
+      const scene = revisionOf("compositions/scene-a.html");
+      const sibling = revisionOf("compositions/scene-b.html");
 
-      expect(usePlayerStore.getState().thumbnailContentRevision).toBe(before + 1);
+      usePlayerStore.getState().bumpThumbnailRevisions(["compositions/scene-a.html"]);
+
+      expect(revisionOf("compositions/scene-a.html")).toBe(scene + 1);
+      expect(revisionOf("compositions/scene-b.html")).toBe(sibling);
+    });
+
+    it("advances every composition when the event names none", () => {
+      const sibling = revisionOf("compositions/scene-b.html");
+
+      usePlayerStore.getState().bumpThumbnailRevisions(null);
+
+      expect(revisionOf("compositions/scene-b.html")).toBe(sibling + 1);
     });
 
     it("remains monotonic across soft resets while project identity stays with the session epoch", () => {
       const store = usePlayerStore.getState();
       store.beginTimelineSession("project-a");
-      store.bumpThumbnailContentRevision();
-      const revision = usePlayerStore.getState().thumbnailContentRevision;
+      store.bumpThumbnailRevisions(null);
+      const revision = revisionOf("index.html");
       const firstEpoch = usePlayerStore.getState().timelineSessionEpoch;
 
       store.reset();
-      expect(usePlayerStore.getState().thumbnailContentRevision).toBe(revision);
+      expect(revisionOf("index.html")).toBe(revision);
       store.beginTimelineSession("project-b");
-      expect(usePlayerStore.getState().thumbnailContentRevision).toBe(revision);
+      expect(revisionOf("index.html")).toBe(revision);
       expect(usePlayerStore.getState().timelineSessionEpoch).toBe(firstEpoch + 1);
     });
   });
@@ -199,6 +214,72 @@ describe("usePlayerStore", () => {
       usePlayerStore.getState().setAudioMuted(true);
       expect(usePlayerStore.getState().audioMuted).toBe(true);
     });
+
+    it("does not save the mute, so the next launch starts with sound", () => {
+      vi.useFakeTimers();
+      localStorage.clear();
+      usePlayerStore.getState().setAudioMuted(true);
+      usePlayerStore.getState().setAudioVolume(0.4);
+      vi.runAllTimers();
+      vi.useRealTimers();
+      expect(JSON.parse(localStorage.getItem("hf-studio-ui-preferences") ?? "{}")).toEqual({
+        audioVolume: 0.4,
+      });
+    });
+
+    it("keeps the volume the slider rested at when a drag sweeps it to zero", () => {
+      vi.useFakeTimers();
+      localStorage.clear();
+      usePlayerStore.getState().setAudioVolume(0.6);
+      vi.runAllTimers();
+      for (const level of [0.3, 0.03, 0.01, 0]) usePlayerStore.getState().setAudioVolume(level);
+      vi.runAllTimers();
+      vi.useRealTimers();
+      expect(usePlayerStore.getState().audioVolume).toBe(0);
+      expect(JSON.parse(localStorage.getItem("hf-studio-ui-preferences") ?? "{}")).toEqual({
+        audioVolume: 0.6,
+      });
+    });
+
+    it("starts another project at the last resting volume when a drag left it at zero", () => {
+      vi.useFakeTimers();
+      localStorage.clear();
+      const store = usePlayerStore.getState();
+      store.beginTimelineSession("project-a");
+      store.setAudioVolume(0.6);
+      vi.runAllTimers();
+      for (const level of [0.3, 0.03, 0.01, 0]) usePlayerStore.getState().setAudioVolume(level);
+      vi.runAllTimers();
+      vi.useRealTimers();
+      usePlayerStore.getState().beginTimelineSession("project-b");
+      expect(usePlayerStore.getState().audioVolume).toBe(0.6);
+    });
+
+    it("starts another project at the saved level when the fader was left near-silent", () => {
+      vi.useFakeTimers();
+      localStorage.clear();
+      usePlayerStore.getState().beginTimelineSession("project-a");
+      usePlayerStore.getState().setAudioVolume(0.6);
+      vi.runAllTimers();
+      usePlayerStore.getState().setAudioVolume(0.002);
+      vi.runAllTimers();
+      vi.useRealTimers();
+      expect(JSON.parse(localStorage.getItem("hf-studio-ui-preferences") ?? "{}")).toEqual({
+        audioVolume: 0.6,
+      });
+      usePlayerStore.getState().beginTimelineSession("project-b");
+      expect(usePlayerStore.getState().audioVolume).toBe(0.6);
+    });
+
+    it("keeps the mute while the same project reloads, and unmutes for another project", () => {
+      const store = usePlayerStore.getState();
+      store.beginTimelineSession("project-a");
+      store.setAudioMuted(true);
+      usePlayerStore.getState().beginTimelineSession("project-a");
+      expect(usePlayerStore.getState().audioMuted).toBe(true);
+      usePlayerStore.getState().beginTimelineSession("project-b");
+      expect(usePlayerStore.getState().audioMuted).toBe(false);
+    });
   });
 
   describe("setAudioVolume", () => {
@@ -319,6 +400,58 @@ describe("usePlayerStore", () => {
     it("updates timelineReady", () => {
       usePlayerStore.getState().setTimelineReady(true);
       expect(usePlayerStore.getState().timelineReady).toBe(true);
+    });
+  });
+
+  describe("requestTimelineReady", () => {
+    function stalledVideoDoc(): { doc: Document; video: HTMLVideoElement } {
+      const doc = document.implementation.createHTMLDocument("composition");
+      const video = doc.createElement("video");
+      Object.defineProperty(video, "readyState", { value: 0, configurable: true });
+      doc.body.appendChild(video);
+      usePlayerStore.getState().markPreviewLoadStep(doc);
+      return { doc, video };
+    }
+
+    it("waits for the document's load step before marking it ready", async () => {
+      const doc = document.implementation.createHTMLDocument("composition");
+      usePlayerStore.getState().requestTimelineReady(doc);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(usePlayerStore.getState().timelineReady).toBe(false);
+
+      usePlayerStore.getState().markPreviewLoadStep(doc);
+      await vi.waitFor(() => expect(usePlayerStore.getState().timelineReady).toBe(true));
+    });
+
+    it("resolves timelineReady once the doc's media settles", async () => {
+      const { doc, video } = stalledVideoDoc();
+      usePlayerStore.getState().requestTimelineReady(doc);
+      expect(usePlayerStore.getState().timelineReady).toBe(false);
+
+      video.dispatchEvent(new Event("canplay"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(usePlayerStore.getState().timelineReady).toBe(true);
+    });
+
+    it("a stale wait from a project switched away from never marks the new project ready", async () => {
+      // beginTimelineSession no-ops when projectId is unchanged, so pin a
+      // known starting project first rather than relying on reset()'s
+      // leftover timelineProjectId from whatever test ran before this one.
+      usePlayerStore.getState().beginTimelineSession("readiness-test-project-a");
+      const { doc: docA, video: videoA } = stalledVideoDoc();
+      usePlayerStore.getState().requestTimelineReady(docA);
+
+      // Switches projects mid-wait — beginTimelineSession resets timelineReady
+      // to false for project B, whose own media has not been checked at all.
+      usePlayerStore.getState().beginTimelineSession("readiness-test-project-b");
+      expect(usePlayerStore.getState().timelineReady).toBe(false);
+
+      // A's wait settles late; it must not resolve into B's readiness.
+      videoA.dispatchEvent(new Event("canplay"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(usePlayerStore.getState().timelineReady).toBe(false);
     });
   });
 
@@ -690,5 +823,28 @@ describe("liveTime", () => {
     unsubscribe();
     const result = unsubscribe();
     expect(result).toBe(false);
+  });
+});
+
+describe("whenPreviewBooted", () => {
+  it("resolves false for a project the user left before its preview booted", async () => {
+    usePlayerStore.setState({ timelineProjectId: "project-a", previewBooted: false });
+    const waitA = whenPreviewBooted("project-a");
+
+    usePlayerStore.getState().beginTimelineSession("project-b");
+    usePlayerStore.getState().markPreviewBooted();
+
+    await expect(waitA).resolves.toBe(false);
+    await expect(whenPreviewBooted("project-b")).resolves.toBe(true);
+  });
+
+  it("waits through the open of its own project, then resolves on that project's boot", async () => {
+    usePlayerStore.setState({ timelineProjectId: "project-a", previewBooted: true });
+    const waitB = whenPreviewBooted("project-b");
+
+    usePlayerStore.getState().beginTimelineSession("project-b");
+    usePlayerStore.getState().markPreviewBooted();
+
+    await expect(waitB).resolves.toBe(true);
   });
 });

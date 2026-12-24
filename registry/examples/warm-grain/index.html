@@ -76,7 +76,7 @@
         left: -50%;
         width: 200%;
         height: 200%;
-        background: url("https://www.transparenttextures.com/patterns/natural-paper.png");
+        background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='256' height='256'%3E%3Cfilter id='grain' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 1 0 0 0 -0.37'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23grain)'/%3E%3C/svg%3E");
         opacity: 0.15;
         animation: grain-noise 0.5s steps(1) infinite;
       }
@@ -125,24 +125,16 @@
         </script>
       </div>
 
-      <!-- A-Roll Video (muted — audio is separate) -->
+      <!-- A-roll keeps its own sound -->
       <video
         id="a-roll"
         src="__VIDEO_SRC__"
-        muted
         playsinline
+        data-has-audio="true"
         data-start="0"
         data-duration="__VIDEO_DURATION__"
         data-track-index="0"
       ></video>
-      <audio
-        id="a-roll-audio"
-        src="__VIDEO_SRC__"
-        data-start="0"
-        data-duration="__VIDEO_DURATION__"
-        data-track-index="5"
-        data-volume="1"
-      ></audio>
 
       <!-- Compositions -->
       <div
@@ -167,6 +159,7 @@
 
       <div
         id="captions-layer"
+        data-track-kind="captions"
         class="comp-layer"
         data-composition-id="captions"
         data-composition-src="compositions/captions.html"

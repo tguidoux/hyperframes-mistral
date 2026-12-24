@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { studioApiFetch } from "../../utils/studioApiFetch";
 
 // Cross-project asset view — the global media-use cache (~/.media), fetched from
 // /api/assets/global. Self-contained (owns its fetch + state) so AssetsTab stays
@@ -39,27 +40,65 @@ export function globalAssetRows(records: GlobalAssetRecord[], query = ""): Globa
     }));
 }
 
+type GlobalAssetsLoad =
+  | { status: "loading" }
+  | { status: "failed" }
+  | { status: "loaded"; records: GlobalAssetRecord[] };
+
 export function GlobalAssetsView({ searchQuery }: { searchQuery: string }) {
-  const [records, setRecords] = useState<GlobalAssetRecord[] | null>(null);
+  const [load, setLoad] = useState<GlobalAssetsLoad>({ status: "loading" });
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/assets/global")
-      .then((r) => (r.ok ? r.json() : { assets: [] }))
+    studioApiFetch("/api/assets/global")
+      .then((response) => {
+        if (!response.ok) throw new Error(`GET /api/assets/global responded ${response.status}`);
+        return response.json();
+      })
       .then((d) => {
-        if (!cancelled) setRecords(Array.isArray(d.assets) ? d.assets : []);
+        if (!cancelled) {
+          setLoad({ status: "loaded", records: Array.isArray(d.assets) ? d.assets : [] });
+        }
       })
       .catch(() => {
-        if (!cancelled) setRecords([]);
+        if (!cancelled) setLoad({ status: "failed" });
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
 
-  const rows = useMemo(() => globalAssetRows(records ?? [], searchQuery), [records, searchQuery]);
+  const rows = useMemo(
+    () => (load.status === "loaded" ? globalAssetRows(load.records, searchQuery) : []),
+    [load, searchQuery],
+  );
 
-  if (records === null) {
+  if (load.status === "loading") {
     return <p className="px-4 py-3 text-[11px] text-panel-text-5">Loading global assets…</p>;
+  }
+  if (load.status === "failed") {
+    return (
+      <div className="px-4 py-3 flex flex-col items-start gap-2">
+        <p className="text-[11px] text-panel-text-5">Couldn't load the global asset cache.</p>
+        <button
+          type="button"
+          onClick={() => {
+            setLoad({ status: "loading" });
+            setAttempt((value) => value + 1);
+          }}
+          className="px-2.5 py-1 text-[11px] font-medium rounded-md bg-panel-input text-panel-text-3 hover:text-panel-text-1 active:scale-[0.98] transition-colors"
+        >
+          Try again
+        </button>
+      </div>
+    );
+  }
+  if (rows.length === 0 && load.records.length > 0) {
+    return (
+      <p className="px-4 py-3 text-[11px] text-panel-text-5">
+        No global assets match &ldquo;{searchQuery.trim()}&rdquo;
+      </p>
+    );
   }
   if (rows.length === 0) {
     return (
@@ -80,7 +119,7 @@ export function GlobalAssetsView({ searchQuery }: { searchQuery: string }) {
           className="px-4 py-1.5 flex items-center gap-2.5 border-l-2 border-transparent hover:bg-neutral-800/50"
           title={`${row.id} · ${row.type}`}
         >
-          <span className="text-[9px] font-medium text-neutral-600 uppercase w-10 flex-shrink-0">
+          <span className="text-[9px] font-medium text-neutral-600 uppercase w-10 shrink-0">
             {row.type}
           </span>
           <span className="text-xs text-panel-text-1 truncate">{row.label}</span>

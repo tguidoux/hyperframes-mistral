@@ -1,28 +1,36 @@
 ---
 title: "US Bubble Map"
 description: "Animated US bubble map with proportional city markers, value callouts, and connection lines — composable with us-map"
+mode: "frame"
 ---
 
+import { CatalogDetail, CatalogSlot } from "/snippets/catalog-detail.jsx";
 import { InstallCommand } from "/snippets/install-command.jsx";
 
-<iframe
-  className="w-full aspect-video rounded-xl border-0 bg-zinc-100 dark:bg-zinc-800"
-  title="us-map-bubble preview"
-  loading="lazy"
-  srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;overflow:hidden;background:transparent}hyperframes-player{display:block;width:100%;height:100%}</style><script src="https://cdn.jsdelivr.net/npm/@hyperframes/player@latest/dist/hyperframes-player.global.js"><\/script></head><body><script>fetch("/public/catalog/blocks/us-map-bubble.json").then(function(r){return r.json()}).then(function(d){var p=document.createElement("hyperframes-player");p.setAttribute("srcdoc",d.html);p.setAttribute("controls","");p.setAttribute("autoplay","");p.setAttribute("loop","");p.setAttribute("muted","");p.setAttribute("poster","https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/us-map-bubble.png");document.body.appendChild(p)});<\/script></body></html>`}
-/>
+<div className="hf-ve-static-head not-prose">
+  <h1>US Bubble Map</h1>
+  <p>Animated US bubble map with proportional city markers, value callouts, and connection lines — composable with us-map</p>
+  <div className="mt-4 flex flex-wrap items-center gap-3">
+    <a href="https://hyperframes.studio/agent?send=1&amp;src=docs-block-us-map-bubble&amp;prompt=Make%20a%20video%20with%20the%20US%20Bubble%20Map%20block" className="inline-flex items-center rounded-full bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-500 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200">Use this in Studio, free →</a>
+    <span className="text-sm text-zinc-600 dark:text-zinc-400">Opens Studio with this block in the prompt · no credit card</span>
+  </div>
+</div>
 
-## Install
+<CatalogDetail
+  previewSrc="/public/catalog/blocks/us-map-bubble.json"
+  compositionId="us-map-bubble"
+  compositionSrc="compositions/us-map-bubble.html"
+  title="US Bubble Map"
+  variables={[]}
+  meta={{"duration":12,"width":1920,"height":1080,"category":"Data","badge":"Stable","codeLines":483}}
+  attribution={{"path":"registry/blocks/us-map-bubble","tags":["data","map","geography","usa","bubble","cities"]}}
+  hasCode
+  rawUrl="https://raw.githubusercontent.com/heygen-com/hyperframes/main/registry/blocks/us-map-bubble/us-map-bubble.html"
+>
 
-<InstallCommand command="npx hyperframes add us-map-bubble" item="us-map-bubble" />
+<CatalogSlot slot="code">
 
-That writes one file: `compositions/us-map-bubble.html`.
-
-## Source
-
-<Accordion title={`us-map-bubble.html`}>
-
-```html
+```html us-map-bubble.html
 <!doctype html>
 <html lang="en">
   <head>
@@ -36,7 +44,11 @@ That writes one file: `compositions/us-map-bubble.html`.
       rel="stylesheet"
     />
     <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"
+      integrity="sha384-CjloA8y00+1SDAUkjs099PVfnY2KmDC2BZnws9kh8D/lX1s46w6EPhpXdqMfjK6i"
+      crossorigin="anonymous"
+    ></script>
     <script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
     <style>
       * {
@@ -140,7 +152,6 @@ That writes one file: `compositions/us-map-bubble.html`.
           stroke: #ffffff;
           stroke-width: 1;
           transform-origin: center center;
-          transform: scale(0);
         }
 
         #us-map-bubble .city-pulse {
@@ -191,7 +202,7 @@ That writes one file: `compositions/us-map-bubble.html`.
 
       <script>
         (function () {
-          var US_TOPO_URL = "https://cdn.jsdelivr.net/npm/us-atlas@3/states-10m.json";
+          var US_TOPO_URL = "https://cdn.jsdelivr.net/npm/us-atlas@3.0.1/states-10m.json";
 
           var cities = [
             { name: "New York", lat: 40.7128, lon: -74.006, pop: 8300000 },
@@ -382,6 +393,9 @@ That writes one file: `compositions/us-map-bubble.html`.
           function buildTimeline(projectedCities, pulseCircle) {
             var statePaths = statesGroup.querySelectorAll(".state-path");
             var bubbles = bubblesGroup.querySelectorAll(".city-bubble");
+            // Own the full transform via GSAP from the start (not CSS), so the
+            // scale tween below doesn't clobber a value GSAP never tracked.
+            gsap.set(bubbles, { scale: 0 });
             var callouts = calloutsGroup.querySelectorAll(".callout-group");
             var connections = connectionsGroup.querySelectorAll(".connection-line");
 
@@ -502,15 +516,38 @@ That writes one file: `compositions/us-map-bubble.html`.
 </html>
 ```
 
-</Accordion>
+</CatalogSlot>
 
-## Usage
+<CatalogSlot slot="install">
 
-After installing, add the block to your host composition:
+<InstallCommand command="npx hyperframes add us-map-bubble" item="us-map-bubble" />
 
-```html
-<div data-composition-id="us-map-bubble" data-composition-src="compositions/us-map-bubble.html" data-start="0" data-duration="12" data-track-index="1" data-width="1920" data-height="1080"></div>
+That writes one file: `compositions/us-map-bubble.html`.
+
+</CatalogSlot>
+
+</CatalogDetail>
+
+<div data-static-slot="docs" className="prose prose-gray dark:prose-invert">
+
+## Add it to your video
+
+It runs for 12 seconds at 1920×1080. Paste this into your composition:
+
+```html index.html
+<div
+  data-composition-id="us-map-bubble"
+  data-composition-src="compositions/us-map-bubble.html"
+  data-start="0"
+  data-duration="12"
+  data-track-index="1"
+  data-width="1920"
+  data-height="1080"
+></div>
 ```
+
+Move it in time with `data-start`. Put it on a different timeline row with
+`data-track-index`. See [data attributes](/concepts/data-attributes) for the rest.
 
 {/* hf:generated-footer */}
 
@@ -519,5 +556,7 @@ Tagged `data` `map` `geography` `usa` `bubble` `cities`.
 ## Related topics
 
 - [Browse the complete Catalog](/catalog)
-- [Add assets and Catalog items in Studio](/studio/assets-and-blocks)
-- [Build a richer composition](/go-further)
+- [Add assets and Catalog items in the browser editor](/studio/assets-and-blocks)
+- [Put blocks together into one video](/concepts/compositions)
+
+</div>

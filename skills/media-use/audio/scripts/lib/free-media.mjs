@@ -26,10 +26,9 @@
 // All functions return null on failure (never throw) so callers can degrade
 // gracefully.
 
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-
-const r3 = (x) => Number(x.toFixed(3));
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { fetchMedia } from "../../../scripts/lib/media-fetch.mjs";
 
 // ── Pixabay ────────────────────────────────────────────────────────────────────
 // Pixabay has a free API for audio: https://pixabay.com/api/docs/#search-audio
@@ -174,11 +173,10 @@ export async function searchFreeMedia(query, type, { limit = 5 } = {}) {
   return [];
 }
 
-// Download a URL to destPath; returns byte length.
+// Download a URL to destPath; returns byte length. fetchMedia validates every
+// redirect target against the public-host policy (scraped URLs are untrusted).
 export async function downloadTo(url, destPath) {
-  const res = await fetch(url, {
-    headers: { "User-Agent": "Mozilla/5.0 (compatible; HyperFrames/1.0)" },
-  });
+  const res = await fetchMedia(url);
   if (!res.ok) throw new Error(`download HTTP ${res.status}: ${String(url).slice(0, 80)}`);
   const bytes = Buffer.from(await res.arrayBuffer());
   mkdirSync(dirname(destPath), { recursive: true });

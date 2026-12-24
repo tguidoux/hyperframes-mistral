@@ -3,19 +3,21 @@
 One music bed per composition, produced by the shared audio engine (`scripts/audio.mjs` → `scripts/lib/bgm.mjs`). Two routes:
 
 - **Free / CC-licensed retrieval — the default.** Search free music catalogs (Pixabay, FreeSound, Incompetech) by mood, download the top track. No API key required (but `$PIXABAY_API_KEY` / `$FREESOUND_API_KEY` improve results if set). No generation; synchronous.
-- **Local generation (Lyria → MusicGen) — the fallback** (or when asked for explicitly). Generate a WAV from a mood prompt. There is **no `npx hyperframes bgm` command**; the engine spawns `scripts/lyria-recipe.py` or an inline MusicGen script directly.
+- **Local generation (Lyria → MusicGen) — the alternative** (when asked for explicitly with `mode: generate`). Generate a WAV from a mood prompt. There is **no `npx hyperframes bgm` command**; the engine spawns `scripts/lyria-recipe.py` or an inline MusicGen script directly.
 
 ## Driving it from the request
 
 `audio_request.json` → `bgm: { mode?, query?, prompt? }`:
 
-- **`mode`** — `retrieve | generate | none`. Omit for **auto** (defaults to `retrieve` — free sources). An **explicit** `retrieve` is strict: no match ⇒ skip, never a detached generate (so a caller with no `wait-bgm` step, e.g. product-launch, can't get a pending job it won't await).
+- **`mode`** — `retrieve | generate | none`. Omit for **auto** (defaults to `retrieve` — free sources). An **explicit** `retrieve` is strict: no match ⇒ skip, never a detached generate (so a caller with no `wait-bgm` step can't get a pending job it won't await).
 - **`query`** — the mood, used for retrieval and as a fallback prompt seed (e.g. a storyboard's `music:` field, falling back to `message` → `arc` → `"calm cinematic underscore"`).
 - **`prompt`** — an explicit full prompt for generation; omit and the engine infers one (see Mood inference). Optional `blob` / `archetype` / `arc` feed that inference.
 
+Both routes keep a file of yours already at the output name: the engine writes the next free name (`track-2.mp3`), reports it as an anomaly, and `bgm.path` carries the real path.
+
 ## Free / CC-licensed retrieval (default)
 
-`searchFreeMedia(query, "music", { limit: 5 })` searches Pixabay, FreeSound, and Incompetech in order. Take the top result, download its audio URL → `assets/bgm/track.mp3`. Synchronous. No match → skip (BGM is optional; never fail the render over it). Cue written to `audio_meta.json`:
+`searchFreeMedia(query, "music", { limit: 5 })` (`scripts/lib/free-media.mjs`) searches Pixabay, FreeSound, and Incompetech in order. Take the top result, download its audio URL → `assets/bgm/track.mp3`. Synchronous. No match → skip (BGM is optional; never fail the render over it). Cue written to `audio_meta.json`:
 
 ```jsonc
 {
@@ -31,11 +33,11 @@ One music bed per composition, produced by the shared audio engine (`scripts/aud
 
 ### Free music sources
 
-| Source     | API key env          | License            | Notes                                   |
-| ---------- | -------------------- | ------------------ | --------------------------------------- |
-| Pixabay    | `$PIXABAY_API_KEY`   | Pixabay Content License | API preferred; falls back to scrape    |
-| FreeSound  | `$FREESOUND_API_KEY` | CC BY / CC0        | API v2 preferred; falls back to scrape   |
-| Incompetech| _(none — scrape)_    | CC BY 4.0          | Kevin MacLeod's library, direct download |
+| Source      | API key env          | License                 | Notes                                    |
+| ----------- | -------------------- | ----------------------- | ---------------------------------------- |
+| Pixabay     | `$PIXABAY_API_KEY`   | Pixabay Content License | API preferred; falls back to scrape      |
+| FreeSound   | `$FREESOUND_API_KEY` | CC BY / CC0             | API v2 preferred; falls back to scrape   |
+| Incompetech | _(none — scrape)_    | CC BY 4.0               | Kevin MacLeod's library, direct download |
 
 API keys are optional — the engine falls back to scraping when they're absent. Set them for better results and higher rate limits.
 
@@ -43,7 +45,7 @@ For short launch videos, do not assume the beginning of the retrieved file is th
 
 ## Local generation (fallback) — Lyria → MusicGen
 
-Spawned **detached** so voice work isn't blocked; `audio_meta.bgm_pending: true` and `bgm_pid` / `bgm_log` are set until it finishes. **Run `scripts/wait-bgm.mjs` before assembling** — it polls the output file / process / log, detects crashes, and writes `bgm_status.json` (`status: ready | failed | timeout | disabled`). A failed/absent track is simply omitted; it never blocks voice/SFX.
+Spawned **detached** so voice work isn't blocked; `audio_meta.bgm_pending: true` and `bgm_pid` / `bgm_log` are set until it finishes. **Run `scripts/wait-bgm.mjs` before assembling** — it polls the output file / process / log, detects crashes, and writes `bgm_status.json` (`status: ready | failed | timeout | missing | disabled`). Music already in place (a retrieved track) is `ready` at once; a track `audio_meta.json` names but that is not on disk is `missing`. A failed/absent track is simply omitted; it never blocks voice/SFX.
 
 | Order | Provider                             | Env / deps                                                                            | Speed                                   | Quality                     |
 | ----- | ------------------------------------ | ------------------------------------------------------------------------------------- | --------------------------------------- | --------------------------- |
@@ -74,9 +76,10 @@ The engine bakes BPM / scale into the **prompt text** (via the inference above) 
 | Failure                                       | Behavior                                                                                 |
 | --------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | No music match (retrieve)                     | `bgm: null`, anomaly logged. Render proceeds without BGM.                                |
-| Explicit `retrieve`, no match                 | Skipped (no silent generate fallback). Use `mode: generate` or omit `mode` for auto.     |
-| Neither Lyria nor MusicGen can run (generate)  | `bgm` disabled with a `pip install …` hint. Voice + SFX still render.                    |
+| Explicit `retrieve`, no match                 | Skipped (no silent generate fallback). Use `mode: generate` for local generation.        |
+| Neither Lyria nor MusicGen can run (generate) | `bgm` disabled with a `pip install …` hint. Voice + SFX still render.                    |
 | Generate still rendering at assemble time     | `bgm_pending: true`; `wait-bgm.mjs` waits/checks and writes `bgm_status.json` first.     |
 | Generate crashed                              | `wait-bgm.mjs` → `bgm_status.json { status: "failed" }`; the `<audio>` track is omitted. |
+| Generate again over an earlier track          | The earlier track stays until the new one is complete; use it only on status `ready`.    |
 
 BGM failure never blocks a render.

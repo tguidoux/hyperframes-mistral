@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { saveProjectFilesWithHistory } from "./studioFileHistory";
+import { editContextTarget, saveProjectFilesWithHistory } from "./studioFileHistory";
 import { serializeStudioFileMutation } from "./studioFileMutationCoordinator";
 
 describe("saveProjectFilesWithHistory", () => {
@@ -9,10 +9,10 @@ describe("saveProjectFilesWithHistory", () => {
     const recordEdit = vi.fn();
 
     await saveProjectFilesWithHistory({
+      editIds: ["edit-id"],
       projectId: "project-1",
       label: "Move layer",
-      kind: "manual",
-      files: { "index.html": "after" },
+      files: { "index.html": () => "after" },
       readFile: async (path) => reads[path],
       writeFile: async (path, content) => {
         writes[path] = content;
@@ -23,9 +23,9 @@ describe("saveProjectFilesWithHistory", () => {
     expect(writes).toEqual({ "index.html": "after" });
     expect(recordEdit).toHaveBeenCalledWith({
       label: "Move layer",
-      kind: "manual",
       coalesceKey: undefined,
       files: { "index.html": { before: "before", after: "after" } },
+      editIds: ["edit-id"],
     });
   });
 
@@ -40,10 +40,10 @@ describe("saveProjectFilesWithHistory", () => {
     const recordEdit = vi.fn();
 
     await saveProjectFilesWithHistory({
+      editIds: ["edit-id"],
       projectId: "project-1",
       label: "Delete timeline clip",
-      kind: "timeline",
-      files: { "index.html": "removed+shrunk" },
+      files: { "index.html": () => "removed+shrunk" },
       readFile: async () => "original",
       diskContent: { "index.html": "removed" },
       writeFile: async (path, _content, expectedContent) => {
@@ -65,10 +65,10 @@ describe("saveProjectFilesWithHistory", () => {
   it("still expects the undo baseline when nothing says otherwise", async () => {
     const expectations: Record<string, string | undefined> = {};
     await saveProjectFilesWithHistory({
+      editIds: ["edit-id"],
       projectId: "project-1",
       label: "Move layer",
-      kind: "manual",
-      files: { "index.html": "after" },
+      files: { "index.html": () => "after" },
       readFile: async () => "before",
       writeFile: async (path, _content, expectedContent) => {
         expectations[path] = expectedContent;
@@ -83,10 +83,10 @@ describe("saveProjectFilesWithHistory", () => {
     const recordEdit = vi.fn();
 
     const changedPaths = await saveProjectFilesWithHistory({
+      editIds: ["edit-id"],
       projectId: "project-1",
       label: "Edit layer",
-      kind: "manual",
-      files: { "index.html": "same" },
+      files: { "index.html": () => "same" },
       readFile: async () => "same",
       writeFile,
       recordEdit,
@@ -107,12 +107,12 @@ describe("saveProjectFilesWithHistory", () => {
 
     await expect(
       saveProjectFilesWithHistory({
+        editIds: ["edit-id"],
         projectId: "project-1",
         label: "Move layer",
-        kind: "manual",
         files: {
-          "index.html": "index-after",
-          "scene.html": "scene-after",
+          "index.html": () => "index-after",
+          "scene.html": () => "scene-after",
         },
         readFile: async (path) => reads[path],
         writeFile: async (path, content) => {
@@ -142,12 +142,12 @@ describe("saveProjectFilesWithHistory", () => {
 
     await expect(
       saveProjectFilesWithHistory({
+        editIds: ["edit-id"],
         projectId: "project-1",
         label: "Move layer",
-        kind: "manual",
         files: {
-          "index.html": "index-after",
-          "scene.html": "scene-after",
+          "index.html": () => "index-after",
+          "scene.html": () => "scene-after",
         },
         readFile: async (path) => reads[path],
         writeFile: async (path, content) => {
@@ -176,12 +176,12 @@ describe("saveProjectFilesWithHistory", () => {
 
     await expect(
       saveProjectFilesWithHistory({
+        editIds: ["edit-id"],
         projectId: "project-1",
         label: "Move layer",
-        kind: "manual",
         files: {
-          "index.html": "index-after",
-          "scene.html": "scene-after",
+          "index.html": () => "index-after",
+          "scene.html": () => "scene-after",
         },
         readFile: async (path) => reads[path],
         writeFile: async (path, content) => {
@@ -204,7 +204,7 @@ describe("saveProjectFilesWithHistory", () => {
     ]);
   });
 
-  it("reads and writes after an earlier same-file mutation completes", async () => {
+  it("builds from what the file holds after an earlier same-file mutation completes", async () => {
     let disk = "before";
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => {
@@ -221,10 +221,10 @@ describe("saveProjectFilesWithHistory", () => {
     const recordEdit = vi.fn();
 
     const save = saveProjectFilesWithHistory({
+      editIds: ["edit-id"],
       projectId: "project-1",
       label: "Edit source",
-      kind: "source",
-      files: { "index.html": "editor-after" },
+      files: { "index.html": (current) => `${current}+editor` },
       readFile,
       writeFile,
       recordEdit,
@@ -236,11 +236,39 @@ describe("saveProjectFilesWithHistory", () => {
     await priorMutation;
     await save;
 
-    expect(disk).toBe("editor-after");
+    expect(disk).toBe("sdk-after+editor");
     expect(recordEdit).toHaveBeenCalledWith(
       expect.objectContaining({
-        files: { "index.html": { before: "sdk-after", after: "editor-after" } },
+        files: { "index.html": { before: "sdk-after", after: "sdk-after+editor" } },
       }),
     );
+  });
+});
+
+describe("editContextTarget", () => {
+  it("names the element by identity and carries the layer name the person saw", () => {
+    expect(
+      editContextTarget("index.html", {
+        id: "title",
+        hfId: "hf-1",
+        selector: ".title",
+        selectorIndex: 0,
+        label: "Title",
+      }),
+    ).toEqual({
+      file: "index.html",
+      id: "title",
+      hfId: "hf-1",
+      selector: ".title",
+      selectorIndex: 0,
+      name: "Title",
+    });
+  });
+
+  it("leaves the name out when the layer has none", () => {
+    expect(editContextTarget("index.html", { id: "title", label: "" })).toEqual({
+      file: "index.html",
+      id: "title",
+    });
   });
 });

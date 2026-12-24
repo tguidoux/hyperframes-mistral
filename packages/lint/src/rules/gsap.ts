@@ -1,3 +1,15 @@
+import { networkTimelineRegistrations } from "../networkTimeline";
+import { replaceBlockComments } from "../linearScans";
+import postcss from "postcss";
+import { styleRoot } from "../styleRoots";
+import {
+  gsapCallOffset,
+  containingCallOffset,
+  gsapRunsWhenScriptRuns,
+  timelineCallOffset,
+} from "../scriptPositions";
+import { readClipTiming } from "@hyperframes/parsers/composition-contract";
+import { readDataDurationSeconds } from "@hyperframes/parsers/media-duration";
 interface LintParsedGsap {
   animations: Array<{
     targetSelector: string;
@@ -11,6 +23,7 @@ interface LintParsedGsap {
     duration?: number;
     ease?: string;
     extras?: Record<string, unknown>;
+    hasUnresolvedVars?: boolean;
     resolvedStart?: number;
     /** True for an off-timeline `gsap.set(...)` (applied once at load). */
     global?: boolean;
@@ -27,6 +40,17 @@ async function loadParseGsapScript(): Promise<(script: string) => LintParsedGsap
   return mod.parseGsapScriptAcorn as unknown as (script: string) => LintParsedGsap;
 }
 
+interface LintParsedTimelineGroup {
+  name: string;
+  offset: number | null;
+  animations: LintParsedGsap["animations"];
+}
+
+async function loadParseGsapTimelines(): Promise<(script: string) => LintParsedTimelineGroup[]> {
+  const mod = await import("@hyperframes/parsers/gsap-parser");
+  return mod.parseGsapTimelines as unknown as (script: string) => LintParsedTimelineGroup[];
+}
+
 async function loadGsapScriptMotionPathFirstUseIndex(): Promise<(script: string) => number | null> {
   const mod = await import("@hyperframes/parsers/gsap-parser-acorn");
   return mod.gsapScriptMotionPathFirstUseIndex;
@@ -36,6 +60,7 @@ import type { HyperframeLintFinding, LintRule } from "../types";
 import type { OpenTag } from "../utils";
 import {
   readAttr,
+  readTagAttr,
   readDecodedAttr,
   truncateSnippet,
   stripJsComments,
@@ -43,6 +68,8 @@ import {
   WINDOW_TIMELINE_ASSIGN_PATTERN,
   TIMELINE_REGISTRY_OBJECT_LITERAL_PATTERN,
 } from "../utils";
+import { collectAllDeclaredVariableIds } from "./composition";
+import { findArrayTweenVars } from "./gsapVarsArray";
 
 // ── GSAP-specific types ────────────────────────────────────────────────────
 
@@ -55,20 +82,37 @@ type GsapWindow = {
   propertyValues: Record<string, string | number>;
   fromPropertyValues?: Record<string, string | number>;
   overwriteAuto: boolean;
-  immediateRender: boolean;
+  /** Explicit immediateRender option; undefined keeps the GSAP method default; "unread" when set but not static. */
+  immediateRender?: boolean | "unread";
   method: string;
   /** True for an off-timeline `gsap.set(...)` (applied once at load). */
   global?: boolean;
+  timelineVar?: string;
   raw: string;
 };
 
-type CompositionRange = {
-  id: string;
-  start: number;
-  end: number;
-};
-
 const SCENE_BOUNDARY_EPSILON_SECONDS = 0.05;
+const TWEEN_ENDPOINT_EPSILON_SECONDS = 0.001;
+
+/** Where two windows overlap; a zero-length one (a `set`) only by landing inside the other (`running`). */
+function windowOverlap(
+  a: GsapWindow,
+  b: GsapWindow,
+): { start: number; end: number; running?: GsapWindow } | null {
+  const aIsPoint = a.end <= a.position;
+  const bIsPoint = b.end <= b.position;
+  if (aIsPoint && bIsPoint) return null;
+  if (aIsPoint || bIsPoint) {
+    const [point, running] = aIsPoint ? [a, b] : [b, a];
+    const inside =
+      point.position > running.position + TWEEN_ENDPOINT_EPSILON_SECONDS &&
+      point.position < running.end - TWEEN_ENDPOINT_EPSILON_SECONDS;
+    return inside ? { start: point.position, end: point.position, running } : null;
+  }
+  const start = Math.max(a.position, b.position);
+  const end = Math.min(a.end, b.end);
+  return end - start > TWEEN_ENDPOINT_EPSILON_SECONDS ? { start, end } : null;
+}
 
 // Sentinel the GSAP parser assigns to a tween whose target it cannot statically
 // resolve to a concrete element (a computed variable, a helper call, etc.). It is
@@ -82,16 +126,13 @@ const UNRESOLVED_TARGET = "__unresolved__";
 function targetHasNoStableIdentity(selector: string, identity?: string): boolean {
   if (identity) return false;
   return (
-    selector === UNRESOLVED_TARGET || selector === "dwell/hold" || selector.startsWith("proxy → ")
+    selector === UNRESOLVED_TARGET || selector === "dwell/hold" || selector.startsWith("proxy ")
   );
 }
 
-// ── GSAP parsing utilities ─────────────────────────────────────────────────
+const targetKey = (win: GsapWindow): string => win.targetIdentity ?? win.targetSelector;
 
-function readRegisteredTimelineCompositionId(script: string): string | null {
-  const match = script.match(WINDOW_TIMELINE_ASSIGN_PATTERN);
-  return match?.[1] || match?.[2] || null;
-}
+// ── GSAP parsing utilities ─────────────────────────────────────────────────
 
 /** Strip a `__raw:` prefix the parser adds to unresolvable values. */
 function unwrapRaw(value: unknown): string | number | undefined {
@@ -99,6 +140,17 @@ function unwrapRaw(value: unknown): string | number | undefined {
   if (typeof value !== "string") return undefined;
   const code = value.startsWith("__raw:") ? value.slice(6) : value;
   return code.replace(/^\s*["']|["']\s*$/g, "");
+}
+
+function readImmediateRender(
+  animation: LintParsedGsap["animations"][number],
+): boolean | "unread" | undefined {
+  const value = animation.extras?.immediateRender;
+  if (typeof value === "boolean") return value;
+  const code = unwrapRaw(value);
+  if (code === "true") return true;
+  if (code === "false") return false;
+  return value !== undefined || animation.hasUnresolvedVars ? "unread" : undefined;
 }
 
 function extrasNumber(value: unknown): number {
@@ -122,51 +174,90 @@ function synthesizeWindowRaw(
   return `${timelineVar}.${anim.method}("${anim.targetSelector}", { ${entries.join(", ")} }, ${pos})`;
 }
 
+const GSAP_CACHE_LIMIT = 256;
+const parsedGsapScriptCache = new Map<string, LintParsedGsap>();
 const gsapWindowsCache = new Map<string, GsapWindow[]>();
+
+function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V): V {
+  if (cache.size >= GSAP_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+  return value;
+}
+
+async function cachedParseGsapScript(scriptContent: string): Promise<LintParsedGsap> {
+  const cached = parsedGsapScriptCache.get(scriptContent);
+  if (cached) return cached;
+  const parseGsapScript = await loadParseGsapScript();
+  return setBoundedCache(parsedGsapScriptCache, scriptContent, parseGsapScript(scriptContent));
+}
 
 async function cachedExtractGsapWindows(scriptContent: string): Promise<GsapWindow[]> {
   const cached = gsapWindowsCache.get(scriptContent);
   if (cached) return cached;
   const windows = await extractGsapWindows(scriptContent);
-  gsapWindowsCache.set(scriptContent, windows);
+  return setBoundedCache(gsapWindowsCache, scriptContent, windows);
+}
+
+function animationToGsapWindow(
+  timelineVar: string,
+  animation: LintParsedGsap["animations"][number],
+): GsapWindow | null {
+  const start =
+    animation.resolvedStart ?? (typeof animation.position === "number" ? animation.position : null);
+  if (start === null) return null;
+  const repeat = extrasNumber(animation.extras?.repeat);
+  const infiniteRepeat = repeat < 0;
+  const cycleCount = infiniteRepeat ? 1 : repeat > 0 ? repeat + 1 : 1;
+  const repeatDelay = repeat > 0 ? Math.max(0, extrasNumber(animation.extras?.repeatDelay)) : 0;
+  const effectiveDuration =
+    animation.method === "set"
+      ? 0
+      : (animation.duration ?? 0) * cycleCount + repeatDelay * Math.max(0, repeat);
+  return {
+    targetSelector: animation.targetSelector,
+    targetIdentity: animation.targetIdentity,
+    position: start,
+    end:
+      infiniteRepeat && animation.method !== "set"
+        ? Number.POSITIVE_INFINITY
+        : start + effectiveDuration,
+    properties: Object.keys(animation.properties),
+    propertyValues: animation.properties,
+    fromPropertyValues: animation.fromProperties,
+    overwriteAuto: unwrapRaw(animation.extras?.overwrite) === "auto",
+    immediateRender: readImmediateRender(animation),
+    method: animation.method,
+    global: animation.global,
+    timelineVar,
+    raw: synthesizeWindowRaw(timelineVar, animation),
+  };
+}
+
+async function extractGsapWindows(script: string): Promise<GsapWindow[]> {
+  if (!/gsap\.timeline/.test(script)) return [];
+  const parsed = await cachedParseGsapScript(script);
+  if (parsed.animations.length === 0) return [];
+  const windows: GsapWindow[] = [];
+  for (const animation of parsed.animations) {
+    const win = animationToGsapWindow(parsed.timelineVar, animation);
+    if (win) windows.push(win);
+  }
   return windows;
 }
 
-// fallow-ignore-next-line complexity
-async function extractGsapWindows(script: string): Promise<GsapWindow[]> {
+async function extractAllTimelineWindows(script: string): Promise<GsapWindow[]> {
   if (!/gsap\.timeline/.test(script)) return [];
-  const parseGsapScript = await loadParseGsapScript();
-  const parsed = parseGsapScript(script);
-  if (parsed.animations.length === 0) return [];
-
+  const parseTimelines = await loadParseGsapTimelines();
   const windows: GsapWindow[] = [];
-  for (const animation of parsed.animations) {
-    const start =
-      animation.resolvedStart ??
-      (typeof animation.position === "number" ? animation.position : null);
-    if (start === null) continue;
-    const repeat = extrasNumber(animation.extras?.repeat);
-    const infiniteRepeat = repeat < 0;
-    const cycleCount = infiniteRepeat ? 1 : repeat > 0 ? repeat + 1 : 1;
-    const effectiveDuration =
-      animation.method === "set" ? 0 : (animation.duration ?? 0) * cycleCount;
-    windows.push({
-      targetSelector: animation.targetSelector,
-      targetIdentity: animation.targetIdentity,
-      position: start,
-      end:
-        infiniteRepeat && animation.method !== "set"
-          ? Number.POSITIVE_INFINITY
-          : start + effectiveDuration,
-      properties: Object.keys(animation.properties),
-      propertyValues: animation.properties,
-      fromPropertyValues: animation.fromProperties,
-      overwriteAuto: unwrapRaw(animation.extras?.overwrite) === "auto",
-      immediateRender: unwrapRaw(animation.extras?.immediateRender) === "true",
-      method: animation.method,
-      global: animation.global,
-      raw: synthesizeWindowRaw(parsed.timelineVar, animation),
-    });
+  for (const group of parseTimelines(script)) {
+    if (group.offset === null) continue;
+    for (const animation of group.animations) {
+      const win = animationToGsapWindow(group.name, animation);
+      if (win) windows.push(win);
+    }
   }
   return windows;
 }
@@ -186,10 +277,59 @@ function stringValue(value: string | number | undefined): string | null {
   return null;
 }
 
+function fromToGroupSharesFromProperty(windows: GsapWindow[]): boolean {
+  if (windows.some((win) => win.fromPropertyValues === undefined)) return true;
+  const counts = new Map<string, number>();
+  for (const win of windows) {
+    for (const key of Object.keys(win.fromPropertyValues ?? {})) {
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+  }
+  return [...counts.values()].some((count) => count >= 2);
+}
+
 function zeroValue(value: string | number | undefined): boolean {
   if (typeof value === "number") return value === 0;
   if (typeof value !== "string") return false;
   return Number(value.trim()) === 0;
+}
+
+function isGsapColorProperty(property: string): boolean {
+  const normalized = property.toLowerCase();
+  return (
+    !normalized.startsWith("--") &&
+    (normalized.endsWith("color") || normalized === "fill" || normalized === "stroke")
+  );
+}
+
+function collectStaticCssVariableDefinitions(
+  tags: readonly OpenTag[],
+  styles: LintContext["styles"],
+): Set<string> {
+  const definitions = new Set<string>();
+  const sources = [
+    ...styles.map((style) => style.content),
+    ...tags.map((tag) => readDecodedAttr(tag.raw, "style") ?? ""),
+  ];
+  const definitionPattern = /(?:^|[;{])[^\S\r\n\u2028\u2029]*(--[A-Za-z0-9_-]+)\s*:/gm;
+  for (const source of sources) {
+    const withoutComments = replaceBlockComments(source, " ");
+    for (const match of withoutComments.matchAll(definitionPattern)) {
+      if (match[1]) definitions.add(match[1]);
+    }
+  }
+  for (const id of collectAllDeclaredVariableIds(tags) ?? []) definitions.add(`--${id}`);
+  return definitions;
+}
+
+function cssVariableReferencesWithoutFallback(value: unknown): string[] {
+  const text = unwrapRaw(value);
+  if (typeof text !== "string") return [];
+  const variables: string[] = [];
+  for (const match of text.matchAll(/var\(\s*(--[A-Za-z0-9_-]+)\s*(,)?/g)) {
+    if (match[1] && !match[2]) variables.push(match[1]);
+  }
+  return variables;
 }
 
 function isHiddenGsapState(values: Record<string, string | number>): boolean {
@@ -203,6 +343,22 @@ function isHiddenGsapState(values: Record<string, string | number>): boolean {
   );
 }
 
+function hiddenSetTargetSelectors(target: string, aliases: Map<string, string>): string[] {
+  const parts =
+    target.startsWith("[") && target.endsWith("]") ? target.slice(1, -1).split(",") : [target];
+  return parts
+    .flatMap((part) => {
+      const trimmed = part.trim();
+      const resolved =
+        /^(["'`])([^"'`]+)\1$/.exec(trimmed)?.[2] ??
+        /^[\w$.]+\.querySelector(?:All)?\(\s*(["'`])([^"'`]+)\1\s*\)$/.exec(trimmed)?.[2] ??
+        aliases.get(trimmed);
+      return resolved === undefined ? [] : resolved.split(",");
+    })
+    .map((selector) => selector.trim())
+    .filter((selector) => selector.length > 0);
+}
+
 function extractStandaloneHiddenSelectors(script: string): Set<string> {
   const selectors = new Set<string>();
   const source = stripJsComments(script);
@@ -213,17 +369,22 @@ function extractStandaloneHiddenSelectors(script: string): Set<string> {
   )) {
     aliases.set(match[1] ?? "", match[3] ?? "");
   }
-  const pattern = /gsap\.set\s*\(\s*([^,]+?)\s*,\s*\{([\s\S]*?)\}\s*\)/g;
+  for (const match of source.matchAll(
+    /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[\w$.]+\.querySelector(?:All)?\(\s*(["'`])([^"'`]+)\2\s*\)/g,
+  )) {
+    aliases.set(match[1] ?? "", match[3] ?? "");
+  }
+  const pattern =
+    /gsap\.set\s*\(\s*(\[[^[\]]*\]|"[^"]*"|'[^']*'|`[^`]*`|[\w$.]+\.querySelector(?:All)?\(\s*(?:"[^"]*"|'[^']*'|`[^`]*`)\s*\)|[^,()[\]]+?)\s*,\s*\{([\s\S]*?)\}\s*\)/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(source)) !== null) {
     // Skip callback/handler bodies; keep IIFEs (they run at parse time).
     if (indexInsideNonIifeRange(match.index, source, functionRanges)) continue;
-    const target = (match[1] ?? "").trim();
-    const selector = /^(["'`])([^"'`]+)\1$/.exec(target)?.[2] ?? aliases.get(target);
-    if (!selector) continue;
+    const targets = hiddenSetTargetSelectors((match[1] ?? "").trim(), aliases);
+    if (targets.length === 0) continue;
     const body = match[2] ?? "";
     if (/(?:opacity|autoAlpha)\s*:\s*0(?:\.0+)?\s*(?:,|$)/.test(body)) {
-      selectors.add(selector);
+      for (const selector of targets) selectors.add(selector);
     }
   }
   return selectors;
@@ -262,29 +423,6 @@ function makesOverlayVisible(win: GsapWindow): boolean {
   return isVisibleGsapState(win.propertyValues);
 }
 
-function isSceneBoundaryExit(win: GsapWindow): boolean {
-  if (win.end <= win.position) return false;
-  if (win.method !== "to" && win.method !== "fromTo") return false;
-  return isHiddenGsapState(win.propertyValues);
-}
-
-function isHardKillSet(win: GsapWindow, selector: string, boundary: number): boolean {
-  return (
-    win.method === "set" &&
-    win.targetSelector === selector &&
-    Math.abs(win.position - boundary) <= SCENE_BOUNDARY_EPSILON_SECONDS &&
-    isHiddenGsapState(win.propertyValues)
-  );
-}
-
-function hiddenStateLiteral(values: Record<string, string | number>): string {
-  if (zeroValue(values.autoAlpha)) return "{ autoAlpha: 0 }";
-  if (zeroValue(values.opacity)) return "{ opacity: 0 }";
-  if (stringValue(values.visibility)?.toLowerCase() === "hidden") return '{ visibility: "hidden" }';
-  if (stringValue(values.display)?.toLowerCase() === "none") return '{ display: "none" }';
-  return "{ opacity: 0 }";
-}
-
 function findTagEnd(source: string, tag: OpenTag): number {
   const escapedTagName = tag.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const pattern = new RegExp(`<\\/?${escapedTagName}\\b[^>]*>`, "gi");
@@ -304,29 +442,6 @@ function findTagEnd(source: string, tag: OpenTag): number {
   return source.length;
 }
 
-function collectCompositionRanges(source: string, tags: OpenTag[]): CompositionRange[] {
-  return tags
-    .map((tag) => {
-      const id = readDecodedAttr(tag.raw, "data-composition-id");
-      if (!id) return null;
-      return {
-        id,
-        start: tag.index,
-        end: findTagEnd(source, tag),
-      };
-    })
-    .filter((range) => range !== null);
-}
-
-function findContainingCompositionId(tag: OpenTag, ranges: CompositionRange[]): string | null {
-  let match: CompositionRange | null = null;
-  for (const range of ranges) {
-    if (tag.index < range.start || tag.index >= range.end) continue;
-    if (!match || range.start >= match.start) match = range;
-  }
-  return match?.id || null;
-}
-
 // A tag's `class` attribute, split into tokens, but only when it carries the
 // `clip` marker class — the common "is this a clip element?" filter used by
 // several rules that walk every tag looking for clips.
@@ -336,39 +451,6 @@ function getClipTagClasses(tag: OpenTag): ClipTagClasses | null {
   const classAttr = readAttr(tag.raw, "class") || "";
   const classes = classAttr.split(/\s+/).filter(Boolean);
   return classes.includes("clip") ? { classAttr, classes } : null;
-}
-
-function collectClipStartBoundariesByComposition(
-  source: string,
-  tags: OpenTag[],
-): Map<string, number[]> {
-  const ranges = collectCompositionRanges(source, tags);
-  const boundaries = new Map<string, Set<number>>();
-
-  for (const tag of tags) {
-    if (!getClipTagClasses(tag)) continue;
-    const compositionId = findContainingCompositionId(tag, ranges);
-    if (!compositionId) continue;
-    const start = numberValue(readAttr(tag.raw, "data-start") ?? undefined);
-    if (start == null || start <= 0) continue;
-    const compositionBoundaries = boundaries.get(compositionId) ?? new Set<number>();
-    compositionBoundaries.add(start);
-    boundaries.set(compositionId, compositionBoundaries);
-  }
-
-  return new Map(
-    [...boundaries.entries()].map(([compositionId, values]) => [
-      compositionId,
-      [...values].sort((a, b) => a - b),
-    ]),
-  );
-}
-
-function findMatchingSceneBoundary(time: number, boundaries: number[]): number | null {
-  for (const boundary of boundaries) {
-    if (Math.abs(time - boundary) <= SCENE_BOUNDARY_EPSILON_SECONDS) return boundary;
-  }
-  return null;
 }
 
 function readStyleProperty(style: string, property: string): string | null {
@@ -413,10 +495,35 @@ function styleLooksFullFrameOverlay(style: string): boolean {
   return coversFrame && styleHasOpaqueBackground(style);
 }
 
+// The `[selectorList, body]` pairs `/(?<![^{}])([^{}]+)\{([^}]+)\}/g` matches, found in linear
+// time: a run of non-braces, then `{`, then everything up to the next `}`. The next `}` is cached,
+// because rescanning for it from every `{` is quadratic on a style with many `{` and no `}`.
+function styleRuleBodies(css: string): Array<[selectorList: string, body: string]> {
+  const out: Array<[string, string]> = [];
+  let start = 0;
+  let close = 0;
+  while (start < css.length) {
+    let brace = start;
+    while (brace < css.length && css[brace] !== "{" && css[brace] !== "}") brace++;
+    if (brace === css.length) break;
+    if (css[brace] === "{" && brace > start) {
+      if (close !== -1 && close <= brace) close = css.indexOf("}", brace + 1);
+      if (close === -1) break;
+      if (close > brace + 1) {
+        out.push([css.slice(start, brace), css.slice(brace + 1, close)]);
+        start = close + 1;
+        continue;
+      }
+    }
+    start = brace + 1;
+  }
+  return out;
+}
+
 function collectSimpleStyleRules(styles: LintContext["styles"]): Map<string, string> {
   const rules = new Map<string, string>();
   for (const style of styles) {
-    for (const [, selectorList, body] of style.content.matchAll(/([^{}]+)\{([^}]+)\}/g)) {
+    for (const [selectorList, body] of styleRuleBodies(style.content)) {
       if (!selectorList || !body) continue;
       for (const selector of selectorList.split(",")) {
         const token = selector.trim();
@@ -430,15 +537,15 @@ function collectSimpleStyleRules(styles: LintContext["styles"]): Map<string, str
 
 function tagSimpleSelectors(tag: OpenTag): string[] {
   const selectors: string[] = [];
-  const id = readAttr(tag.raw, "id");
+  const id = readTagAttr(tag, "id");
   if (id) selectors.push(`#${id}`);
-  const classes = readAttr(tag.raw, "class")?.split(/\s+/).filter(Boolean) ?? [];
+  const classes = readTagAttr(tag, "class")?.split(/\s+/).filter(Boolean) ?? [];
   for (const className of classes) selectors.push(`.${className}`);
   return selectors;
 }
 
 function combinedTagStyle(tag: OpenTag, styleRules: Map<string, string>): string {
-  const styles = [readAttr(tag.raw, "style") || ""];
+  const styles = [readTagAttr(tag, "style") || ""];
   for (const selector of tagSimpleSelectors(tag)) {
     const ruleStyle = styleRules.get(selector);
     if (ruleStyle) styles.push(ruleStyle);
@@ -551,7 +658,9 @@ function extractStandaloneGsapTransformCalls(script: string): GsapTransformCall[
     const method = match[1] ?? "set";
     const selector = match[3] ?? "";
     const propsBody = match[4] ?? "";
-    const properties = [...propsBody.matchAll(/([A-Za-z_$][\w$]*)\s*:/g)].map((m) => m[1] ?? "");
+    const properties = [...propsBody.matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)\s*:/g)].map(
+      (m) => m[1] ?? "",
+    );
     calls.push({ method, selector, properties, raw: truncateSnippet(match[0]) ?? match[0] });
   }
   return calls;
@@ -565,8 +674,12 @@ function scanScriptsForRegexMatches(
   scripts: LintContext["scripts"],
   pattern: RegExp,
   options: { stripComments: boolean; contextBefore: number; contextAfter: number },
-): Array<{ match: RegExpExecArray; snippet: string }> {
-  const hits: Array<{ match: RegExpExecArray; snippet: string }> = [];
+): Array<{ match: RegExpExecArray; snippet: string; script: LintContext["scripts"][number] }> {
+  const hits: Array<{
+    match: RegExpExecArray;
+    snippet: string;
+    script: LintContext["scripts"][number];
+  }> = [];
   for (const script of scripts) {
     const content = options.stripComments ? stripJsComments(script.content) : script.content;
     const regex = new RegExp(pattern.source, pattern.flags);
@@ -577,7 +690,7 @@ function scanScriptsForRegexMatches(
         content.length,
         match.index + match[0].length + options.contextAfter,
       );
-      hits.push({ match, snippet: content.slice(contextStart, contextEnd) });
+      hits.push({ match, snippet: content.slice(contextStart, contextEnd), script });
     }
   }
   return hits;
@@ -601,10 +714,39 @@ function isRelativeTweenValue(value: string | number | undefined): boolean {
 // live animated geometry, so their result depends on the worker's own seek
 // order. Transform-invariant layout reads (intrinsic size, path geometry) give
 // the same answer on every worker as long as layout itself is not animated.
-const TRANSFORM_SENSITIVE_READ =
-  /\.getBoundingClientRect\s*\(|\bgetComputedStyle\s*\(|\bgsap\.getProperty\s*\(/;
+const GEOMETRY_READ = /\.getBoundingClientRect\s*\(|\bgsap\.getProperty\s*\(/;
+const NON_GEOMETRY_COMPUTED_PROP =
+  /^\s*\.\s*(?:color|backgroundColor|borderColor|borderTopColor|borderRightColor|borderBottomColor|borderLeftColor|outlineColor|textDecorationColor|fill|stroke|fontFamily|fontWeight|fontStyle|textAlign|textTransform|whiteSpace)\b|^\s*\.\s*getPropertyValue\s*\(\s*["']--[^"']+["']\s*\)/;
 const TRANSFORM_INVARIANT_READ =
   /\.(?:getTotalLength|getBBox)\s*\(|\.(?:offsetWidth|offsetHeight|clientWidth|clientHeight)\b/;
+
+function findClosingParen(text: string, openIndex: number): number {
+  let depth = 0;
+  for (let i = openIndex; i < text.length; i++) {
+    if (text[i] === "(") depth += 1;
+    else if (text[i] === ")" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function classifyComputedStyleReads(body: string): "geometry" | "style" | null {
+  let sawStyle = false;
+  for (const match of body.matchAll(/\bgetComputedStyle\s*\(/g)) {
+    const open = (match.index ?? 0) + match[0].length - 1;
+    const close = findClosingParen(body, open);
+    if (close < 0 || !NON_GEOMETRY_COMPUTED_PROP.test(body.slice(close + 1))) return "geometry";
+    sawStyle = true;
+  }
+  return sawStyle ? "style" : null;
+}
+
+function classifyFunctionValueRead(body: string): "geometry" | "style" | "layout" | null {
+  if (GEOMETRY_READ.test(body)) return "geometry";
+  const computed = classifyComputedStyleReads(body);
+  if (computed === "geometry") return "geometry";
+  if (TRANSFORM_INVARIANT_READ.test(body)) return "layout";
+  return computed;
+}
 // Measurement set for CALLBACK analysis: gsap.getProperty is deliberately
 // excluded — callbacks that read animated values to drive derived output
 // (scramble text, typewriter cursors) are per-frame deterministic and
@@ -612,7 +754,11 @@ const TRANSFORM_INVARIANT_READ =
 const CALLBACK_MEASUREMENT_PATTERN =
   /\.(?:getBoundingClientRect|getTotalLength|getBBox)\s*\(|\bgetComputedStyle\s*\(|\.(?:offsetWidth|offsetHeight|clientWidth|clientHeight)\b/;
 
+const tagsByTokenCache = new WeakMap<OpenTag[], Map<string, OpenTag[]>>();
+
 function indexTagsByToken(tags: OpenTag[]): Map<string, OpenTag[]> {
+  const cached = tagsByTokenCache.get(tags);
+  if (cached) return cached;
   const tagsByToken = new Map<string, OpenTag[]>();
   const addToken = (token: string, tag: OpenTag): void => {
     const list = tagsByToken.get(token);
@@ -620,11 +766,12 @@ function indexTagsByToken(tags: OpenTag[]): Map<string, OpenTag[]> {
     else tagsByToken.set(token, [tag]);
   };
   for (const tag of tags) {
-    const id = readAttr(tag.raw, "id");
+    const id = readTagAttr(tag, "id");
     if (id) addToken(`#${id}`, tag);
-    for (const cls of readAttr(tag.raw, "class")?.split(/\s+/).filter(Boolean) ?? [])
+    for (const cls of readTagAttr(tag, "class")?.split(/\s+/).filter(Boolean) ?? [])
       addToken(`.${cls}`, tag);
   }
+  tagsByTokenCache.set(tags, tagsByToken);
   return tagsByToken;
 }
 
@@ -770,8 +917,7 @@ function sliceExpression(source: string, start: number): string {
 type ParsedFunctionValue = { firstParam: string | null; body: string };
 
 function normalizeFirstParam(raw: string): string | null {
-  let param = raw.trim().replace(/=.*$/, "").trim();
-  param = param.replace(/\s*:\s*[\w$|<>,\s[\].]+$/, "").trim();
+  const param = (raw.split(/[=:]/)[0] ?? "").trim();
   if (!param || /^[[{]/.test(param)) return null;
   if (!/^[A-Za-z_$][\w$]*$/.test(param)) return null;
   return param;
@@ -781,7 +927,7 @@ function normalizeFirstParam(raw: string): string | null {
 function parseFunctionValueSource(code: string): ParsedFunctionValue | null {
   const src = code.trim();
   const match =
-    src.match(/^(?:async\s+)?function\s*[\w$]*\s*\(([^)]*)\)/) ??
+    src.match(/^(?:async\s+)?function(?:\s+[\w$]+)?\s*\(([^)]*)\)/) ??
     src.match(/^(?:async\s*)?\(([^)]*)\)\s*=>/) ??
     src.match(/^(?:async\s*)?([A-Za-z_$][\w$]*)\s*=>/);
   if (!match) return null;
@@ -886,12 +1032,33 @@ function expressionReachesMeasurement(expression: string, measuring: Set<string>
   return false;
 }
 
+const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
+
+// Whether `id` is `parts` in order with a gap of non-line-terminators between each pair, the
+// language of `^a.*b.*c$`, checked with leftmost indexOf so time stays linear in the id.
+function matchesTemplateParts(id: string, parts: string[]): boolean {
+  const first = parts[0] ?? "";
+  const last = parts[parts.length - 1] ?? "";
+  if (parts.length === 1) return id === first;
+  if (!id.startsWith(first)) return false;
+  let at = first.length;
+  for (const part of parts.slice(1, -1)) {
+    const found = id.indexOf(part, at);
+    if (found === -1 || LINE_TERMINATOR.test(id.slice(at, found))) return false;
+    at = found + part.length;
+  }
+  const end = id.length - last.length;
+  return end >= at && id.endsWith(last) && !LINE_TERMINATOR.test(id.slice(at, end));
+}
+
 // Resolve script-level element variables to the simple selector tokens they can
 // denote: literal getElementById/querySelector lookups, template-literal ids
 // matched against the document's actual ids, and script-assigned class names
 // (createElementNS + setAttribute("class", ...)). Anything else stays unresolved.
-function resolveScriptElementTokens(source: string, tags: OpenTag[]): Map<string, Set<string>> {
-  const documentIds = tags.map((tag) => readAttr(tag.raw, "id")).filter((id) => id !== null);
+function resolveScriptElementTokens(
+  source: string,
+  documentIds: readonly string[],
+): Map<string, Set<string>> {
   const tokensByVar = new Map<string, Set<string>>();
   const add = (name: string, token: string): void => {
     const tokens = tokensByVar.get(name) ?? new Set<string>();
@@ -912,9 +1079,8 @@ function resolveScriptElementTokens(source: string, tags: OpenTag[]): Map<string
     // A template with no literal segments (`getElementById(\`${name}\`)`) would
     // match EVERY id in the document — treat it as unresolved instead.
     if (staticParts.every((part) => part === "")) continue;
-    const idPattern = new RegExp(`^${staticParts.map(escapeRegExp).join(".*")}$`);
     for (const id of documentIds) {
-      if (idPattern.test(id)) add(match[1] ?? "", `#${id}`);
+      if (matchesTemplateParts(id, staticParts)) add(match[1] ?? "", `#${id}`);
     }
   }
   for (const match of source.matchAll(
@@ -923,11 +1089,13 @@ function resolveScriptElementTokens(source: string, tags: OpenTag[]): Map<string
     for (const token of targetedSelectorTokens(match[3] ?? "")) add(match[1] ?? "", token);
   }
   for (const match of source.matchAll(
-    /\b([A-Za-z_$][\w$]*)\.setAttribute\(\s*(["'])class\2\s*,\s*(["'])([^"'`]*)\3/g,
+    /(?<![\w$])([A-Za-z_$][\w$]*)\.setAttribute\(\s*(["'])class\2\s*,\s*(["'])([^"'`]*)\3/g,
   )) {
     for (const cls of (match[4] ?? "").split(/\s+/).filter(Boolean)) add(match[1] ?? "", `.${cls}`);
   }
-  for (const match of source.matchAll(/\b([A-Za-z_$][\w$]*)\.className\s*=\s*(["'])([^"'`]*)\2/g)) {
+  for (const match of source.matchAll(
+    /(?<![\w$])([A-Za-z_$][\w$]*)\.className\s*=\s*(["'])([^"'`]*)\2/g,
+  )) {
     for (const cls of (match[3] ?? "").split(/\s+/).filter(Boolean)) add(match[1] ?? "", `.${cls}`);
   }
   return tokensByVar;
@@ -965,7 +1133,7 @@ function gsapDasharrayValueLooksMultiComponent(valueSource: string): boolean {
 /** Byte ranges of every function body (declarations, expressions, block arrows). */
 function collectFunctionBodyRanges(source: string): Array<{ start: number; end: number }> {
   const ranges: Array<{ start: number; end: number }> = [];
-  const openerPatterns = [/\bfunction\b[^{;()]*\([^)]*\)\s*\{/g, /=>\s*\{/g];
+  const openerPatterns = [/\bfunction\b(?:(?!\bfunction\b)[^{;()])*\([^)]*\)\s*\{/g, /=>\s*\{/g];
   for (const pattern of openerPatterns) {
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(source)) !== null) {
@@ -1007,6 +1175,27 @@ function indexInsideNonIifeRange(
 // opacity to EXACTLY zero. The declaration regex is boundary-anchored so
 // `opacity: 0.98` never matches; it ends at `;` or end of input, which also
 // catches a final declaration without a trailing semicolon.
+function cssRuleSubjects(
+  styles: LintContext["styles"],
+): Array<{ declarations: string[]; subjects: string[] }> {
+  const rules: Array<{ declarations: string[]; subjects: string[] }> = [];
+  for (const style of styles) {
+    let root: postcss.Root;
+    try {
+      root = styleRoot(style);
+    } catch {
+      continue;
+    }
+    root.walkRules((rule) => {
+      const subjects = rule.selectors.flatMap(
+        (selector) => /[#.][a-zA-Z0-9_-]+$/.exec(selector.trim())?.[0] ?? [],
+      );
+      if (subjects.length) rules.push({ declarations: rule.nodes.map(String), subjects });
+    });
+  }
+  return rules;
+}
+
 function collectCssOpacityZeroSelectors(
   styles: LintContext["styles"],
   tags: OpenTag[],
@@ -1014,14 +1203,9 @@ function collectCssOpacityZeroSelectors(
   const selectors = new Set<string>();
   const opacityExactlyZero = /opacity\s*:\s*0(?:\.0+)?\s*(?:;|$)/;
 
-  for (const style of styles) {
-    for (const [, selector, body] of style.content.matchAll(
-      /([#.][a-zA-Z0-9_-]+)\s*\{([^}]+)\}/g,
-    )) {
-      if (body && opacityExactlyZero.test(body)) {
-        selectors.add((selector ?? "").trim());
-      }
-    }
+  for (const { declarations, subjects } of cssRuleSubjects(styles)) {
+    if (!declarations.some((declaration) => opacityExactlyZero.test(declaration))) continue;
+    for (const subject of subjects) selectors.add(subject);
   }
 
   for (const tag of tags) {
@@ -1036,14 +1220,156 @@ function collectCssOpacityZeroSelectors(
   return selectors;
 }
 
+type EnclosingClipWindow = {
+  clipId: string | undefined;
+  compId: string | undefined;
+  start: number;
+  end: number;
+};
+
+const SIMPLE_ID_SELECTOR = /^#[A-Za-z0-9_-]+$/;
+const roundHundredths = (seconds: number): number => Math.round(seconds * 100) / 100;
+
+/** Map unique `#id` selectors inside timed clips (`data-start` + `data-duration`) to their enclosing clip window. */
+function collectEnclosingClipWindows(
+  tags: readonly OpenTag[],
+  rootTag: OpenTag | null | undefined,
+): Map<string, EnclosingClipWindow> {
+  const result = new Map<string, EnclosingClipWindow>();
+  const duplicateIds = new Set<string>();
+  const clipStack: Array<{ closeIndex: number; window: EnclosingClipWindow }> = [];
+  for (const tag of tags) {
+    while (clipStack.length > 0 && tag.index >= clipStack[clipStack.length - 1]!.closeIndex) {
+      clipStack.pop();
+    }
+    if (
+      tag !== rootTag &&
+      tag.closeIndex !== undefined &&
+      readTagAttr(tag, "data-composition-src") === null
+    ) {
+      const timing = readClipTiming({ getAttribute: (name) => readTagAttr(tag, name) });
+      if (timing.start !== null && timing.end !== null && timing.end > timing.start) {
+        clipStack.push({
+          closeIndex: tag.closeIndex,
+          window: {
+            clipId: readTagAttr(tag, "id") ?? undefined,
+            compId: readTagAttr(tag, "data-composition-id") ?? undefined,
+            start: timing.start,
+            end: timing.end,
+          },
+        });
+      }
+    }
+    const id = readTagAttr(tag, "id");
+    const active = clipStack[clipStack.length - 1]?.window;
+    if (!id || !active) continue;
+    const selector = `#${id}`;
+    if (result.has(selector)) {
+      duplicateIds.add(selector);
+      result.delete(selector);
+    } else if (!duplicateIds.has(selector)) {
+      result.set(selector, active);
+    }
+  }
+  return result;
+}
+
+function scriptRegistersTimelineForId(scriptContent: string, clipId: string | undefined): boolean {
+  if (!clipId) return false;
+  const escaped = clipId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`__timelines\\s*\\[\\s*["']${escaped}["']\\s*\\]`).test(scriptContent);
+}
+
+function tweenOvershootFinding(
+  win: GsapWindow,
+  declaredDuration: number | null,
+  clipWindowsById: Map<string, EnclosingClipWindow>,
+  scriptContent: string,
+): HyperframeLintFinding | null {
+  if (win.global || !Number.isFinite(win.end)) return null;
+  if (
+    declaredDuration !== null &&
+    declaredDuration > 0 &&
+    win.end > declaredDuration + SCENE_BOUNDARY_EPSILON_SECONDS
+  ) {
+    const start = roundHundredths(win.position);
+    const end = roundHundredths(win.end);
+    const limit = roundHundredths(declaredDuration);
+    return {
+      code: "gsap_tween_exceeds_duration",
+      severity: "warning",
+      message: `GSAP ${win.method} on "${win.targetSelector}" runs from ${start}s to ${end}s, past the composition's ${limit}s data-duration, so the animation is cut off before finishing.`,
+      selector: win.targetSelector,
+      fixHint: `Shorten or start the tween earlier so it ends at or before ${limit}s, or extend the composition's data-duration to at least ${end}s.`,
+      snippet: truncateSnippet(win.raw),
+    };
+  }
+  if (!SIMPLE_ID_SELECTOR.test(win.targetSelector)) return null;
+  const clip = clipWindowsById.get(win.targetSelector);
+  if (
+    !clip ||
+    scriptRegistersTimelineForId(scriptContent, clip.clipId) ||
+    scriptRegistersTimelineForId(scriptContent, clip.compId)
+  ) {
+    return null;
+  }
+  if (win.position >= clip.end || win.end <= clip.end + SCENE_BOUNDARY_EPSILON_SECONDS) return null;
+  const start = roundHundredths(win.position);
+  const end = roundHundredths(win.end);
+  const clipStart = roundHundredths(clip.start);
+  const clipEnd = roundHundredths(clip.end);
+  return {
+    code: "gsap_tween_exceeds_duration",
+    severity: "warning",
+    message: `GSAP ${win.method} on "${win.targetSelector}" runs from ${start}s to ${end}s, past its enclosing clip's window (${clipStart}s to ${clipEnd}s), so it is still animating when the beat ends.`,
+    selector: win.targetSelector,
+    fixHint: `Finish the tween at or before ${clipEnd}s, or extend the enclosing clip's data-duration to cover ${end}s.`,
+    snippet: truncateSnippet(win.raw),
+  };
+}
+
 // ── GSAP rules ─────────────────────────────────────────────────────────────
 
 // fallow-ignore-next-line complexity
 export const gsapRules: LintRule<LintContext>[] = [
+  // gsap_undefined_css_variable
+  async ({ tags, styles, scripts }) => {
+    const definedVariables = collectStaticCssVariableDefinitions(tags, styles);
+    const findings: HyperframeLintFinding[] = [];
+    const reported = new Set<string>();
+    for (const script of scripts) {
+      for (const win of await cachedExtractGsapWindows(script.content)) {
+        for (const values of [win.fromPropertyValues, win.propertyValues]) {
+          for (const [property, value] of Object.entries(values ?? {})) {
+            if (!isGsapColorProperty(property)) continue;
+            for (const variable of cssVariableReferencesWithoutFallback(value)) {
+              if (definedVariables.has(variable)) continue;
+              const key = `${win.targetSelector}|${property}|${variable}`;
+              if (reported.has(key)) continue;
+              reported.add(key);
+              findings.push({
+                code: "gsap_undefined_css_variable",
+                severity: "warning",
+                message: `GSAP ${property} on "${win.targetSelector}" uses ${variable}, but no static CSS or composition-variable declaration defines it. The computed color may become invalid or transparent.`,
+                selector: win.targetSelector,
+                fixHint: `Define ${variable} in applicable CSS, declare "${variable.slice(2)}" in data-composition-variables, or add a var() fallback such as var(${variable}, #fff).`,
+                snippet: truncateSnippet(win.raw),
+              });
+            }
+          }
+        }
+      }
+    }
+    return findings;
+  },
+
   // overlapping_gsap_tweens + gsap_animates_clip_element
   // fallow-ignore-next-line complexity
-  async ({ source, tags, scripts, styles, rootCompositionId }) => {
+  async ({ tags, scripts, styles }) => {
     const findings: HyperframeLintFinding[] = [];
+    const authoredHiddenSelectors = new Set(
+      scripts.flatMap((script) => [...extractStandaloneHiddenSelectors(script.content)]),
+    );
 
     // Build clip element selector map
     type ClipInfo = { tag: string; id: string; classes: string };
@@ -1064,121 +1390,161 @@ export const gsapRules: LintRule<LintContext>[] = [
       }
     }
 
-    const clipStartBoundariesByComposition = collectClipStartBoundariesByComposition(source, tags);
     const styleRules = collectSimpleStyleRules(styles);
     const reportedVisibleOverlayKeys = new Set<string>();
+    const visibleOverlays = tags.flatMap((tag) => {
+      const selectors = tagSimpleSelectors(tag);
+      if (selectors.length === 0) return [];
+      const authoredStyle = combinedTagStyle(tag, styleRules);
+      if (!authoredStyle || !styleLooksFullFrameOverlay(authoredStyle)) return [];
+      if (styleHasHiddenInitialState(authoredStyle)) return [];
+      return [{ tag, selectors, overlayKey: readTagAttr(tag, "id") || String(tag.index) }];
+    });
+    const overlaysByToken = new Map<string, number[]>();
+    visibleOverlays.forEach(({ selectors }, at) => {
+      for (const token of selectors) {
+        const list = overlaysByToken.get(token);
+        if (list) list.push(at);
+        else overlaysByToken.set(token, [at]);
+      }
+    });
 
     for (const script of scripts) {
-      const localTimelineCompId = readRegisteredTimelineCompositionId(script.content);
       const gsapWindows = await cachedExtractGsapWindows(script.content);
-      const clipStartBoundaries =
-        clipStartBoundariesByComposition.get(localTimelineCompId || rootCompositionId || "") ?? [];
 
       // overlapping_gsap_tweens
       for (let i = 0; i < gsapWindows.length; i++) {
         const left = gsapWindows[i];
         if (!left) continue;
-        if (left.end <= left.position) continue;
         // Unresolved targets are unknown elements: two of them are not provably
         // the same element, so an overlap between them cannot be asserted.
         if (targetHasNoStableIdentity(left.targetSelector, left.targetIdentity)) continue;
         for (let j = i + 1; j < gsapWindows.length; j++) {
           const right = gsapWindows[j];
           if (!right) continue;
-          if (right.end <= right.position) continue;
           const leftIdentity = left.targetIdentity ?? left.targetSelector;
           const rightIdentity = right.targetIdentity ?? right.targetSelector;
           if (leftIdentity !== rightIdentity) continue;
-          const overlapStart = Math.max(left.position, right.position);
-          const overlapEnd = Math.min(left.end, right.end);
-          if (overlapEnd <= overlapStart) continue;
+          const overlap = windowOverlap(left, right);
+          if (!overlap) continue;
           if (left.overwriteAuto || right.overwriteAuto) continue;
           const sharedProperties = left.properties.filter((prop) =>
             right.properties.includes(prop),
           );
           if (sharedProperties.length === 0) continue;
+          const properties = sharedProperties.join(", ");
+          const { running } = overlap;
           findings.push({
             code: "overlapping_gsap_tweens",
             severity: "warning",
-            message: `GSAP tweens overlap on "${left.targetSelector}" for ${sharedProperties.join(", ")} between ${overlapStart.toFixed(2)}s and ${overlapEnd.toFixed(2)}s.`,
+            message: running
+              ? `A GSAP set on "${left.targetSelector}" for ${properties} fires at ${overlap.start.toFixed(2)}s while a tween on it is still running (${running.position.toFixed(2)}s to ${running.end.toFixed(2)}s).`
+              : `GSAP tweens overlap on "${left.targetSelector}" for ${properties} between ${overlap.start.toFixed(2)}s and ${overlap.end.toFixed(2)}s.`,
             selector: left.targetSelector,
-            fixHint: 'Shorten the earlier tween, move the later tween, or add `overwrite: "auto"`.',
+            fixHint: running
+              ? `Let the tween finish before the set fires: move the set to ${running.end.toFixed(2)}s or later, or shorten the tween. Played in order the set wins; seeked (scrub, export) the tween can win, so an old state stays visible.`
+              : 'Shorten the earlier tween, move the later tween, or add `overwrite: "auto"`.',
             snippet: truncateSnippet(`${left.raw}\n${right.raw}`),
           });
         }
       }
 
-      // gsap_exit_missing_hard_kill
-      if (clipStartBoundaries.length > 0) {
-        for (const win of gsapWindows) {
-          // Unresolved targets are unknown elements: you cannot assert a missing
-          // hard kill on one, and a `tl.set("__unresolved__", ...)` hint is meaningless.
-          if (win.targetSelector === UNRESOLVED_TARGET) continue;
-          if (!isSceneBoundaryExit(win)) continue;
-          const boundary = findMatchingSceneBoundary(win.end, clipStartBoundaries);
-          if (boundary == null) continue;
-          const hasHardKill = gsapWindows.some((candidate) =>
-            isHardKillSet(candidate, win.targetSelector, boundary),
+      // gsap_repeated_fromto_without_baseline
+      const fromToWindowsBySelector = new Map<string, GsapWindow[]>();
+      for (const win of gsapWindows) {
+        if (
+          win.method !== "fromTo" ||
+          win.immediateRender === false ||
+          win.immediateRender === "unread"
+        )
+          continue;
+        if (targetHasNoStableIdentity(win.targetSelector, win.targetIdentity)) continue;
+        const target = targetKey(win);
+        const windows = fromToWindowsBySelector.get(target) ?? [];
+        windows.push(win);
+        fromToWindowsBySelector.set(target, windows);
+      }
+
+      const repeatedFromToGroups = [...fromToWindowsBySelector.values()].filter(
+        (windows) => windows.length >= 2 && fromToGroupSharesFromProperty(windows),
+      );
+      for (const fromToWindows of repeatedFromToGroups) {
+        const firstFromTo = fromToWindows[0];
+        if (!firstFromTo) continue;
+        const selector = firstFromTo.targetSelector;
+        const firstFromToIndex = gsapWindows.indexOf(firstFromTo);
+        const firstFromToPosition = Math.min(...fromToWindows.map((win) => win.position));
+        const hasTimelineBaseline = gsapWindows
+          .slice(0, firstFromToIndex)
+          .some(
+            (candidate) =>
+              candidate.method === "set" &&
+              !candidate.global &&
+              targetKey(candidate) === targetKey(firstFromTo) &&
+              candidate.position <= firstFromToPosition,
           );
-          if (hasHardKill) continue;
+        if (hasTimelineBaseline) continue;
 
-          // A tl.set hard kill on the exiting selector itself is the fix — unless
-          // that selector IS a clip element, in which case gsap_animates_clip_element
-          // (below) errors on that exact tl.set: the framework already owns
-          // visibility/display on clip elements. Point at the inner-wrapper
-          // pattern instead so the two rules' advice doesn't contradict.
-          const exitClipInfo =
-            clipIds.get(win.targetSelector) || clipClasses.get(win.targetSelector);
-          const fixHint = exitClipInfo
-            ? `"${win.targetSelector}" is a clip element — the framework already manages its visibility. ` +
-              "Wrap the scene's content in an inner non-clip <div>, move the exit tween and the hard kill " +
-              `(\`tl.set("<inner-selector>", ${hiddenStateLiteral(win.propertyValues)}, ${boundary.toFixed(2)})\`) onto that wrapper instead.`
-            : `Add \`tl.set("${win.targetSelector}", ${hiddenStateLiteral(win.propertyValues)}, ${boundary.toFixed(2)})\` ` +
-              "after the exit tween.";
-
-          findings.push({
-            code: "gsap_exit_missing_hard_kill",
-            severity: "error",
-            message:
-              `GSAP exit on "${win.targetSelector}" ends at the ${boundary.toFixed(2)}s clip start boundary ` +
-              "without a matching tl.set hard kill. Non-linear seeking can land after the fade and leave stale visibility state.",
-            selector: win.targetSelector,
-            fixHint,
-            snippet: truncateSnippet(win.raw),
-          });
-        }
+        findings.push({
+          code: "gsap_repeated_fromto_without_baseline",
+          severity: "warning",
+          message:
+            `${fromToWindows.length} tl.fromTo() calls target "${selector}" with no stable baseline. ` +
+            `The last-authored fromTo "from" values become the element's resting state for any seek before ` +
+            `the first tween actually runs, because GSAP applies fromTo from-values at authoring time ` +
+            `(immediateRender), not at tween position.`,
+          selector,
+          fixHint:
+            `Add \`immediateRender: false\` to every fromTo except the earliest-positioned one ` +
+            `(at ${firstFromToPosition}s), so pre-first-tween seeks keep its "from" values. ` +
+            `A hiding \`tl.set(..., 0)\` baseline trips gsap_timeline_set_initial_hide, and a \`gsap.set\` ` +
+            `authored before the fromTo calls is overwritten by them.`,
+          snippet: truncateSnippet(fromToWindows.map((win) => win.raw).join("\n")),
+        });
       }
 
       // gsap_fullscreen_overlay_starts_visible
-      for (const tag of tags) {
-        const selectors = tagSimpleSelectors(tag);
-        if (selectors.length === 0) continue;
-        const overlayKey = readAttr(tag.raw, "id") || String(tag.index);
+      const windowTokens = new Map(
+        gsapWindows.map((win) => [win, targetedSelectorTokens(win.targetSelector)]),
+      );
+      const showsOrHides = (win: GsapWindow) =>
+        win.properties.some((prop) =>
+          ["opacity", "autoAlpha", "visibility", "display"].includes(prop),
+        );
+      // Only overlays some visibility tween names can be flagged; walking every overlay per script made it quadratic.
+      const targeted = new Set<number>();
+      for (const win of gsapWindows.filter(showsOrHides))
+        for (const token of windowTokens.get(win)!)
+          for (const at of overlaysByToken.get(token) ?? []) targeted.add(at);
+      for (const at of [...targeted].sort((a, b) => a - b)) {
+        const { tag, selectors, overlayKey } = visibleOverlays[at]!;
         if (reportedVisibleOverlayKeys.has(overlayKey)) continue;
-        const authoredStyle = combinedTagStyle(tag, styleRules);
-        if (!authoredStyle || !styleLooksFullFrameOverlay(authoredStyle)) continue;
-        if (styleHasHiddenInitialState(authoredStyle)) continue;
 
         const visibilityWindows = gsapWindows
           .filter((win) => {
-            const tokens = targetedSelectorTokens(win.targetSelector);
-            if (!selectors.some((selector) => tokens.has(selector))) return false;
-            return win.properties.some((prop) =>
-              ["opacity", "autoAlpha", "visibility", "display"].includes(prop),
-            );
+            const tokens = windowTokens.get(win)!;
+            return selectors.some((selector) => tokens.has(selector)) && showsOrHides(win);
           })
           .sort((a, b) => a.position - b.position);
         const startsHiddenAtZero = visibilityWindows.some(
           (win) =>
-            win.position <= SCENE_BOUNDARY_EPSILON_SECONDS && isHiddenGsapState(win.propertyValues),
+            win.position <= SCENE_BOUNDARY_EPSILON_SECONDS &&
+            (isHiddenGsapState(win.propertyValues) ||
+              (win.fromPropertyValues !== undefined && isHiddenGsapState(win.fromPropertyValues))),
         );
         if (startsHiddenAtZero) continue;
+        if (
+          selectors.some((selector) =>
+            [...authoredHiddenSelectors].some(
+              (hidden) => hidden === selector || targetedSelectorTokens(hidden).has(selector),
+            ),
+          )
+        )
+          continue;
         const firstVisible = visibilityWindows.find((win) => makesOverlayVisible(win));
         if (!firstVisible) continue;
         const selector =
-          selectors.find((candidate) =>
-            targetedSelectorTokens(firstVisible.targetSelector).has(candidate),
-          ) ||
+          selectors.find((candidate) => windowTokens.get(firstVisible)!.has(candidate)) ||
           selectors[0] ||
           tag.name;
         // A window only re-hides the overlay if it is a DIFFERENT tween that ends
@@ -1226,24 +1592,25 @@ export const gsapRules: LintRule<LintContext>[] = [
         });
       }
 
-      // gsap_animates_clip_element — only error when GSAP animates visibility/display
+      // gsap_animates_clip_element — GSAP must not compete with the framework's
+      // clip visibility window. autoAlpha owns visibility as well as opacity.
       for (const win of gsapWindows) {
         const sel = win.targetSelector;
         const clipInfo = clipIds.get(sel) || clipClasses.get(sel);
         if (!clipInfo) continue;
         const conflictingProps = win.properties.filter(
-          (p) => p === "visibility" || p === "display",
+          (p) => p === "visibility" || p === "display" || p === "autoAlpha",
         );
         if (conflictingProps.length === 0) continue;
         const elDesc = `<${clipInfo.tag}${clipInfo.id ? ` id="${clipInfo.id}"` : ""} class="${clipInfo.classes}">`;
         findings.push({
           code: "gsap_animates_clip_element",
           severity: "error",
-          message: `GSAP animation sets ${conflictingProps.join(", ")} on a clip element. Selector "${sel}" resolves to element ${elDesc}. The framework manages clip visibility via ${conflictingProps.join("/")} — do not animate these properties on clip elements.`,
+          message: `GSAP animation sets ${conflictingProps.join(", ")} on a clip element. Selector "${sel}" resolves to element ${elDesc}. The framework manages clip visibility, and autoAlpha writes visibility as well as opacity. Do not animate these properties on clip elements.`,
           selector: sel,
           elementId: clipInfo.id || undefined,
           fixHint:
-            "Remove the visibility/display tween, or move the content into a child <div> and target that instead.",
+            "Remove the visibility/display/autoAlpha tween, or move the content into a child <div> and target that instead.",
           snippet: truncateSnippet(win.raw),
         });
       }
@@ -1259,17 +1626,13 @@ export const gsapRules: LintRule<LintContext>[] = [
     const cssScaleSelectors = new Map<string, string>();
 
     // Check <style> blocks for transform rules
-    for (const style of styles) {
-      for (const [, selector, body] of style.content.matchAll(
-        /([#.][a-zA-Z0-9_-]+)\s*\{([^}]+)\}/g,
-      )) {
-        const tMatch = body?.match(/transform\s*:\s*([^;]+)/);
-        if (!tMatch || !tMatch[1]) continue;
-        const transformVal = tMatch[1].trim();
-        if (/translate/i.test(transformVal))
-          cssTranslateSelectors.set((selector ?? "").trim(), transformVal);
-        if (/scale/i.test(transformVal))
-          cssScaleSelectors.set((selector ?? "").trim(), transformVal);
+    for (const { declarations, subjects } of cssRuleSubjects(styles)) {
+      const tMatch = declarations.join(";").match(/transform\s*:\s*([^;]+)/);
+      if (!tMatch || !tMatch[1]) continue;
+      const transformVal = tMatch[1].trim();
+      for (const subject of subjects) {
+        if (/translate/i.test(transformVal)) cssTranslateSelectors.set(subject, transformVal);
+        if (/scale/i.test(transformVal)) cssScaleSelectors.set(subject, transformVal);
       }
     }
 
@@ -1332,7 +1695,7 @@ export const gsapRules: LintRule<LintContext>[] = [
           scaleProps.length > 0 ? matchCssTransform(sel, cssScaleSelectors) : undefined;
         if (!cssFromTranslate && !cssFromScale) continue;
         const existing = conflicts.get(sel) ?? {
-          cssTransform: [cssFromTranslate, cssFromScale].filter(Boolean).join(" "),
+          cssTransform: [...new Set([cssFromTranslate, cssFromScale].filter(Boolean))].join(" "),
           props: new Set<string>(),
           raw: call.raw,
         };
@@ -1378,20 +1741,53 @@ export const gsapRules: LintRule<LintContext>[] = [
     const usesGsap = allScriptTexts.some((t) =>
       /gsap\.(to|from|fromTo|timeline|set|registerPlugin)\b/.test(t),
     );
-    const hasGsapScript = allScriptSrcs.some((src) => /gsap/i.test(src));
-    // Detect GSAP bundled inline (no src attribute). Match:
-    // - Producer's CDN-inlining comment: /* inlined: ...gsap... */
-    // - GSAP library internals: _gsScope, GreenSock, gsap.config
-    // - Large inline scripts (>5KB) that reference gsap (likely bundled library)
+    const isGsapCoreSrc = (src: string) =>
+      /(^|\/)gsap(-\d+(\.\d+)*)?(\.min)?\.js$/i.test(src.split(/[?#]/)[0] ?? "");
+    const hasGsapScript = allScriptSrcs.some(isGsapCoreSrc);
+    // Inline core is its inlining marker, license banner or library body, never usage like gsap.defaults().
     const hasInlineGsap = allScriptTexts.some(
       (t) =>
-        /\/\*\s*inlined:.*gsap/i.test(t) ||
-        /\b_gsScope\b/.test(t) ||
-        /\bGreenSock\b/.test(t) ||
-        /\bgsap\.(config|defaults|version)\b/.test(t) ||
-        (t.length > 5000 && /\bgsap\b/i.test(t)),
+        [...t.matchAll(/\/\*\s*inlined:\s*(\S+)\s*\*\//gi)].some((m) =>
+          isGsapCoreSrc(m[1] ?? ""),
+        ) ||
+        /\/\*!\s*\*\s*GSAP\s+\d/.test(t) ||
+        /Missing plugin\? gsap\.registerPlugin\(\)/.test(t) ||
+        /\b_gsScope\b/.test(t),
     );
 
+    if (usesGsap && hasGsapScript && !hasInlineGsap && !canInheritGsapFromHost) {
+      // A classic script runs where it sits, so GSAP must load earlier: a deferred, async or later tag is too late.
+      const classic = (s: { attrs: string }) => {
+        const tag = `<script ${s.attrs}>`;
+        return (
+          (readDecodedAttr(tag, "type") ?? "").toLowerCase() !== "module" &&
+          readDecodedAttr(tag, "defer") === null &&
+          readDecodedAttr(tag, "async") === null
+        );
+      };
+      // defer and async do nothing on an inline script; only a module waits. A use inside a listener runs later.
+      const firstUse = scripts.find(
+        (s) =>
+          !/\bsrc\s*=/.test(s.attrs) &&
+          (readDecodedAttr(`<script ${s.attrs}>`, "type") ?? "").toLowerCase() !== "module" &&
+          gsapRunsWhenScriptRuns(s),
+      );
+      const firstGsap = scripts.find(
+        (s) => classic(s) && isGsapCoreSrc(readAttr(`<script ${s.attrs}>`, "src") || ""),
+      );
+      if (firstUse && (!firstGsap || firstGsap.index > firstUse.index)) {
+        return [
+          {
+            code: "gsap_loaded_after_use",
+            severity: "error",
+            message:
+              "A script calls gsap before the GSAP script has run, so gsap is not there yet and its timeline never registers.",
+            fixHint:
+              "Move the GSAP <script src> above the first script that uses gsap, without defer or async; the <head> is safest.",
+          },
+        ];
+      }
+    }
     if (!usesGsap || hasGsapScript || hasInlineGsap || canInheritGsapFromHost) return [];
     return [
       {
@@ -1409,12 +1805,23 @@ export const gsapRules: LintRule<LintContext>[] = [
     const canInheritPluginFromHost =
       options.isSubComposition || rawSource.trimStart().toLowerCase().startsWith("<template");
     if (canInheritPluginFromHost) return [];
+    if (
+      !scripts.some(
+        (script) =>
+          script.content.includes("motionPath") ||
+          script.content.includes("\\u") ||
+          script.content.includes("\\x"),
+      )
+    ) {
+      return [];
+    }
 
     const gsapScriptMotionPathFirstUseIndex = await loadGsapScriptMotionPathFirstUseIndex();
     const motionPathUseIndices = scripts.map((script) =>
       gsapScriptMotionPathFirstUseIndex(script.content),
     );
     const firstMotionPathScriptIndex = motionPathUseIndices.findIndex((index) => index !== null);
+    if (firstMotionPathScriptIndex < 0) return [];
     const firstMotionPathUseIndex = motionPathUseIndices[firstMotionPathScriptIndex] ?? null;
     const firstUseScript = scripts[firstMotionPathScriptIndex];
     const executionMode = (attrs: string): "blocking" | "defer" | "module" | "async" => {
@@ -1516,7 +1923,7 @@ export const gsapRules: LintRule<LintContext>[] = [
             severity: "warning",
             message:
               "Audio-reactive captions use a single tween per group based on peak values. " +
-              "This sets one static value at group.start — not perceptible as audio reactivity.",
+              "This sets one static value at group.start, which is not perceptible as audio reactivity.",
             fixHint:
               "Sample audio data at 100-200ms intervals throughout each group's lifetime " +
               "(for loop from group.start to group.end) and create a tween at each sample " +
@@ -1529,7 +1936,7 @@ export const gsapRules: LintRule<LintContext>[] = [
   },
 
   // gsap_infinite_repeat
-  ({ scripts, rootTag }) => {
+  ({ scripts, rootTag, locate }) => {
     const findings: HyperframeLintFinding[] = [];
     const declaredDuration = Number.parseFloat(
       rootTag ? (readAttr(rootTag.raw, "data-duration") ?? "") : "",
@@ -1537,12 +1944,13 @@ export const gsapRules: LintRule<LintContext>[] = [
     const hasFiniteCompositionWindow = Number.isFinite(declaredDuration) && declaredDuration > 0;
     // Match repeat: -1 in GSAP tweens or timeline configs
     const pattern = /repeat\s*:\s*-1(?!\d)/g;
-    for (const { snippet } of scanScriptsForRegexMatches(scripts, pattern, {
+    for (const { snippet, match, script } of scanScriptsForRegexMatches(scripts, pattern, {
       stripComments: true,
       contextBefore: 60,
       contextAfter: 60,
     })) {
       findings.push({
+        ...locate(script, containingCallOffset(script, match.index)),
         code: "gsap_infinite_repeat",
         severity: hasFiniteCompositionWindow ? "warning" : "error",
         message: hasFiniteCompositionWindow
@@ -1561,17 +1969,18 @@ export const gsapRules: LintRule<LintContext>[] = [
   },
 
   // gsap_repeat_ceil_overshoot
-  ({ scripts }) => {
+  ({ scripts, locate }) => {
     const findings: HyperframeLintFinding[] = [];
     // Match patterns like: repeat: Math.ceil(duration / X) - 1
     // or repeat: Math.ceil(totalDuration / cycleDuration) - 1
     const pattern = /repeat\s*:\s*Math\.ceil\s*\([^)]+\)\s*-\s*1/g;
-    for (const { snippet } of scanScriptsForRegexMatches(scripts, pattern, {
+    for (const { snippet, match, script } of scanScriptsForRegexMatches(scripts, pattern, {
       stripComments: false,
       contextBefore: 40,
       contextAfter: 40,
     })) {
       findings.push({
+        ...locate(script, containingCallOffset(script, match.index)),
         code: "gsap_repeat_ceil_overshoot",
         severity: "warning",
         message:
@@ -1588,18 +1997,19 @@ export const gsapRules: LintRule<LintContext>[] = [
   },
 
   // gsap_repeat_floor_unclamped
-  ({ scripts }) => {
+  ({ scripts, locate }) => {
     const findings: HyperframeLintFinding[] = [];
     // A direct floor-minus-one expression becomes GSAP's infinite -1 sentinel when
     // the visible duration is shorter than one full cycle. Math.max-wrapped forms
     // intentionally do not match because `repeat:` is followed by Math.max, not Math.floor.
     const pattern = /repeat\s*:\s*Math\.floor\s*\([^)]+\)\s*-\s*1/g;
-    for (const { snippet } of scanScriptsForRegexMatches(scripts, pattern, {
+    for (const { snippet, match, script } of scanScriptsForRegexMatches(scripts, pattern, {
       stripComments: false,
       contextBefore: 40,
       contextAfter: 40,
     })) {
       findings.push({
+        ...locate(script, containingCallOffset(script, match.index)),
         code: "gsap_repeat_floor_unclamped",
         severity: "warning",
         message:
@@ -1615,12 +2025,13 @@ export const gsapRules: LintRule<LintContext>[] = [
   },
 
   // gsap_timeline_not_registered
-  ({ scripts, rawSource, options }) => {
+  ({ scripts, rawSource, options, locate }) => {
     const findings: HyperframeLintFinding[] = [];
     const canInheritFromHost =
       options.isSubComposition || rawSource.trimStart().toLowerCase().startsWith("<template");
 
     for (const script of scripts) {
+      if (script.index === -1) continue;
       const content = script.content;
       if (!/gsap\.timeline/.test(content)) continue;
       const hasRegistration =
@@ -1628,11 +2039,12 @@ export const gsapRules: LintRule<LintContext>[] = [
         TIMELINE_REGISTRY_OBJECT_LITERAL_PATTERN.test(content);
       if (hasRegistration || canInheritFromHost) continue;
       findings.push({
+        ...locate(script, gsapCallOffset(script, "timeline")),
         code: "gsap_timeline_not_registered",
         severity: "error",
         message:
           "GSAP timeline is created but never registered in window.__timelines. " +
-          "The runtime discovers timelines from this registry — without registration, " +
+          "The runtime discovers timelines from this registry. Without registration, " +
           "animations will not play during preview or render.",
         fixHint:
           "Add `window.__timelines = window.__timelines || {};` and " +
@@ -1644,7 +2056,7 @@ export const gsapRules: LintRule<LintContext>[] = [
   },
 
   // gsap_timeline_registered_before_async_build — registering window.__timelines[id]
-  // BEFORE the timeline is built inside document.fonts.ready (or any async callback)
+  // BEFORE the timeline is built inside a font-ready callback
   // leaves an EMPTY timeline registered. The runtime's sub-composition readiness gate
   // treats "key present" as "ready" and nests the child ONCE, while still empty — so the
   // animation never renders when this composition is mounted as a sub-composition.
@@ -1653,14 +2065,16 @@ export const gsapRules: LintRule<LintContext>[] = [
     const findings: HyperframeLintFinding[] = [];
     for (const script of scripts) {
       const content = stripJsComments(script.content);
-      const regIdx = content.search(/window\s*\.\s*__timelines\s*\[/);
+      const regIdx = content.search(
+        /window\s*\.\s*__timelines\s*(?:\[[^\]]+\]|\.\s*[A-Za-z_$][\w$]*)\s*=\s*(?!=)/,
+      );
       if (regIdx < 0) continue;
-      const fontsReadyIdx = content.search(/document\s*\.\s*fonts\s*\.\s*ready/);
+      const fontsReadyIdx = content.search(/document\s*\.\s*fonts\s*\.\s*(?:ready\b|load\s*\()/);
       if (fontsReadyIdx < 0) continue;
       // Registering after the async boundary is the correct pattern — skip it.
       if (regIdx >= fontsReadyIdx) continue;
       // Confirm the build is actually deferred past the boundary (a tween/build call
-      // appears after document.fonts.ready), i.e. the registered timeline starts empty.
+      // appears after the font wait), i.e. the registered timeline starts empty.
       const tail = content.slice(fontsReadyIdx);
       if (!/\.(?:to|from|fromTo)\s*\(|buildEffect\s*\(/.test(tail)) continue;
       findings.push({
@@ -1668,17 +2082,28 @@ export const gsapRules: LintRule<LintContext>[] = [
         severity: "error",
         message:
           "window.__timelines is assigned BEFORE the timeline is built inside " +
-          "document.fonts.ready. An empty timeline registered early gets nested empty " +
+          "document.fonts.ready or document.fonts.load(). An empty timeline registered early gets nested empty " +
           "when this composition is used as a sub-composition (the readiness gate treats " +
           '"key present" as "ready" and never re-nests), so the animation renders blank.',
         fixHint:
           "Move the `window.__timelines[id] = tl;` assignment to the END of the " +
-          "document.fonts.ready callback, after the tweens are added. Optionally call " +
+          "font-ready callback, after the tweens are added. Optionally call " +
           "window.__hfForceTimelineRebind() right after, to re-nest the populated timeline.",
       });
     }
     return findings;
   },
+
+  ({ scripts, locate }) =>
+    networkTimelineRegistrations(scripts).map(({ script, offset }) => ({
+      ...locate(script, offset),
+      code: "gsap_timeline_registered_behind_network_fetch",
+      severity: "warning",
+      message:
+        "GSAP timeline registration waits for a network request. Preview and render can miss the timeline if the request stalls or fails.",
+      fixHint:
+        "Prepare the data before rendering and build and register the paused timeline synchronously.",
+    })),
 
   // CSS/GSAP-hidden reveal safety. A fromTo() whose from-vars make an element
   // visible but whose destination omits opacity works during sequential seeks,
@@ -1731,13 +2156,13 @@ export const gsapRules: LintRule<LintContext>[] = [
           severity: "error",
           message:
             `"${sel}" has CSS \`opacity: 0\` and a gsap.${win.method}() that also sets opacity to 0. ` +
-            `gsap.from() animates FROM the specified value TO the current CSS value — ` +
-            `since CSS is already 0, the element animates from 0→0 and never becomes visible.`,
+            `gsap.from() animates FROM the specified value TO the current CSS value. ` +
+            `Since CSS is already 0, the element animates from 0→0 and never becomes visible.`,
           selector: sel,
           fixHint:
             `Remove \`opacity: 0\` from the CSS/inline style on "${sel}". ` +
-            `Let gsap.from({opacity: 0}) handle the initial hidden state — ` +
-            `it will animate FROM 0 TO the CSS value (1 by default).`,
+            `Let gsap.from({opacity: 0}) handle the initial hidden state. ` +
+            `It will animate FROM 0 TO the CSS value (1 by default).`,
           snippet: truncateSnippet(win.raw),
         });
       }
@@ -1808,10 +2233,6 @@ export const gsapRules: LintRule<LintContext>[] = [
     // they are never html-in-canvas-exempt. (width/height are deliberately omitted: they
     // have legitimate animated uses — progress bars, reveals — and would over-report.)
     const REFLOW_PROPS = ["letterSpacing", "wordSpacing", "fontSize"];
-    // Resolve the parser once, above the loop (the other async rules in this file do the
-    // same); the dynamic-import cache makes per-iteration calls equivalent, but hoisting
-    // keeps the placement from reading as load-bearing.
-    const parseGsapScript = await loadParseGsapScript();
     for (const script of scripts) {
       if (!/gsap\.timeline/.test(script.content)) continue;
 
@@ -1825,7 +2246,7 @@ export const gsapRules: LintRule<LintContext>[] = [
       // those would let real stutter-prone tweens escape. The parser also gives real AST
       // keys, so a nested `{}` value (an onComplete body, modifiers) and a layout-prop
       // name appearing inside a string value can't be misread — both hazards of a raw scan.
-      const parsed = parseGsapScript(script.content);
+      const parsed = await cachedParseGsapScript(script.content);
       const calls: GsapTransformCall[] = [
         ...parsed.animations.map((anim) => ({
           method: anim.method,
@@ -1864,13 +2285,13 @@ export const gsapRules: LintRule<LintContext>[] = [
           `GSAP tween on "${call.selector}" uses motion that snaps to integer device pixels: ` +
           `${flagged.join(", ")}. Layout and text-reflow properties snap during browser layout; ` +
           "roundProps rounds the tween value. Slow motion or an ease-out tail then stutters under " +
-          "the seek-by-frame capture engine — animate transforms (x/y/scale/opacity) instead.";
+          "the seek-by-frame capture engine. Animate transforms (x/y/scale/opacity) instead.";
 
         const fixes: string[] = [];
         if (layoutProps.length > 0) {
           const tokens = [...new Set(layoutProps.flatMap((p) => LAYOUT_FIX[p] ?? []))];
           fixes.push(
-            `replace ${layoutProps.join("/")} with the transform equivalent (${tokens.join(", ")}) — ` +
+            `replace ${layoutProps.join("/")} with the transform equivalent (${tokens.join(", ")}), ` +
               `e.g. tl.fromTo("${call.selector}", { x: -1300 }, { x: 0, ...yourAnimation })`,
           );
         }
@@ -1888,7 +2309,7 @@ export const gsapRules: LintRule<LintContext>[] = [
           if (spacing.length > 0) {
             parts.push(
               `for ${spacing.join("/")}, split the text into per-character elements and animate ` +
-                "each glyph's x (the spread) — uniform scale is NOT equivalent — or hold the final value statically",
+                "each glyph's x (the spread), since uniform scale is NOT equivalent, or hold the final value statically",
             );
           }
           fixes.push(
@@ -1965,7 +2386,7 @@ export const gsapRules: LintRule<LintContext>[] = [
               `Relative value(s) ${values} on "${win.targetSelector}" start while another writer for the same ` +
               `propert${sharedProps.length > 1 ? "ies" : "y"} is active between ${formatTime(win.position)} and ${formatTime(overlapEnd)}. ` +
               "Relative tweens capture their base at tween init: the sequential path inits mid-flight of the other " +
-              "writer, a cold render worker landing later inits with its end state — the same frame renders at two " +
+              "writer, a cold render worker landing later inits with its end state, so the same frame renders at two " +
               "different positions (snap at chunk boundaries).",
             selector: win.targetSelector,
             fixHint:
@@ -2025,10 +2446,9 @@ export const gsapRules: LintRule<LintContext>[] = [
   // VALUE is hazardous.
   async ({ scripts }) => {
     const findings: HyperframeLintFinding[] = [];
-    const parseGsapScript = await loadParseGsapScript();
     for (const script of scripts) {
       if (!/gsap\.timeline/.test(script.content)) continue;
-      const parsed = parseGsapScript(script.content);
+      const parsed = await cachedParseGsapScript(script.content);
       for (const anim of parsed.animations) {
         const raw = synthesizeWindowRaw(parsed.timelineVar, anim);
         const entries = [
@@ -2041,23 +2461,25 @@ export const gsapRules: LintRule<LintContext>[] = [
           // Non-function raw values (gsap.utils.wrap(...), identifiers, arithmetic)
           // are statically opaque — conservatively skipped.
           if (!fn) continue;
-          const readsSensitive = TRANSFORM_SENSITIVE_READ.test(fn.body);
-          const readsInvariant = TRANSFORM_INVARIANT_READ.test(fn.body);
+          const readKind = classifyFunctionValueRead(fn.body);
+          const readsSensitive = readKind === "geometry";
           const badMember = firstParamMemberAccessHazard(fn);
-          if (!readsSensitive && !readsInvariant && !badMember) continue;
+          if (!readKind && !badMember) continue;
           const reason = readsSensitive
             ? "reads transform-sensitive geometry, so its result depends on the worker's own seek order"
             : badMember
-              ? `accesses .${badMember} on its first parameter — GSAP function values receive (index, target, targets), ` +
+              ? `accesses .${badMember} on its first parameter. GSAP function values receive (index, target, targets), ` +
                 "so the first parameter is a NUMBER and this throws at tween init"
-              : "measures layout at tween init, which is deterministic across cold render workers only while the measured layout never animates";
+              : readKind === "style"
+                ? "reads computed style at tween init, which is deterministic across cold render workers only while that property never animates"
+                : "measures layout at tween init, which is deterministic across cold render workers only while the measured layout never animates";
           findings.push({
             code: "gsap_function_value_hazard",
             severity: readsSensitive || badMember ? "error" : "warning",
             message: `Function-valued tween var for ${prop} on "${anim.targetSelector}" ${reason}. Each render worker initializes tweens independently.`,
             selector: anim.targetSelector,
             fixHint: badMember
-              ? "Use the SECOND parameter for the element: (index, target) => ... — or index arithmetic like (i) => i * 20."
+              ? "Use the SECOND parameter for the element: (index, target) => ..., or index arithmetic like (i) => i * 20."
               : "Compute the value once at build time (before the timeline is registered) and pass a constant, or derive it from fixed composition coordinates.",
             snippet: truncateSnippet(raw),
           });
@@ -2105,12 +2527,12 @@ export const gsapRules: LintRule<LintContext>[] = [
           severity: "warning",
           message:
             "Timeline callback reaches DOM measurement (getBoundingClientRect/getTotalLength/getComputedStyle/...). " +
-            "The renderer seeks with suppressEvents=false, so callbacks re-fire on every seek — and a cold render " +
+            "The renderer seeks with suppressEvents=false, so callbacks re-fire on every seek, and a cold render " +
             "worker runs them against whatever DOM state its own non-linear seek order produced. Measured geometry is " +
             "seek-order-dependent, and values measured at build time (before the callback ran) are stale or zero.",
           selector: truncateSnippet(site, 120),
           fixHint:
-            "Do all measurement and DOM setup synchronously at build time, before registering the timeline — " +
+            "Do all measurement and DOM setup synchronously at build time, before registering the timeline, " +
             "or derive geometry from fixed composition coordinates instead of measuring.",
           snippet: truncateSnippet(snippet),
         });
@@ -2196,12 +2618,12 @@ export const gsapRules: LintRule<LintContext>[] = [
           message:
             `\`${match[0].includes(".push") ? "push" : boundName}\` captures the return of \`.${method}()\` on timeline \`${timelineVars[0]}\`, ` +
             "but a timeline's `.to()`/`.from()`/`.set()` returns THE TIMELINE ITSELF, not the tween it created. " +
-            "Every captured value is the same master timeline, so a tween-scoped call on it — `.kill()` above all — " +
+            "Every captured value is the same master timeline, so a tween-scoped call on it (`.kill()` above all) " +
             "hits the whole composition: it interrupts the timeline and detaches it from its parent, which freezes a " +
             "parent-driven seek while an explicit `tl.progress()` keeps working. Only `gsap.to()` returns a tween.",
           fixHint:
             "To build a group of keyframes you can later discard, put them in a nested timeline: " +
-            "`const nested = gsap.timeline(); nested.to(...); tl.add(nested, 0);` — then `nested.kill()` " +
+            "`const nested = gsap.timeline(); nested.to(...); tl.add(nested, 0);`. Then `nested.kill()` " +
             "replaces exactly those keyframes and cannot reach `tl`. Children keep their absolute times when the " +
             "nest is added at 0. To hold a single real tween, create it with `gsap.to(...)` and place it with `tl.add(tween, at)`.",
           snippet: truncateSnippet(source.slice(contextStart, match.index + match[0].length + 60)),
@@ -2214,7 +2636,8 @@ export const gsapRules: LintRule<LintContext>[] = [
   // gsap_group_selector_keyframes
   ({ scripts }) => {
     const findings: HyperframeLintFinding[] = [];
-    const pattern = /\.(?:to|from|fromTo)\(\s*["']([^"']+,\s*[^"']+)["']\s*,\s*\{[^}]*keyframes/g;
+    const pattern =
+      /\.(?:to|from|fromTo)\(\s*["']([^"'][^"',]*,[^"']+)["']\s*,\s*\{[^}]*keyframes/g;
     for (const { match, snippet } of scanScriptsForRegexMatches(scripts, pattern, {
       stripComments: true,
       contextBefore: 20,
@@ -2251,7 +2674,7 @@ export const gsapRules: LintRule<LintContext>[] = [
 
     const multiDashTokens = new Set<string>();
     for (const style of styles) {
-      for (const [, selectorList, body] of style.content.matchAll(/([^{}]+)\{([^}]+)\}/g)) {
+      for (const [selectorList, body] of styleRuleBodies(style.content)) {
         if (!selectorList || !body) continue;
         const value = readStyleProperty(body, "stroke-dasharray");
         if (!value || !isMultiComponentDasharray(value)) continue;
@@ -2270,13 +2693,14 @@ export const gsapRules: LintRule<LintContext>[] = [
     }
     if (multiDashTokens.size === 0) return findings;
 
+    const documentIds = tags.flatMap((tag) => readTagAttr(tag, "id") ?? []);
     for (const script of scripts) {
       const source = stripJsComments(script.content);
-      const varTokens = resolveScriptElementTokens(source, tags);
+      const varTokens = resolveScriptElementTokens(source, documentIds);
       const reported = new Set<string>();
 
       const writerPattern =
-        /\b[\w$]+\.(set|to|fromTo)\s*\(\s*(?:(["'])([^"'`]+)\2|([A-Za-z_$][\w$]*))\s*,\s*\{/g;
+        /(?<![\w$])[\w$]+\.(set|to|fromTo)\s*\(\s*(?:(["'])([^"'`]+)\2|([A-Za-z_$][\w$]*))\s*,\s*\{/g;
       let match: RegExpExecArray | null;
       while ((match = writerPattern.exec(source)) !== null) {
         const method = match[1] ?? "";
@@ -2318,8 +2742,8 @@ export const gsapRules: LintRule<LintContext>[] = [
             severity: "error",
             message:
               `GSAP writes strokeDasharray on "${targetLabel}", but its CSS ("${conflictToken}") declares a multi-component ` +
-              'stroke-dasharray. GSAP merges dash lists per component, so the CSS gap survives (e.g. "641.4px, 10px") — ' +
-              "the draw-on hide only hides one gap's worth and the line stays visible the whole scene.",
+              'stroke-dasharray. GSAP merges dash lists per component, so the CSS gap survives (e.g. "641.4px, 10px"). ' +
+              "The draw-on hide only hides one gap's worth and the line stays visible the whole scene.",
             selector: quotedSelector ?? undefined,
             fixHint:
               `Remove the CSS stroke-dasharray from "${conflictToken}" (decorative dashes belong on a separate element), ` +
@@ -2362,7 +2786,7 @@ export const gsapRules: LintRule<LintContext>[] = [
       const initialHolds = firstTweenIndex < 0 ? windows : windows.slice(0, firstTweenIndex);
       for (const win of initialHolds) {
         if (!isInstantHold(win) || win.position !== 0) continue;
-        if (win.global || win.immediateRender) continue;
+        if (win.global || win.immediateRender === true) continue;
         if (targetHasNoStableIdentity(win.targetSelector, win.targetIdentity)) continue;
         const targetTokens = [...targetedSelectorTokens(win.targetSelector)];
         const hiddenByToken =
@@ -2399,6 +2823,42 @@ export const gsapRules: LintRule<LintContext>[] = [
     return findings;
   },
 
+  // svg_round_cap_hidden_dash — a round or square cap hides a path with dash == gap == pathLength and
+  // offset == dash. The next dash then starts exactly at the path end, and Chrome's float rounding
+  // leaves a sliver there that the cap paints as a dot, on some curves and not others.
+  ({ tags }) => {
+    const findings: HyperframeLintFinding[] = [];
+    for (const tag of tags) {
+      const style = readAttr(tag.raw, "style") ?? "";
+      const read = (name: string) => readAttr(tag.raw, name) ?? readStyleProperty(style, name);
+      const cap = read("stroke-linecap");
+      if (cap !== "round" && cap !== "square") continue;
+      const pathLength = Number(readAttr(tag.raw, "pathLength"));
+      const offset = Number(read("stroke-dashoffset"));
+      const dashes = (read("stroke-dasharray") ?? "").split(/[\s,]+/).map(Number);
+      const [dash, gap = dash] = dashes;
+      if (dashes.length > 2 || dash === undefined || gap === undefined) continue;
+      if (![pathLength, offset, dash, gap].every(Number.isFinite) || pathLength <= 0) continue;
+      const period = dash + gap;
+      if (period <= 0 || offset < 0) continue;
+      const nextDashAt = period - (offset % period);
+      if (offset % period < dash || Math.abs(nextDashAt - pathLength) > pathLength * 1e-6) continue;
+      findings.push({
+        code: "svg_round_cap_hidden_dash",
+        severity: "warning",
+        message:
+          `<${tag.name}> is hidden with stroke-dasharray ${dash}${dashes.length > 1 ? ` ${gap}` : ""} and stroke-dashoffset ${offset} ` +
+          `on pathLength ${pathLength}, but its ${cap} cap can still paint a dot at the end of the path (Chrome rounds the zero-length dash differently per curve).`,
+        elementId: readAttr(tag.raw, "id") ?? undefined,
+        fixHint:
+          `Make the gap longer than the path (stroke-dasharray "${pathLength} ${+(pathLength * 1.2).toFixed(3)}" with stroke-dashoffset ${+(pathLength * 1.1).toFixed(3)}), ` +
+          "or keep the element visibility:hidden until its draw tween starts.",
+        snippet: truncateSnippet(tag.raw),
+      });
+    }
+    return findings;
+  },
+
   // svg_measure_before_path_d — getTotalLength() on a <path> that has no static `d`
   // attribute in the HTML. In Chrome getTotalLength() on a d-less path returns 0,
   // silently killing dash animations (offset 0 == length 0 == nothing to draw). If a
@@ -2413,12 +2873,13 @@ export const gsapRules: LintRule<LintContext>[] = [
     // CSS `d: path(...)` supplies geometry statically — treat like a static attribute.
     const cssProvidesD = styles.some((style) => /\bd\s*:\s*path\(/.test(style.content));
 
+    const documentIds = tags.flatMap((tag) => readTagAttr(tag, "id") ?? []);
     for (const script of scripts) {
       const source = stripJsComments(script.content);
-      const varTokens = resolveScriptElementTokens(source, tags);
+      const varTokens = resolveScriptElementTokens(source, documentIds);
       const functionRanges = collectFunctionBodyRanges(source);
       const createdVars = new Set(
-        [...source.matchAll(/([A-Za-z_$][\w$]*)\s*=\s*document\.createElementNS\(/g)].map(
+        [...source.matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)\s*=\s*document\.createElementNS\(/g)].map(
           (m) => m[1] ?? "",
         ),
       );
@@ -2426,9 +2887,9 @@ export const gsapRules: LintRule<LintContext>[] = [
       // GSAP attr plugin (`gsap.set(wire, { attr: { d: "..." } })`). Both count,
       // with the same lexical-order semantics.
       const dAssignments = [
-        ...[...source.matchAll(/\b([A-Za-z_$][\w$]*)\.setAttribute\(\s*["']d["']\s*,/g)].map(
-          (m) => ({ varName: m[1] ?? "", index: m.index ?? 0 }),
-        ),
+        ...[
+          ...source.matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)\.setAttribute\(\s*["']d["']\s*,/g),
+        ].map((m) => ({ varName: m[1] ?? "", index: m.index ?? 0 })),
         ...[
           ...source.matchAll(
             /\.(?:set|to|fromTo)\s*\(\s*([A-Za-z_$][\w$]*)\s*,\s*\{[^{}]*\battr\s*:\s*\{[^{}]*\bd\s*:/g,
@@ -2437,7 +2898,7 @@ export const gsapRules: LintRule<LintContext>[] = [
       ];
       const reported = new Set<string>();
 
-      const measurePattern = /\b([A-Za-z_$][\w$]*)\.getTotalLength\s*\(/g;
+      const measurePattern = /(?<![\w$])([A-Za-z_$][\w$]*)\.getTotalLength\s*\(/g;
       let match: RegExpExecArray | null;
       while ((match = measurePattern.exec(source)) !== null) {
         const varName = match[1] ?? "";
@@ -2479,17 +2940,87 @@ export const gsapRules: LintRule<LintContext>[] = [
           code: "svg_measure_before_path_d",
           severity: sameVarAssignmentExists ? "warning" : "error",
           message: sameVarAssignmentExists
-            ? `getTotalLength() is called on "${tokenLabel}", whose \`d\` is only assigned inside a function body — ` +
-              "if the measure runs before that function (e.g. the function is a timeline callback), the length is 0 " +
+            ? `getTotalLength() is called on "${tokenLabel}", whose \`d\` is only assigned inside a function body. ` +
+              "If the measure runs before that function (e.g. the function is a timeline callback), the length is 0 " +
               "and the dash animation is dead."
             : `getTotalLength() is called on "${tokenLabel}", but the path has no static \`d\` attribute and no d ` +
-              "assignment exists anywhere — getTotalLength() returns 0 in Chrome, silently killing dash animations.",
+              "assignment exists anywhere, so getTotalLength() returns 0 in Chrome, silently killing dash animations.",
           selector: tokenLabel,
           fixHint:
             "Assign the path's `d` synchronously at build time (top level, before measuring), or author a static " +
             "d attribute in the HTML.",
           snippet: truncateSnippet(match[0] + ")"),
         });
+      }
+    }
+    return findings;
+  },
+
+  // gsap_vars_array — GSAP reads an array's index as CSS property "0"; once the element has an
+  // inline style, the strict-mode `style[0] = ...` write throws before the timeline registers.
+  ({ scripts, locate }) => {
+    const findings: HyperframeLintFinding[] = [];
+    for (const script of scripts) {
+      for (const hit of findArrayTweenVars(script.content)) {
+        const single = hit.singleObjectSource?.replace(/\s+/g, " ");
+        const example = single && single.length <= 60 ? single : "{ opacity: 0 }";
+        const which =
+          hit.methodName === "fromTo"
+            ? hit.argIndex === 1
+              ? "from settings"
+              : "to settings"
+            : "settings";
+        findings.push({
+          ...locate(script, hit.callStart),
+          code: "gsap_vars_array",
+          severity: "error",
+          message:
+            `\`${hit.method}()\` gets its ${which} as an array. GSAP settings must be an object: ` +
+            `write \`${example}\`, not \`[${example}]\`. GSAP reads the array index as a CSS property ` +
+            'named "0", which throws once the element has an inline style and stops the ' +
+            "composition's timeline from registering.",
+          fixHint: single
+            ? "Remove the square brackets around the settings object."
+            : "Pass one settings object. For steps in sequence, put them in `keyframes: [...]` " +
+              "inside it, or write one tween per step.",
+          snippet: truncateSnippet(hit.callSource),
+        });
+      }
+    }
+    return findings;
+  },
+
+  // gsap_tween_exceeds_duration
+  async ({ scripts, tags, rootTag, locate }) => {
+    const declaredDuration = rootTag
+      ? readDataDurationSeconds((name) => readTagAttr(rootTag, name) ?? undefined)
+      : null;
+    const clipWindowsById = collectEnclosingClipWindows(tags, rootTag);
+    if ((declaredDuration === null || declaredDuration <= 0) && clipWindowsById.size === 0) {
+      return [];
+    }
+    const findings: HyperframeLintFinding[] = [];
+    for (const script of scripts) {
+      const seenCalls = new Map<string, number>();
+      for (const win of await extractAllTimelineWindows(script.content)) {
+        const callKey = `${win.timelineVar ?? "tl"}:${win.method}:${win.targetSelector}`;
+        const occurrence = seenCalls.get(callKey) ?? 0;
+        seenCalls.set(callKey, occurrence + 1);
+        const finding = tweenOvershootFinding(
+          win,
+          declaredDuration,
+          clipWindowsById,
+          script.content,
+        );
+        if (!finding) continue;
+        const offset = timelineCallOffset(
+          script,
+          win.timelineVar ?? "tl",
+          win.method,
+          win.targetSelector,
+          occurrence,
+        );
+        findings.push(offset !== undefined ? { ...locate(script, offset), ...finding } : finding);
       }
     }
     return findings;

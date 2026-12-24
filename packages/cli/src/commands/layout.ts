@@ -1,13 +1,13 @@
+import { terminalLines, terminalText } from "@hyperframes/core";
+import { launchManagedBrowser, resolveManagedGpuMode } from "../browser/launch.js";
+import { launchWithPageNetwork } from "../browser/pageNetwork.js";
 import { failCommand, setCommandExitCode } from "../utils/commandResult.js";
-import { defineCommand } from "citty";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { defineCommand } from "../utils/defineCommand.js";
 import type { Example } from "./_examples.js";
 import { c } from "../ui/colors.js";
 import { resolveProject } from "../utils/project.js";
-import { resolveDiagnosticNavigationTimeoutMs } from "../utils/renderArgs.js";
-import { normalizeErrorMessage } from "../utils/errorMessage.js";
+import { pageNavigationTimeoutMs } from "../utils/renderArgs.js";
+import { gotoWhenSent } from "../capture/navigateForCapture.js";
 import { serveStaticProjectHtml } from "../utils/staticProjectServer.js";
 import { printDeprecationNotice, withMeta } from "../utils/updateCheck.js";
 import {
@@ -33,17 +33,24 @@ import {
   installPageFunctionGuard,
   seekCompositionTimeline,
   waitForCompositionFonts,
+  waitForRuntimeReady,
   type SeekCompositionTimelineOptions,
 } from "../capture/captureCompositionFrame.js";
+import { failureMessage, jsonFailure } from "../utils/jsonError.js";
+import { parseLayoutIssue } from "../utils/checkBrowser.js";
+import { loadBrowserScript } from "./browserScript.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
 const LAYOUT_SEEK_OPTIONS: SeekCompositionTimelineOptions = AUDIT_SEEK_OPTIONS;
 // All new envelope fields are optional (?); additive changes don't bump this.
 const INSPECT_SCHEMA_VERSION = 1;
 // Motion verification (#1437): dense sampling grid for the seeked-timeline checks.
 const MOTION_FPS = 20;
 const MOTION_MAX_SAMPLES = 300;
+
+export function parseLayoutTolerance(value: string): number {
+  const parsed = Number.parseFloat(value);
+  return Math.max(0, Number.isFinite(parsed) ? parsed : 2);
+}
 
 export const examples: Example[] = [
   ["Inspect visual layout across the current composition", "hyperframes layout"],
@@ -182,10 +189,7 @@ async function alignViewportToComposition(
   });
 
   await page.setViewport(size);
-  await page.goto(url, {
-    waitUntil: "domcontentloaded",
-    timeout: resolveDiagnosticNavigationTimeoutMs(),
-  });
+  await gotoWhenSent(page, url, pageNavigationTimeoutMs());
 }
 
 async function runLayoutAudit(
@@ -203,8 +207,12 @@ async function runLayoutAudit(
   const { ensureBrowser } = await import("../browser/manager.js");
   const puppeteer = await import("puppeteer-core");
   const { buildChromeArgs } = await import("@hyperframes/engine");
-  const { assertWebGpuRequirement, resolveCaptureBrowserGpuMode, resolveLocalBrowserGpuMode } =
-    await import("../browser/gpuPolicy.js");
+  const {
+    assertWebGpuAdapterAvailable,
+    compositionRequiresWebGpu,
+    resolveLocalBrowserGpuMode,
+    resolveLocalWebGpu,
+  } = await import("../browser/gpuPolicy.js");
   const html = await bundleProjectHtml(projectDir);
   const server = await serveStaticProjectHtml(
     projectDir,
@@ -216,33 +224,31 @@ async function runLayoutAudit(
   try {
     const browser = await ensureBrowser();
     const requestedGpuMode = resolveLocalBrowserGpuMode();
-    const resolvedGpuMode = await resolveCaptureBrowserGpuMode(
-      requestedGpuMode,
-      browser.executablePath,
+    const resolvedGpuMode = await resolveManagedGpuMode(requestedGpuMode, browser.executablePath);
+    const requiresWebGpu = compositionRequiresWebGpu(html);
+    const { gpuConfig, softwareWebGpu } = resolveLocalWebGpu(resolvedGpuMode, requiresWebGpu);
+    chromeBrowser = await launchWithPageNetwork(server.url, (network) =>
+      launchManagedBrowser(puppeteer.default, {
+        headless: true,
+        executablePath: browser.executablePath,
+        userDataDir: network.userDataDir,
+        args: [
+          ...buildChromeArgs(
+            { width: 1920, height: 1080, captureMode: "screenshot", requiresWebGpu },
+            gpuConfig,
+          ),
+          ...network.args,
+        ],
+      }),
     );
-    assertWebGpuRequirement(html, requestedGpuMode, resolvedGpuMode);
-    chromeBrowser = await puppeteer.default.launch({
-      headless: true,
-      executablePath: browser.executablePath,
-      args: buildChromeArgs(
-        { width: 1920, height: 1080, captureMode: "screenshot" },
-        { browserGpuMode: resolvedGpuMode },
-      ),
-    });
 
     const page = await chromeBrowser.newPage();
     await installPageFunctionGuard(page);
     await page.setViewport({ width: 1920, height: 1080 });
-    await page.goto(server.url, {
-      waitUntil: "domcontentloaded",
-      timeout: resolveDiagnosticNavigationTimeoutMs(),
-    });
+    await gotoWhenSent(page, server.url, pageNavigationTimeoutMs());
+    await assertWebGpuAdapterAvailable(page, requiresWebGpu, softwareWebGpu);
     await alignViewportToComposition(page, server.url);
-    await page
-      .waitForFunction(() => !!(window as unknown as { __timelines?: unknown }).__timelines, {
-        timeout: opts.timeout,
-      })
-      .catch(() => {});
+    await waitForRuntimeReady(page, opts.timeout);
     await waitForCompositionFonts(page, 750);
     await new Promise((resolveSettle) => setTimeout(resolveSettle, 250));
 
@@ -285,14 +291,6 @@ async function runLayoutAudit(
   }
 }
 
-export function loadBrowserScript(name: string): string {
-  const candidates = [join(__dirname, name), join(__dirname, "commands", name)];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return readFileSync(candidate, "utf-8");
-  }
-  throw new Error(`Missing browser script ${name}`);
-}
-
 function loadLayoutAuditScript(): string {
   return loadBrowserScript("layout-audit.browser.js");
 }
@@ -317,7 +315,7 @@ async function collectLayoutIssues(
       },
       { time, tolerance },
     );
-    issues.push(...(sampleIssues as LayoutIssue[]));
+    if (Array.isArray(sampleIssues)) issues.push(...sampleIssues.flatMap(parseLayoutIssue));
   }
   return issues;
 }
@@ -390,9 +388,13 @@ async function runMotionPass(
     width: window.innerWidth,
     height: window.innerHeight,
   }));
+  await page.addScriptTag({ content: loadBrowserScript("motion-signature.browser.js") });
   await page.addScriptTag({ content: loadBrowserScript("motion-sample.browser.js") });
   const frames = await collectMotionFrames(page, times, selectors, livenessScopes);
-  return { issues: evaluateMotion(frames, spec.assertions, canvas), sampleCount: frames.length };
+  return {
+    issues: evaluateMotion(frames, spec.assertions, canvas, duration),
+    sampleCount: frames.length,
+  };
 }
 
 /** Read + validate the motion sidecar; print the error and exit on a bad spec. */
@@ -407,8 +409,7 @@ function resolveMotionSpec(specPath: string, json: boolean): MotionSpec {
         withMeta(
           {
             schemaVersion: INSPECT_SCHEMA_VERSION,
-            ok: false,
-            error: message,
+            ...jsonFailure("runtime_error", message),
             issues: [],
             errorCount: 0,
             warningCount: 0,
@@ -422,7 +423,7 @@ function resolveMotionSpec(specPath: string, json: boolean): MotionSpec {
       ),
     );
   } else {
-    console.error(`${c.error("✗")} ${message}`);
+    console.error(`${c.error("✗")} ${terminalLines(message)}`);
   }
   failCommand();
 }
@@ -448,7 +449,7 @@ export function createInspectCommand(commandName: "inspect" | "layout") {
       json: { type: "boolean", description: "Output agent-readable JSON", default: false },
       samples: {
         type: "string",
-        description: "Number of midpoint samples across the duration (default: 9)",
+        description: "Number of midpoint samples across the duration",
         default: "9",
       },
       at: {
@@ -464,26 +465,26 @@ export function createInspectCommand(commandName: "inspect" | "layout") {
       "max-transition-samples": {
         type: "string",
         description:
-          "Optional cap on transition-derived samples; when it truncates, the omitted count is reported (default: unlimited)",
+          "Cap on transition-derived samples; when it truncates, the omitted count is reported (default: 1000)",
       },
       tolerance: {
         type: "string",
-        description: "Allowed pixel overflow before reporting an issue (default: 2)",
+        description: "Allowed pixel overflow before reporting an issue",
         default: "2",
       },
       timeout: {
         type: "string",
-        description: "Ms to wait for runtime to initialize (default: 5000)",
+        description: "Ms to wait for runtime to initialize",
         default: "5000",
       },
       "max-issues": {
         type: "string",
-        description: "Maximum issues to print or return after static collapse (default: 80)",
+        description: "Maximum issues to print or return after static collapse",
         default: "80",
       },
       "collapse-static": {
         type: "boolean",
-        description: "Collapse repeated static issues across samples (default: true)",
+        description: "Collapse repeated static issues across samples",
         default: true,
       },
       strict: {
@@ -498,7 +499,7 @@ export function createInspectCommand(commandName: "inspect" | "layout") {
       printDeprecationNotice(commandName);
       const project = resolveProject(args.dir);
       const samples = Math.max(1, parseInt(args.samples as string, 10) || 9);
-      const tolerance = Math.max(0, parseFloat(args.tolerance as string) || 2);
+      const tolerance = parseLayoutTolerance(args.tolerance as string);
       const timeout = Math.max(500, parseInt(args.timeout as string, 10) || 5000);
       const maxIssues = Math.max(1, parseInt(args["max-issues"] as string, 10) || 80);
       const at = parseAt(args.at);
@@ -525,7 +526,7 @@ export function createInspectCommand(commandName: "inspect" | "layout") {
           ? ` + motion spec (${motionSpec.assertions.length} assertion(s))`
           : "";
         console.log(
-          `${c.accent("◆")}  Inspecting layout for ${c.accent(project.name)} (${sampleLabel}${motionLabel})`,
+          `${c.accent("◆")}  Inspecting layout for ${c.accent(terminalText(project.name))} (${sampleLabel}${motionLabel})`,
         );
       }
 
@@ -541,11 +542,11 @@ export function createInspectCommand(commandName: "inspect" | "layout") {
         });
         if (!args.json && result.transitionSamplesDropped > 0) {
           console.log(
-            `${c.warn("⚠")}  ${result.transitionSamplesDropped} transition sample(s) omitted by --max-transition-samples; raise or drop it to sample every boundary`,
+            `${c.warn("⚠")}  ${result.transitionSamplesDropped} transition sample(s) omitted; raise --max-transition-samples to sample every boundary`,
           );
         }
         const allIssues = collapseStatic
-          ? collapseStaticLayoutIssues(result.rawIssues, result.samples.length)
+          ? collapseStaticLayoutIssues(result.rawIssues, result.samples.length, result.samples)
           : result.rawIssues;
         const limited = limitLayoutIssues(allIssues, maxIssues);
         const summary = summarizeLayoutIssues(allIssues);
@@ -623,15 +624,14 @@ export function createInspectCommand(commandName: "inspect" | "layout") {
         setCommandExitCode(ok ? 0 : 1);
         return;
       } catch (err) {
-        const message = normalizeErrorMessage(err);
+        const message = failureMessage(err);
         if (args.json) {
           console.log(
             JSON.stringify(
               withMeta(
                 {
                   schemaVersion: INSPECT_SCHEMA_VERSION,
-                  ok: false,
-                  error: message,
+                  ...jsonFailure("runtime_error", message),
                   issues: [],
                   errorCount: 0,
                   warningCount: 0,
@@ -646,7 +646,7 @@ export function createInspectCommand(commandName: "inspect" | "layout") {
           );
           failCommand();
         }
-        console.error(`${c.error("✗")} Inspect failed: ${message}`);
+        console.error(`${c.error("✗")} Inspect failed: ${terminalLines(message)}`);
         failCommand();
       }
     },

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Eye, Layers, Palette, Settings, Square, Zap } from "../../icons/SystemIcons";
 import { buildDefaultGradientModel, serializeGradient } from "./gradientValue";
 import { isTextEditableSelection, type DomEditSelection } from "./domEditing";
+import { commitStyleUpdates } from "./propertyPanelStyleCommit";
 import {
   buildBoxShadowPresetValue,
   buildClipPathValue,
@@ -45,6 +46,7 @@ export function StyleSections({
   styles,
   assets,
   onSetStyle,
+  onSetHtmlAttribute,
   onImportAssets,
   gsapBorderRadius,
   hideFlex = false,
@@ -54,6 +56,7 @@ export function StyleSections({
   styles: Record<string, string>;
   assets: string[];
   onSetStyle: (prop: string, value: string) => void | Promise<unknown>;
+  onSetHtmlAttribute: (attr: string, value: string | null) => void | Promise<void>;
   onImportAssets?: (files: FileList) => Promise<string[]>;
   gsapBorderRadius?: { tl: number; tr: number; br: number; bl: number } | null;
   // When true, the Flex `Section` is suppressed. The flat inspector renders
@@ -108,12 +111,12 @@ export function StyleSections({
   const backgroundImage = styles["background-image"] ?? "none";
   const hasTextControls = isTextEditableSelection(element);
 
-  const fillMode =
-    backgroundImage && backgroundImage !== "none"
-      ? backgroundImage.includes("gradient")
-        ? "Gradient"
-        : "Image"
-      : "Solid";
+  let fillMode = "Solid";
+  if (element.tagName === "img") {
+    fillMode = "Image";
+  } else if (backgroundImage && backgroundImage !== "none") {
+    fillMode = backgroundImage.includes("gradient") ? "Gradient" : "Image";
+  }
   const [preferredFillMode, setPreferredFillMode] = useState(fillMode);
   const imageUrl = extractBackgroundImageUrl(backgroundImage);
   // Remember the last authored gradient so an exploratory Solid↔Gradient
@@ -256,12 +259,10 @@ export function StyleSections({
                   fallback: borderWidthValue,
                 });
                 if (!normalized) return;
-                for (const [property, value] of buildStrokeWidthStyleUpdates(
-                  normalized,
-                  borderStyleValue,
-                )) {
-                  await onSetStyle(property, value);
-                }
+                await commitStyleUpdates(
+                  onSetStyle,
+                  buildStrokeWidthStyleUpdates(normalized, borderStyleValue),
+                );
               }}
             />
             <SelectField
@@ -269,12 +270,10 @@ export function StyleSections({
               value={borderStyleValue}
               disabled={styleEditingDisabled}
               onChange={async (next) => {
-                for (const [property, value] of buildStrokeStyleUpdates(
-                  next,
-                  formatPxMetricValue(borderWidthValue),
-                )) {
-                  await onSetStyle(property, value);
-                }
+                await commitStyleUpdates(
+                  onSetStyle,
+                  buildStrokeStyleUpdates(next, formatPxMetricValue(borderWidthValue)),
+                );
               }}
               options={[
                 "none",
@@ -488,7 +487,8 @@ export function StyleSections({
           ) : (
             <ImageFillField
               projectId={projectId}
-              sourceFile={element.sourceFile}
+              element={element}
+              onSetHtmlAttribute={onSetHtmlAttribute}
               value={imageUrl}
               assets={assets}
               disabled={styleEditingDisabled}

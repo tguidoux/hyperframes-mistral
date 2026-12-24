@@ -3,6 +3,10 @@ import {
   buildLayoutSampleTimes,
   buildTransitionSampleTimes,
   computeOverflow,
+  finalFrameIssueKey,
+  finalFrameSampleTime,
+  finalFrameSettleTime,
+  isSettledOnFinalFrame,
   overflowValueClips,
   collapseStaticLayoutIssues,
   limitLayoutIssues,
@@ -41,7 +45,7 @@ describe("buildTransitionSampleTimes (#1380)", () => {
     });
   });
 
-  it("samples every collected boundary when no cap is given", () => {
+  it("samples every boundary of an ordinary film when no cap is given", () => {
     const boundaries = Array.from({ length: 200 }, (_, i) => i * 0.05);
     const result = buildTransitionSampleTimes({ duration: 10, boundaries });
     // 200 boundaries + 199 segment midpoints, all distinct after rounding.
@@ -49,7 +53,17 @@ describe("buildTransitionSampleTimes (#1380)", () => {
     expect(result.dropped).toBe(0);
   });
 
-  it("caps only on explicit request, reporting the omitted count and keeping the extremes", () => {
+  it("keeps at most 1000 samples when no cap is given, and more only when asked", () => {
+    const boundaries = Array.from({ length: 5000 }, (_, i) => i * 0.002);
+    const { times, dropped } = buildTransitionSampleTimes({ duration: 10, boundaries });
+    expect(times).toHaveLength(1000);
+    expect(dropped).toBe(9999 - 1000);
+    expect([times[0], times.at(-1)]).toEqual([0, 9.998]);
+    const asked = buildTransitionSampleTimes({ duration: 10, boundaries, cap: 2000 });
+    expect(asked.times).toHaveLength(2000);
+  });
+
+  it("caps on explicit request, reporting the omitted count and keeping the extremes", () => {
     const boundaries = Array.from({ length: 200 }, (_, i) => i * 0.05);
     const result = buildTransitionSampleTimes({ duration: 10, boundaries, cap: 40 });
     expect(result.times.length).toBeLessThanOrEqual(40);
@@ -136,6 +150,16 @@ describe("layoutAudit helpers", () => {
     });
   });
 
+  it("keeps canvas_covered an error only when the canvas is covered for most of the film", () => {
+    const covered = (times: number[], samples: number) =>
+      collapseStaticLayoutIssues(
+        times.map((time) => ({ ...issue("canvas_covered", "error"), time })),
+        samples,
+      )[0]?.severity;
+    expect(covered([1, 2, 3, 4, 5], 8)).toBe("error");
+    expect(covered([7, 8], 8)).toBe("info");
+  });
+
   it("formats issues with timestamp, selector, container, and fix hint", () => {
     const formatted = formatLayoutIssue({
       ...issue("text_box_overflow", "error"),
@@ -154,6 +178,32 @@ describe("layoutAudit helpers", () => {
     expect(formatted).toContain("Fix: Increase container padding");
   });
 
+  it("shows control characters in composition text as visible escapes", () => {
+    const formatted = formatLayoutIssue({
+      ...issue("text_box_overflow", "error"),
+      selector: "#h\u001b]0;t\u0007",
+      containerSelector: ".b\u009b2J",
+      text: "Plan\u001b[2K",
+      message: "clipped\u001b[1A",
+      fixHint: "pad \u001b]52;c;Y2xpcA==\u0007",
+    });
+
+    for (const control of ["\u0007", "\u001b", "\u009b"]) expect(formatted).not.toContain(control);
+    expect(formatted).toContain("#h\\x1b]0;t\\x07 inside .b\\x9b2J");
+    expect(formatted).toContain('"Plan\\x1b[2K" — clipped\\x1b[1A');
+    expect(formatted).toContain("\n    Fix: pad \\x1b]52;c;Y2xpcA==\\x07");
+  });
+
+  it("shows control characters in an issue code from the page as visible escapes", () => {
+    const formatted = formatLayoutIssue({
+      ...issue("text_box_overflow", "error"),
+      code: "text_box_overflow\u001b]52;c;Y2xpcA==\u0007" as LayoutIssue["code"],
+    });
+
+    expect(formatted).not.toContain("\u001b");
+    expect(formatted).toContain("text_box_overflow\\x1b]52;c;Y2xpcA==\\x07");
+  });
+
   it("formats collapsed issue time ranges", () => {
     const formatted = formatLayoutIssue({
       ...issue("text_box_overflow", "error"),
@@ -166,15 +216,11 @@ describe("layoutAudit helpers", () => {
     expect(formatted).toContain("t=1-5s (3 samples)");
   });
 
-  // The clip rule that suppresses the odometer/ticker false positive: text
-  // spilling past an `overflow:hidden` reel window is the mechanism, not a bug.
-  it("treats clipping overflow values as masking (suppress) and visible as not (still report)", () => {
-    // Intended clipping — the queued digit rows of a reel are masked here.
+  it("treats hidden, clip, auto, and scroll as clipping", () => {
     expect(overflowValueClips("hidden")).toBe(true);
     expect(overflowValueClips("clip")).toBe(true);
     expect(overflowValueClips("auto")).toBe(true);
     expect(overflowValueClips("scroll")).toBe(true);
-    // Genuine overflow — nothing masks the text, so it must STILL be reported.
     expect(overflowValueClips("visible")).toBe(false);
     expect(overflowValueClips("clip visible")).toBe(false);
     expect(overflowValueClips("")).toBe(false);
@@ -203,6 +249,7 @@ describe("layoutAudit helpers", () => {
 // Sample counts below (9) mirror the CLI's default grid so the "1 sample =
 // entrance/exit transient, 2+ adjacent samples = held" framing in the
 // approach doc lines up with the numbers used here.
+
 describe("persistence-tiered severity (#U10)", () => {
   it("demotes a content_overlap seen at only one sample among several to info", () => {
     const collapsed = collapseStaticLayoutIssues(
@@ -253,6 +300,165 @@ describe("persistence-tiered severity (#U10)", () => {
 
     expect(collapsed).toHaveLength(1);
     expect(collapsed[0]).toMatchObject({ severity: "warning", occurrences: 2 });
+  });
+
+  it("promotes a content_overlap whose text changes every sample (count-up over a label)", () => {
+    const collapsed = collapseStaticLayoutIssues(
+      [
+        {
+          ...issue("content_overlap", "warning"),
+          time: 4.0,
+          containerSelector: ".num",
+          text: "$1,204",
+        },
+        {
+          ...issue("content_overlap", "warning"),
+          time: 4.5,
+          containerSelector: ".num",
+          text: "$8,930",
+        },
+      ],
+      73,
+    );
+
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]).toMatchObject({ severity: "error", occurrences: 2 });
+  });
+
+  it("keeps a text_occluded at error when the word lives one sample and is hidden at it", () => {
+    const grid = [0.167, 0.5, 0.833, 1.167];
+    const word = (time: number, lifetime: { start: number; end: number }) => ({
+      ...issue("text_occluded", "error"),
+      time,
+      lifetime,
+    });
+
+    const collapsed = collapseStaticLayoutIssues(
+      [word(0.167, { start: 0, end: 0.4 }), word(0.5, { start: 0.4, end: 0.8 })].map((entry) => ({
+        ...entry,
+        selector: `#w${entry.time}`,
+      })),
+      grid.length,
+      grid,
+    );
+
+    expect(collapsed.map((entry) => entry.severity)).toEqual(["error", "error"]);
+  });
+
+  it("still demotes a text_occluded seen at one of several samples its clip spans", () => {
+    const grid = [0.1, 0.3, 0.5, 0.7];
+
+    const collapsed = collapseStaticLayoutIssues(
+      [{ ...issue("text_occluded", "error"), time: 0.3, lifetime: { start: 0, end: 1 } }],
+      grid.length,
+      grid,
+    );
+
+    expect(collapsed[0]).toMatchObject({ severity: "info", occurrences: 1 });
+  });
+
+  it("keeps a text_occluded over changing text at error, not demoted per sample", () => {
+    const collapsed = collapseStaticLayoutIssues(
+      [
+        {
+          ...issue("text_occluded", "error"),
+          time: 4.0,
+          containerSelector: ".scrim",
+          text: "$1,204",
+        },
+        {
+          ...issue("text_occluded", "error"),
+          time: 4.5,
+          containerSelector: ".scrim",
+          text: "$8,930",
+        },
+      ],
+      73,
+    );
+
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]).toMatchObject({ severity: "error", occurrences: 2 });
+  });
+
+  it("keeps two content_overlap pairs on different containers in separate groups", () => {
+    const collapsed = collapseStaticLayoutIssues(
+      [
+        { ...issue("content_overlap", "warning"), time: 4.0, containerSelector: ".num" },
+        { ...issue("content_overlap", "warning"), time: 4.5, containerSelector: ".pct" },
+      ],
+      73,
+    );
+
+    expect(collapsed).toHaveLength(2);
+  });
+
+  it("does not bridge two separate transients on one pair into a held collision", () => {
+    const blip = { ...issue("content_overlap", "warning"), containerSelector: ".label" };
+    const collapsed = collapseStaticLayoutIssues(
+      [
+        { ...blip, time: 1.0 },
+        { ...blip, time: 1.125 },
+        { ...blip, time: 9.0 },
+        { ...blip, time: 9.125 },
+      ],
+      73,
+    );
+
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]).toMatchObject({ severity: "warning", occurrences: 4 });
+  });
+
+  it("promotes only when one contiguous run clears the floor, not the span between runs", () => {
+    const blip = { ...issue("content_overlap", "warning"), containerSelector: ".label" };
+    const held = [1.0, 1.125, 1.25, 1.375, 1.5, 1.625].map((time) => ({ ...blip, time }));
+    const collapsed = collapseStaticLayoutIssues([...held, { ...blip, time: 9.0 }], 73);
+
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]).toMatchObject({ severity: "error", occurrences: 7 });
+  });
+
+  it("does not bridge two blips 1.5s apart, whatever grid the collapse was handed", () => {
+    const blip = { ...issue("content_overlap", "warning"), containerSelector: ".label" };
+    for (const sampleCount of [9, 81]) {
+      const collapsed = collapseStaticLayoutIssues(
+        [
+          { ...blip, time: 2.0 },
+          { ...blip, time: 3.5 },
+        ],
+        sampleCount,
+      );
+      expect(collapsed[0]).toMatchObject({ severity: "warning" });
+    }
+  });
+
+  it("promotes a 625ms contiguous collision even when a tight pair sits elsewhere", () => {
+    const blip = { ...issue("content_overlap", "warning"), containerSelector: ".label" };
+    const held = [5.0, 5.125, 5.25, 5.375, 5.5, 5.625].map((time) => ({ ...blip, time }));
+    const elsewhere = { ...issue("content_overlap", "warning"), containerSelector: ".other" };
+    const collapsed = collapseStaticLayoutIssues(
+      [
+        ...held,
+        { ...elsewhere, time: 2.0 },
+        { ...elsewhere, time: 2.05 },
+        { ...elsewhere, time: 2.1 },
+      ],
+      81,
+    );
+
+    const label = collapsed.find((entry) => entry.containerSelector === ".label");
+    expect(label).toMatchObject({ severity: "error", heldMs: 625 });
+  });
+
+  it("still separates two distinct text_box_overflow findings that differ only by text", () => {
+    const collapsed = collapseStaticLayoutIssues(
+      [
+        { ...issue("text_box_overflow", "warning"), time: 4.0, text: "first" },
+        { ...issue("text_box_overflow", "warning"), time: 4.5, text: "second" },
+      ],
+      73,
+    );
+
+    expect(collapsed).toHaveLength(2);
   });
 
   it("promotes content_overlap whose two occurrences span exactly 500ms (at the floor)", () => {
@@ -309,9 +515,29 @@ describe("persistence-tiered severity (#U10)", () => {
       "escaped_container",
       "panel_out_of_canvas",
       "connector_detached",
+      "connector_orphan",
     ] as const) {
       const collapsed = collapseStaticLayoutIssues([{ ...issue(code, "warning"), time: 3 }], 9);
       expect(collapsed[0]).toMatchObject({ severity: "info", occurrences: 1 });
+    }
+  });
+
+  it("keeps id-less connector findings apart by geometry, so each stays a single sample", () => {
+    for (const code of ["connector_detached", "connector_orphan"] as const) {
+      const shaft = { ...issue(code, "warning"), selector: "svg path" };
+      const collapsed = collapseStaticLayoutIssues(
+        [
+          { ...shaft, time: 1, rect: { ...shaft.rect, left: 100, top: 100 } },
+          { ...shaft, time: 3, rect: { ...shaft.rect, left: 600, top: 300 } },
+          { ...shaft, time: 5, rect: { ...shaft.rect, left: 1200, top: 700 } },
+        ],
+        9,
+      );
+
+      expect(collapsed).toHaveLength(3);
+      for (const finding of collapsed) {
+        expect(finding).toMatchObject({ severity: "info", occurrences: 1 });
+      }
     }
   });
 
@@ -346,6 +572,35 @@ describe("persistence-tiered severity (#U10)", () => {
     expect(collapsed[0]).toMatchObject({ severity: "error", occurrences: 3 });
   });
 
+  it("demotes single-sample text_over_line to info and collapses held findings across changing text", () => {
+    const single = collapseStaticLayoutIssues(
+      [{ ...issue("text_over_line", "warning"), containerSelector: "#route", time: 1 }],
+      9,
+    );
+    expect(single).toHaveLength(1);
+    expect(single[0]).toMatchObject({ code: "text_over_line", severity: "info" });
+
+    const held = collapseStaticLayoutIssues(
+      [
+        {
+          ...issue("text_over_line", "warning"),
+          containerSelector: "#route",
+          text: "$10M",
+          time: 1,
+        },
+        {
+          ...issue("text_over_line", "warning"),
+          containerSelector: "#route",
+          text: "$20M",
+          time: 2,
+        },
+      ],
+      9,
+    );
+    expect(held).toHaveLength(1);
+    expect(held[0]).toMatchObject({ code: "text_over_line", severity: "warning", occurrences: 2 });
+  });
+
   it("does not promote held codes without a promotion rule — container_overflow keeps its severity", () => {
     const collapsed = collapseStaticLayoutIssues(
       [
@@ -365,6 +620,120 @@ describe("persistence-tiered severity (#U10)", () => {
     );
 
     expect(collapsed[0]).toMatchObject({ severity: "warning" });
+  });
+
+  it("computes the final resting frame strictly before duration", () => {
+    expect(finalFrameSampleTime(10)).toBe(9.967);
+    expect(finalFrameSampleTime(0.02)).toBe(0.01);
+    expect(finalFrameSampleTime(0)).toBeNull();
+    expect(finalFrameSampleTime(Number.NaN)).toBeNull();
+    expect(finalFrameSettleTime(10, 9.967)).toBe(9.867);
+    expect(finalFrameSettleTime(0.2, 0.167)).toBe(0.117);
+  });
+
+  it("preserves settled closing-frame defects, demotes unsettled outros, and demotes occlusion under a transient cover", () => {
+    const endTime = 9.967;
+    const sampleTimes = [1, 3, 5, 7, 9, endTime];
+    const settledEnd = {
+      ...issue("text_occluded", "warning"),
+      selector: "#end-title",
+      time: endTime,
+    };
+    const settledCrop = {
+      ...issue("canvas_overflow", "info"),
+      selector: "#end-crop",
+      time: endTime,
+      rect: { left: 1700, top: 200, right: 2020, bottom: 260, width: 320, height: 60 },
+      overflow: { right: 100 },
+      containerRect: { left: 0, top: 0, right: 1920, bottom: 1080, width: 1920, height: 1080 },
+    };
+    const movingSlide = {
+      ...issue("text_box_overflow", "error"),
+      selector: "#slide-exit",
+      time: endTime,
+    };
+    const collapsed = collapseStaticLayoutIssues(
+      [
+        { ...issue("text_occluded", "warning"), selector: "#mid", time: 3 },
+        settledEnd,
+        settledCrop,
+        movingSlide,
+      ],
+      sampleTimes.length,
+      sampleTimes,
+      {
+        time: endTime,
+        settledKeys: new Set([finalFrameIssueKey(settledEnd), finalFrameIssueKey(settledCrop)]),
+      },
+    );
+
+    expect(collapsed.find((found) => found.selector === "#mid")).toMatchObject({
+      severity: "info",
+    });
+    expect(collapsed.find((found) => found.selector === "#end-title")).toMatchObject({
+      severity: "warning",
+    });
+    expect(collapsed.find((found) => found.selector === "#end-crop")).toMatchObject({
+      severity: "warning",
+    });
+    expect(collapsed.find((found) => found.selector === "#slide-exit")).toMatchObject({
+      severity: "info",
+    });
+
+    // Fade-to-black outro: transient canvas_covered on the closing frame demotes closing text_occluded.
+    const fadeCollapsed = collapseStaticLayoutIssues(
+      [{ ...issue("canvas_covered", "error"), selector: "#fade", time: endTime }, settledEnd],
+      sampleTimes.length,
+      sampleTimes,
+      { time: endTime, settledKeys: new Set([finalFrameIssueKey(settledEnd)]) },
+    );
+    expect(fadeCollapsed.find((found) => found.code === "canvas_covered")).toMatchObject({
+      severity: "info",
+    });
+    expect(fadeCollapsed.find((found) => found.selector === "#end-title")).toMatchObject({
+      severity: "info",
+    });
+
+    // Mid-film cover held across multiple samples must keep text_occluded at error (not demoted).
+    const midCoverCollapsed = collapseStaticLayoutIssues(
+      [
+        { ...issue("canvas_covered", "error"), selector: "#mid-cover", time: 1 },
+        { ...issue("canvas_covered", "error"), selector: "#mid-cover", time: 3 },
+        {
+          ...issue("text_occluded", "error"),
+          selector: "#mid-title",
+          containerSelector: "#mid-cover",
+          time: 1,
+        },
+        {
+          ...issue("text_occluded", "error"),
+          selector: "#mid-title",
+          containerSelector: "#mid-cover",
+          time: 3,
+        },
+      ],
+      sampleTimes.length,
+      sampleTimes,
+      { time: endTime, settledKeys: new Set() },
+    );
+    expect(midCoverCollapsed.find((found) => found.code === "canvas_covered")).toMatchObject({
+      severity: "info",
+    });
+    expect(midCoverCollapsed.find((found) => found.selector === "#mid-title")).toMatchObject({
+      severity: "error",
+    });
+
+    // Geometry settlement check distinguishes stationary final frames from moving exits.
+    expect(isSettledOnFinalFrame(settledCrop, [{ ...settledCrop, time: 9.867 }])).toBe(true);
+    expect(
+      isSettledOnFinalFrame(settledCrop, [
+        {
+          ...settledCrop,
+          time: 9.867,
+          rect: { ...settledCrop.rect, left: 1500, right: 1820 },
+        },
+      ]),
+    ).toBe(false);
   });
 
   it("infers the sample count from distinct issue times when none is given", () => {

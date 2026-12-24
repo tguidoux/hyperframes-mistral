@@ -1,8 +1,21 @@
 // @vitest-environment happy-dom
 
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRoot, type Root } from "react-dom/client";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { TIMELINE_SCROLL_SETTLE_MS } from "./useTimelineScrollViewport";
+import { Timeline } from "./Timeline";
+import { usePlayerStore } from "../store/playerStore";
+import { getTimelineCanvasHeight, TRACK_H } from "./timelineLayout";
+import { TIMELINE_VIEWPORT_BUDGETS } from "../lib/timelineViewportBudgets";
+import { timelineClipFocusId } from "./timelineNavigationIdentity";
+
+const rowVirtualization = vi.hoisted(() => ({ enabled: true }));
+vi.mock("./timelineRowVirtualizationFlag", () => ({
+  get STUDIO_TIMELINE_ROW_VIRTUALIZATION_ENABLED() {
+    return rowVirtualization.enabled;
+  },
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -30,7 +43,6 @@ let clientWidth = 900;
 let clientHeight = 240;
 
 beforeAll(() => {
-  vi.stubEnv("VITE_STUDIO_TIMELINE_ROW_VIRTUALIZATION_ENABLED", "1");
   globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
   Object.defineProperty(HTMLElement.prototype, "clientWidth", {
     configurable: true,
@@ -48,7 +60,6 @@ beforeEach(() => {
 });
 
 afterAll(() => {
-  vi.unstubAllEnvs();
   globalThis.ResizeObserver = originalResizeObserver;
   if (originalClientWidth)
     Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
@@ -78,10 +89,26 @@ async function advanceFrame(): Promise<void> {
   });
 }
 
+const mounted = new Set<Root>();
+// reset() keeps view settings such as zoom: a test's 2000% manual zoom pushed the next test's clips off-window.
+const initialPlayerState = usePlayerStore.getState();
+
+function unmountAll(): void {
+  for (const root of mounted) act(() => root.unmount());
+  mounted.clear();
+  usePlayerStore.setState(initialPlayerState, true);
+}
+
+afterEach(() => {
+  unmountAll();
+  rowVirtualization.enabled = true;
+});
+
 async function mountTimeline(element: React.ReactElement) {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
+  mounted.add(root);
   await act(async () => root.render(element));
   await act(async () => {});
   return { host, root };
@@ -97,6 +124,7 @@ async function dispatchScroll(scroller: HTMLElement): Promise<void> {
 function clipsByTrack(count: number, duration = 1, includeLabels = false) {
   return Array.from({ length: count }, (_, track) => ({
     id: `clip-${track}`,
+    domId: `clip-${track}`,
     ...(includeLabels ? { label: `Clip ${track}` } : {}),
     tag: "div",
     start: 0,
@@ -120,31 +148,22 @@ describe("Timeline row virtualization", { timeout: 30_000 }, () => {
   it("keeps a zero-size first render bounded while the feature flag is enabled", async () => {
     clientWidth = 0;
     clientHeight = 0;
-    const [{ Timeline }, { usePlayerStore }] = await Promise.all([
-      import("./Timeline"),
-      import("../store/playerStore"),
-    ]);
     usePlayerStore.setState({
       duration: 60,
       timelineReady: true,
       elements: clipsByTrack(10_000),
     });
 
-    const { host, root } = await mountTimeline(React.createElement(Timeline, { sessionEpoch: 2 }));
+    const { host } = await mountTimeline(React.createElement(Timeline, { sessionEpoch: 2 }));
 
     const rows = host.querySelectorAll("[data-timeline-row]");
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.length).toBeLessThanOrEqual(16);
 
-    act(() => root.unmount());
-    usePlayerStore.getState().reset();
+    unmountAll();
   });
 
-  it("defers rich clip content while scrolling without replacing the clip shell", async () => {
-    const [{ Timeline }, { usePlayerStore }] = await Promise.all([
-      import("./Timeline"),
-      import("../store/playerStore"),
-    ]);
+  it("keeps a clip's picture on screen while the timeline scrolls", async () => {
     usePlayerStore.setState({
       duration: 60,
       timelineReady: true,
@@ -152,7 +171,7 @@ describe("Timeline row virtualization", { timeout: 30_000 }, () => {
       elements: [{ id: "clip-0", label: "Clip 0", tag: "div", start: 0, duration: 10, track: 0 }],
     });
 
-    const { host, root } = await mountTimeline(
+    const { host } = await mountTimeline(
       React.createElement(Timeline, {
         renderClipContent: () => React.createElement("span", { "data-rich-content": true }),
       }),
@@ -166,38 +185,71 @@ describe("Timeline row virtualization", { timeout: 30_000 }, () => {
       const clip = host.querySelector<HTMLElement>('[data-el-id="clip-0"]');
       expect(scroller).not.toBeNull();
       expect(clip).not.toBeNull();
-      expect(clip?.title).toBe("Clip 0 • 0.0s – 10.0s");
-      expect(host.querySelector("[data-rich-content]")).not.toBeNull();
+      expect(clip?.title).toBe("Clip 0 • 0.0s to 10.0s");
+      const picture = host.querySelector("[data-rich-content]");
+      expect(picture).not.toBeNull();
 
       if (scroller) await dispatchScroll(scroller);
       expect(host.querySelector('[data-el-id="clip-0"]')).toBe(clip);
-      expect(host.querySelector("[data-rich-content]")).toBeNull();
+      expect(host.querySelector("[data-rich-content]")).toBe(picture);
 
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 110));
       });
       expect(host.querySelector('[data-el-id="clip-0"]')).toBe(clip);
-      expect(host.querySelector("[data-rich-content]")).not.toBeNull();
+      expect(host.querySelector("[data-rich-content]")).toBe(picture);
     } finally {
-      act(() => root.unmount());
-      usePlayerStore.getState().reset();
+      unmountAll();
+    }
+  });
+
+  it("gives a clip that appears mid-scroll its picture once the scroll settles", async () => {
+    const clip = (id: string, start: number) => ({
+      id,
+      label: id,
+      tag: "div",
+      start,
+      duration: 5,
+      track: 0,
+    });
+    usePlayerStore.setState({ duration: 60, timelineReady: true, elements: [clip("clip-0", 0)] });
+
+    const { host } = await mountTimeline(
+      React.createElement(Timeline, {
+        renderClipContent: (element: { id: string }) =>
+          React.createElement("span", { "data-rich-content": element.id }),
+      }),
+    );
+    try {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 110));
+      });
+      const scroller = host.querySelector<HTMLElement>("[data-timeline-scroll-viewport]");
+      if (scroller) await dispatchScroll(scroller);
+      act(() => {
+        usePlayerStore.setState({ elements: [clip("clip-0", 0), clip("clip-1", 5)] });
+      });
+      expect(host.querySelector('[data-el-id="clip-1"]')).not.toBeNull();
+      expect(host.querySelector('[data-rich-content="clip-1"]')).toBeNull();
+      expect(host.querySelector('[data-rich-content="clip-0"]')).not.toBeNull();
+
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 110));
+      });
+      expect(host.querySelector('[data-rich-content="clip-1"]')).not.toBeNull();
+    } finally {
+      unmountAll();
     }
   });
 
   it("mounts a bounded list range over the full geometry height", async () => {
-    const [{ Timeline }, { usePlayerStore }, { getTimelineCanvasHeight, TRACK_H }] =
-      await Promise.all([
-        import("./Timeline"),
-        import("../store/playerStore"),
-        import("./timelineLayout"),
-      ]);
     usePlayerStore.setState({
       duration: 60,
       timelineReady: true,
       elements: clipsByTrack(1_000),
     });
 
-    const { host, root } = await mountTimeline(React.createElement(Timeline, { sessionEpoch: 3 }));
+    const { host } = await mountTimeline(React.createElement(Timeline, { sessionEpoch: 3 }));
 
     await settleUntil(
       () =>
@@ -230,22 +282,17 @@ describe("Timeline row virtualization", { timeout: 30_000 }, () => {
     expect(treegrid?.querySelector('[data-timeline-row-key="0"]')).not.toBeNull();
     expect(document.activeElement).toBe(focusedControl);
 
-    act(() => root.unmount());
-    usePlayerStore.getState().reset();
+    unmountAll();
   });
 
   it("keeps focus pinning active after the scroll viewport remounts", async () => {
-    const [{ Timeline }, { usePlayerStore }] = await Promise.all([
-      import("./Timeline"),
-      import("../store/playerStore"),
-    ]);
     usePlayerStore.setState({
       duration: 60,
       timelineReady: true,
       elements: clipsByTrack(1_000),
     });
 
-    const { host, root } = await mountTimeline(React.createElement(Timeline, { sessionEpoch: 9 }));
+    const { host } = await mountTimeline(React.createElement(Timeline, { sessionEpoch: 9 }));
     await settleUntil(() => host.querySelectorAll("[data-timeline-row]").length > 0);
     const firstScroller = host.querySelector<HTMLElement>("[data-timeline-scroll-viewport]");
 
@@ -267,16 +314,10 @@ describe("Timeline row virtualization", { timeout: 30_000 }, () => {
     expect(host.querySelector('[data-timeline-row-key="0"]')).not.toBeNull();
     expect(document.activeElement).toBe(focusedControl);
 
-    act(() => root.unmount());
-    usePlayerStore.getState().reset();
+    unmountAll();
   });
 
   it("windows clips and ruler cells while retaining an off-window selected clip", async () => {
-    const [{ Timeline }, { usePlayerStore }, { TIMELINE_VIEWPORT_BUDGETS }] = await Promise.all([
-      import("./Timeline"),
-      import("../store/playerStore"),
-      import("../lib/timelineViewportBudgets"),
-    ]);
     usePlayerStore.setState({
       duration: 1_000,
       timelineReady: true,
@@ -297,11 +338,7 @@ describe("Timeline row virtualization", { timeout: 30_000 }, () => {
       })),
     });
 
-    const host = document.createElement("div");
-    document.body.append(host);
-    const root = createRoot(host);
-    await act(async () => root.render(React.createElement(Timeline, { sessionEpoch: 4 })));
-    await act(async () => {});
+    const { host } = await mountTimeline(React.createElement(Timeline, { sessionEpoch: 4 }));
 
     await settleUntil(() => host.querySelectorAll("[data-clip]").length > 1);
     const initialClips = [...host.querySelectorAll<HTMLElement>("[data-clip]")];
@@ -326,7 +363,6 @@ describe("Timeline row virtualization", { timeout: 30_000 }, () => {
     expect(host.querySelector('[data-el-id="clip-490"]')).not.toBeNull();
     expect(host.querySelectorAll("[data-timeline-grid-cell]").length).toBeLessThan(100);
 
-    const { timelineClipFocusId } = await import("./timelineNavigationIdentity");
     await act(async () =>
       usePlayerStore.getState().requestTimelineFocus(timelineClipFocusId("clip-300")),
     );
@@ -344,8 +380,7 @@ describe("Timeline row virtualization", { timeout: 30_000 }, () => {
     expect(host.querySelector('[data-el-id="clip-300"]')).toBe(focusedClip);
     expect(document.activeElement).toBe(focusedClip);
 
-    act(() => root.unmount());
-    usePlayerStore.getState().reset();
+    unmountAll();
   });
 });
 
@@ -356,12 +391,7 @@ describe("Timeline row virtualization", { timeout: 30_000 }, () => {
  */
 describe("Timeline without row virtualization", { timeout: 30_000 }, () => {
   async function renderUnvirtualizedTimeline() {
-    vi.stubEnv("VITE_STUDIO_TIMELINE_ROW_VIRTUALIZATION_ENABLED", "0");
-    vi.resetModules();
-    const [{ Timeline }, { usePlayerStore }] = await Promise.all([
-      import("./Timeline"),
-      import("../store/playerStore"),
-    ]);
+    rowVirtualization.enabled = false;
     usePlayerStore.setState({
       duration: 60,
       timelineReady: true,
@@ -369,21 +399,36 @@ describe("Timeline without row virtualization", { timeout: 30_000 }, () => {
       elements: clipsByTrack(40, 10, true),
     });
 
-    const { host, root } = await mountTimeline(
+    const { host } = await mountTimeline(
       React.createElement(Timeline, {
         renderClipContent: () => React.createElement("span", { "data-rich-content": true }),
       }),
     );
     return {
       host,
-      dispose: () => {
-        act(() => root.unmount());
-        usePlayerStore.getState().reset();
-        vi.stubEnv("VITE_STUDIO_TIMELINE_ROW_VIRTUALIZATION_ENABLED", "1");
-        vi.resetModules();
-      },
+      dispose: unmountAll,
     };
   }
+
+  it("clips a scrolled-off playhead at the track headers once the scroll settles", async () => {
+    const { host, dispose } = await renderUnvirtualizedTimeline();
+    try {
+      const scroller = host.querySelector<HTMLElement>("[data-timeline-scroll-viewport]")!;
+      const layer = () => host.querySelector<HTMLElement>("[data-timeline-playhead-layer]");
+      await scrollTimelineHorizontally(scroller, 166);
+      expect(layer()?.style.clipPath).toBe("");
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, TIMELINE_SCROLL_SETTLE_MS + 20));
+      });
+      // The ruler's corner is as wide as the track headers; the glow may overhang by 6.5px.
+      const headerWidth = parseFloat(
+        host.querySelector<HTMLElement>(".sticky.left-0")!.style.width,
+      );
+      expect(layer()?.style.clipPath).toContain(`${166 + headerWidth - 6.5}px)`);
+    } finally {
+      dispose();
+    }
+  });
 
   it("mounts every clip rather than a window", async () => {
     const { host, dispose } = await renderUnvirtualizedTimeline();

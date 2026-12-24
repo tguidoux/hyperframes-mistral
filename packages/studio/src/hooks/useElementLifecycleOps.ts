@@ -1,17 +1,25 @@
-import { useCallback } from "react";
+import { buildProjectApiPath } from "../utils/projectRouting";
+import { useCallback, useMemo } from "react";
 import { usePlayerStore } from "../player";
 import {
   readProjectFileContent,
-  saveProjectFilesWithHistory,
+  saveServerRewriteWithHistory,
   type DomEditCommitBaseParams,
 } from "../utils/studioFileHistory";
-import { createStudioSaveHttpError } from "../utils/studioSaveDiagnostics";
+import { createStudioSaveHttpError, toastFailure } from "../utils/studioSaveDiagnostics";
 import {
   buildDomEditPatchTarget,
   readHfId,
   type DomEditSelection,
 } from "../components/editor/domEditing";
 import { LAYER_REVEAL_PRIOR_POSITION_ATTR } from "../player/lib/timelineElementHelpers";
+import { previewComputedStyles } from "../player/lib/previewChannel";
+import {
+  afterSealedDraw,
+  editPreviewElement,
+  type PreviewElementEdit,
+} from "../player/lib/previewElements";
+import { previewStandIn } from "../components/editor/previewDrafts";
 import {
   beginLayerRevealCommit,
   beginLayerZPersist,
@@ -23,6 +31,13 @@ import type { CommitDomEditPatchBatches, DomEditPatchBatch } from "./domEditComm
 import { domEditCommitDeclined, type DomEditCommitOutcome } from "./domEditCommitRunner";
 import { cutoverCommittedOrThrow, type CutoverResult } from "../utils/sdkCutover";
 import { studioWriteHeaders } from "../utils/studioFileVersion";
+import { studioApiFetch } from "../utils/studioApiFetch";
+import { deletedNotice } from "../utils/studioHelpers";
+import {
+  inCapturedStudioEdit,
+  openingStudioEdit,
+  type StudioEditIds,
+} from "../utils/studioPendingEdits";
 
 interface UseElementLifecycleOpsParams extends DomEditCommitBaseParams {
   /** Route delete through SDK when session resolves the hf-id. */
@@ -30,6 +45,7 @@ interface UseElementLifecycleOpsParams extends DomEditCommitBaseParams {
     hfId: string,
     originalContent: string,
     targetPath: string,
+    editIds: StudioEditIds,
   ) => Promise<CutoverResult>;
   /** Resolver-shadow tripwire for the reordered targets (telemetry-only, decoupled from cutover). */
   onReorderShadow?: (targets: string[]) => void;
@@ -55,7 +71,7 @@ let zReorderGestureSeq = 0;
  * fold can only ever merge records of the SAME gesture.
  *
  * Exported as THE single implementation of the key: the canvas z-order wiring
- * (PreviewOverlays) mints it once per gesture and passes the same instance to
+ * (ConnectedDomEditOverlay) mints it once per gesture and passes the same instance to
  * both the z persist and the timeline lane mirror (useCanvasZOrderTimelineMirror)
  * so editHistory folds the z write and the track write into one undo entry —
  * recomputing the key per record would silently split the undo.
@@ -74,7 +90,6 @@ export function useElementLifecycleOps({
   activeCompPath,
   showToast,
   writeProjectFile,
-  domEditSaveTimestampRef,
   editHistory,
   projectIdRef,
   reloadPreview,
@@ -86,9 +101,12 @@ export function useElementLifecycleOps({
   onElementDeleted,
 }: UseElementLifecycleOpsParams) {
   // fallow-ignore-next-line complexity
-  const handleDomEditElementsDelete = useCallback(
+  const handleDomEditElementsDeleteInEdit = useCallback(
     // fallow-ignore-next-line complexity
-    async (selections: DomEditSelection[]): Promise<DomEditCommitOutcome> => {
+    async (
+      editIds: StudioEditIds,
+      selections: DomEditSelection[],
+    ): Promise<DomEditCommitOutcome> => {
       const pid = projectIdRef.current;
       if (!pid) return domEditCommitDeclined("no-project");
       const [selection] = selections;
@@ -111,8 +129,6 @@ export function useElementLifecycleOps({
         (candidate) => (candidate.sourceFile || activeCompPath || "index.html") === targetPath,
       );
       try {
-        const originalContent = await readProjectFileContent(pid, targetPath);
-
         const patchTargets = sameFile.map((member) => buildDomEditPatchTarget(member));
         if (patchTargets.some((t) => !t.id && !t.selector && !t.hfId)) {
           throw new Error("Selected element has no patchable target");
@@ -125,11 +141,12 @@ export function useElementLifecycleOps({
           .map((member) => member.hfId)
           .filter((hfId): hfId is string => Boolean(hfId));
         if (onTrySdkDelete && hfIds.length === sameFile.length) {
+          const originalContent = await readProjectFileContent(pid, targetPath);
           let allHandled = true;
           for (const hfId of hfIds) {
             // The SDK owns the document it edits, so every member is removed
             // against the same starting content rather than a threaded copy.
-            const handled = await onTrySdkDelete(hfId, originalContent, targetPath);
+            const handled = await onTrySdkDelete(hfId, originalContent, targetPath, editIds);
             if (!cutoverCommittedOrThrow(handled)) {
               allHandled = false;
               break;
@@ -138,38 +155,52 @@ export function useElementLifecycleOps({
           if (allHandled) {
             clearDomSelection();
             usePlayerStore.getState().setSelectedElementId(null);
-            showToast(
-              `Deleted ${label}. Use Undo to restore ${sameFile.length === 1 ? "it" : "them"}.`,
-              "info",
-            );
+            showToast(deletedNotice(label, sameFile.length), "info");
             return { ok: true } as const;
           }
         }
 
-        domEditSaveTimestampRef.current = Date.now();
         // One request for the whole selection. Removing members one at a time
         // cost a round trip and a rewrite of the file EACH, and a canvas
         // selection runs to hundreds of members — the file ended up correct, but
         // only after long enough that Delete looked like it had done nothing.
-        const removeResponse = await fetch(
-          `/api/projects/${pid}/file-mutations/remove-elements/${encodeURIComponent(targetPath)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...studioWriteHeaders() },
-            body: JSON.stringify({ targets: patchTargets }),
+        const deleted = await saveServerRewriteWithHistory({
+          projectId: pid,
+          path: targetPath,
+          label: "Delete element",
+          writeFile: writeProjectFile,
+          recordEdit: editHistory.recordEdit,
+          editIds,
+          rewrite: async (originalContent) => {
+            const removeResponse = await studioApiFetch(
+              buildProjectApiPath(
+                pid,
+                `/file-mutations/remove-elements/${encodeURIComponent(targetPath)}`,
+              ),
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json", ...studioWriteHeaders() },
+                body: JSON.stringify({ targets: patchTargets }),
+              },
+            );
+            if (!removeResponse.ok) {
+              throw await createStudioSaveHttpError(
+                removeResponse,
+                `Failed to delete element from ${targetPath}`,
+                { path: targetPath },
+              );
+            }
+            const removeData = (await removeResponse.json()) as {
+              changed?: boolean;
+              content?: string;
+            };
+            if (!removeData.changed) return null;
+            return {
+              disk: typeof removeData.content === "string" ? removeData.content : originalContent,
+            };
           },
-        );
-        if (!removeResponse.ok) {
-          throw await createStudioSaveHttpError(
-            removeResponse,
-            `Failed to delete element from ${targetPath}`,
-          );
-        }
-        const removeData = (await removeResponse.json()) as {
-          changed?: boolean;
-          content?: string;
-        };
-        if (!removeData.changed) {
+        });
+        if (!deleted) {
           // A member the file no longer holds simply does not match, which is
           // normal for one nested inside another member already removed. Nothing
           // matching at all means the preview is describing a document the file
@@ -178,26 +209,6 @@ export function useElementLifecycleOps({
           showToast("Nothing to delete, the preview was out of date. Try again.");
           return domEditCommitDeclined("preview-stale");
         }
-        const patchedContent =
-          typeof removeData.content === "string" ? removeData.content : originalContent;
-        // ponytail: the server remove-element route (removeElementFromHtml) strips
-        // only the element node — it does NOT cascade-remove GSAP tweens targeting
-        // it, unlike the SDK path (removeElement → cascadeRemoveAnimations). This
-        // fallback runs only when the element isn't in the SDK doc (e.g. runtime-
-        // generated / unaddressable), where targeting tweens are unlikely. Upgrade
-        // path: cascade in removeElementFromHtml by selector/hf-id to fully match.
-        await saveProjectFilesWithHistory({
-          projectId: pid,
-          label: "Delete element",
-          kind: "timeline",
-          files: { [targetPath]: patchedContent },
-          readFile: async () => originalContent,
-          // remove-element already wrote the removal, so disk holds THAT — not
-          // the content read at the top. Undo still goes back to the original.
-          diskContent: { [targetPath]: patchedContent },
-          writeFile: writeProjectFile,
-          recordEdit: editHistory.recordEdit,
-        });
 
         clearDomSelection();
         usePlayerStore.getState().setSelectedElementId(null);
@@ -206,14 +217,11 @@ export function useElementLifecycleOps({
         forceReloadSdkSession?.();
         reloadPreview();
         for (const member of sameFile) onElementDeleted?.(member);
-        showToast(
-          `Deleted ${label}. Use Undo to restore ${sameFile.length === 1 ? "it" : "them"}.`,
-          "info",
-        );
+        showToast(deletedNotice(label, sameFile.length), "info");
         return { ok: true } as const;
       } catch (error) {
         const message = error instanceof Error ? error.message : "Failed to delete element";
-        showToast(message);
+        showToast(message, undefined, toastFailure("delete", error));
         // The toast is what tells the human. The returned outcome is what tells
         // a caller that has no screen to read.
         return domEditCommitDeclined("persist-failed");
@@ -222,7 +230,6 @@ export function useElementLifecycleOps({
     [
       activeCompPath,
       clearDomSelection,
-      domEditSaveTimestampRef,
       editHistory.recordEdit,
       onTrySdkDelete,
       onElementDeleted,
@@ -232,6 +239,10 @@ export function useElementLifecycleOps({
       showToast,
       writeProjectFile,
     ],
+  );
+  const handleDomEditElementsDelete = useMemo(
+    () => openingStudioEdit(handleDomEditElementsDeleteInEdit),
+    [handleDomEditElementsDeleteInEdit],
   );
 
   // Z-index reorder folds patches by source file, then sends one aggregate cross-file
@@ -253,6 +264,7 @@ export function useElementLifecycleOps({
       actionKind?: string,
     ) => {
       if (entries.length === 0) return Promise.resolve();
+      const commitBatches = inCapturedStudioEdit(commitDomEditPatchBatches);
       // One async owner must bracket reveal tokens, optimistic DOM/store state,
       // atomic persistence, rollback, and the final persistence-count release.
       // Splitting those phases would make transaction ownership less explicit.
@@ -260,6 +272,15 @@ export function useElementLifecycleOps({
       return (async () => {
         const releaseZPersists = entries.map((entry) => beginLayerZPersist(entry.element));
         try {
+          const sealed = entries.map((entry) => previewStandIn(entry.element));
+          const sealedPositions = sealed.some(Boolean)
+            ? await Promise.all(
+                sealed.map(
+                  (frame) => frame && previewComputedStyles(frame.iframe, frame, ["position"]),
+                ),
+              )
+            : [];
+          const sealedEdits: PreviewElementEdit[] = [];
           // Resolver shadow (telemetry-only, decoupled from cutover): record whether
           // the SDK resolves each reordered element — the reorderElements op's targets.
           onReorderShadow?.(
@@ -276,7 +297,8 @@ export function useElementLifecycleOps({
             element: HTMLElement;
             ownership: LayerRevealCommitOwnership;
           }> = [];
-          for (const entry of entries) {
+          for (const [index, entry] of entries.entries()) {
+            const frame = sealed[index];
             const priorZIndex = entry.element.style.zIndex;
             const priorPosition = entry.element.style.position;
             const priorStoreEntry = entry.key
@@ -302,7 +324,11 @@ export function useElementLifecycleOps({
               const win = entry.element.ownerDocument?.defaultView;
               const effectivePosition =
                 liftPriorPosition ??
-                (win ? win.getComputedStyle(entry.element).position : undefined);
+                (frame
+                  ? sealedPositions[index]?.position
+                  : win
+                    ? win.getComputedStyle(entry.element).position
+                    : undefined);
               if (effectivePosition === "static") {
                 entry.element.style.position = "relative";
                 positionChanged = true;
@@ -316,7 +342,14 @@ export function useElementLifecycleOps({
                 .getState()
                 .updateElement(entry.key, { zIndex: entry.zIndex, hasExplicitZIndex: true });
             }
+            const sealedEdit =
+              frame &&
+              editPreviewElement(frame.iframe, frame.handle, {
+                styles: patches.map((patch): [string, string] => [patch.property, patch.value]),
+              });
+            if (sealedEdit) sealedEdits.push(sealedEdit);
             rollbacks.push(() => {
+              sealedEdit?.restore();
               if (revealOwnership) {
                 rollbackLayerRevealCommit(entry.element, revealOwnership);
               } else {
@@ -354,7 +387,7 @@ export function useElementLifecycleOps({
             usePlayerStore.getState().bumpZEditVersion();
           };
           // Resolves once every source-file batch is persisted so a same-file timing write
-          // can be ordered after it (see applyTimelineStackingReorder callers).
+          // can be ordered after it.
           //
           // skipReload: the live iframe DOM and the player store already hold the
           // final z state (applied synchronously above), and the persisted patch is
@@ -362,18 +395,19 @@ export function useElementLifecycleOps({
           // commitDomEditPatchBatches still falls back to reloading whenever the
           // server reports an unmatched patch target (live DOM ≠ disk).
           try {
-            const result = await commitDomEditPatchBatches(batches, {
-              label: "Reorder layers",
-              coalesceKey,
-              // Unbounded window: every key this commit records under is unique per
-              // gesture (zReorderCoalesceKey's gesture seq, or the lane drag's
-              // clip-lane-move:<seq>), so the fold can only merge records of the SAME
-              // gesture — and those records are separated by a server round-trip
-              // (move→z on a lane drag, z→lane-mirror on a canvas action), which
-              // under real network latency exceeds the 300ms default window.
-              coalesceMs: Number.POSITIVE_INFINITY,
-              skipReload: true,
-            });
+            const drawn = sealedEdits.length
+              ? Promise.all(sealedEdits.map((edit) => edit.drawn)).then((all) => all.every(Boolean))
+              : null;
+            const result = await afterSealedDraw(drawn && { drawn }, (allDrawn) =>
+              commitBatches(batches, {
+                label: "Reorder layers",
+                coalesceKey,
+                // Unbounded: each key is unique per gesture, and one gesture's records sit a
+                // server round-trip apart, longer than the 300ms default window.
+                coalesceMs: Number.POSITIVE_INFINITY,
+                skipReload: allDrawn,
+              }),
+            );
             if (!result.durable) {
               rollbackOptimisticState();
               return result;
@@ -394,15 +428,7 @@ export function useElementLifecycleOps({
     [commitDomEditPatchBatches, onReorderShadow],
   );
 
-  const handleDomEditElementDelete = useCallback(
-    async (selection: DomEditSelection) => {
-      await handleDomEditElementsDelete([selection]);
-    },
-    [handleDomEditElementsDelete],
-  );
-
   return {
-    handleDomEditElementDelete,
     handleDomEditElementsDelete,
     handleDomZIndexReorderCommit,
   };

@@ -1,6 +1,11 @@
 import type { GsapAnimation, PropertyGroupName } from "@hyperframes/core/gsap-parser";
 import type { TimelineElement } from "../store/playerStore";
-import { getTimelinePropertyLanes } from "./TimelinePropertyLanes";
+import { clipTimingStart } from "../../hooks/gsapShared";
+import {
+  getTimelinePropertyLanes,
+  lanesOnTrackRows,
+  trackPropertyGroups,
+} from "./TimelinePropertyLanes";
 import { groupAutomationLanes } from "./automationLaneData";
 import {
   timelineKeyframeSelectionKey,
@@ -49,6 +54,7 @@ export interface TimelineLogicalItem {
   elementId: string;
   /** The item's time anchor. Clips use their midpoint; ease controls use the segment midpoint. */
   time: number;
+  element?: TimelineElement;
   keyframeTarget?: TimelineKeyframeTarget;
 }
 
@@ -113,6 +119,7 @@ function clipItems(rowId: string, elements: readonly TimelineElement[]): Timelin
         rowId,
         elementId: id,
         time: element.start + element.duration / 2,
+        element,
       };
     });
 }
@@ -136,11 +143,16 @@ function resolveActiveTrackClip(
     selectedElementIds,
   );
   const activeId = activeClip ? elementId(activeClip) : null;
+  const animationsOf = (element: TimelineElement) => gsapAnimations.get(elementId(element)) ?? [];
   const lanes = activeClip
-    ? getTimelinePropertyLanes(
-        gsapAnimations.get(elementId(activeClip)) ?? [],
-        activeClip.start,
-        activeClip.duration,
+    ? lanesOnTrackRows(
+        trackPropertyGroups(elements, animationsOf),
+        getTimelinePropertyLanes(
+          animationsOf(activeClip),
+          clipTimingStart(activeClip),
+          activeClip.duration,
+        ),
+        animationsOf(activeClip),
       )
     : [];
   return { activeClip, activeId, lanes };

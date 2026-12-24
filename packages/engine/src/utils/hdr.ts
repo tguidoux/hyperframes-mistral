@@ -106,9 +106,71 @@ export function getHdrEncoderColorParams(
   };
 }
 
+export function hdrFrameTagsFilter(transfer: HdrTransfer): string {
+  const { colorPrimaries, colorTrc, colorspace } = getHdrEncoderColorParams(transfer);
+  return `setparams=color_primaries=${colorPrimaries}:color_trc=${colorTrc}:colorspace=${colorspace}:range=tv`;
+}
+
+/** Every encoder's stream colour tags: BT.709 limited range, or BT.2020 with its transfer for HDR. */
+export function streamColourTagArgs(hdr?: { transfer: HdrTransfer }): string[] {
+  const { colorPrimaries, colorTrc, colorspace } = hdr
+    ? getHdrEncoderColorParams(hdr.transfer)
+    : { colorPrimaries: "bt709", colorTrc: "bt709", colorspace: "bt709" };
+  return [
+    ...["-colorspace:v", colorspace, "-color_primaries:v", colorPrimaries],
+    ...["-color_trc:v", colorTrc, "-color_range", "tv"],
+  ];
+}
+
 export interface CompositionHdrInfo {
   hasHdr: boolean;
   dominantTransfer: HdrTransfer | null;
+}
+
+export const HDR_AUTO_PROMOTION_PIPELINE = {
+  colorSpace: "BT.2020",
+  codec: "HEVC Main10",
+} as const;
+
+export interface HdrAutoPromotion {
+  triggeringAsset: string;
+  output: typeof HDR_AUTO_PROMOTION_PIPELINE;
+}
+
+export function sanitizeHdrAutoPromotionAsset(asset: string): string {
+  return asset.split(/[\r\n?#]/, 1)[0] ?? "";
+}
+
+export function findHdrAutoPromotion(
+  sources: readonly { asset: string; colorSpace: VideoColorSpace | null }[],
+): HdrAutoPromotion | null {
+  const source = sources.find(({ colorSpace }) => isHdrColorSpace(colorSpace));
+  return source
+    ? {
+        triggeringAsset: sanitizeHdrAutoPromotionAsset(source.asset),
+        output: HDR_AUTO_PROMOTION_PIPELINE,
+      }
+    : null;
+}
+
+/** Grading is SDR-only, so in auto mode a composition with graded media renders SDR, as `--sdr` does. */
+export function gradingKeepsSdr(
+  hdrMode: "auto" | "force-hdr" | "force-sdr" | undefined,
+  media: {
+    videos: readonly { graded?: boolean }[];
+    images: readonly { graded?: boolean }[];
+    gradedCanvas?: boolean;
+  },
+): boolean {
+  return (
+    (hdrMode ?? "auto") === "auto" &&
+    (media.gradedCanvas === true ||
+      [...media.videos, ...media.images].some(({ graded }) => graded === true))
+  );
+}
+
+export function formatHdrAutoPromotionWarning(promotion: HdrAutoPromotion): string {
+  return `[Render] HDR auto-promotion triggered by "${promotion.triggeringAsset}", output: ${promotion.output.colorSpace} / ${promotion.output.codec}`;
 }
 
 /**

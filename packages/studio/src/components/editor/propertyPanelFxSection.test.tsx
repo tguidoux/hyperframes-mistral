@@ -27,15 +27,22 @@ function plainLabel(effectId: string, key: string): string {
   if (!label) throw new Error(`no copy for ${effectId}.${key}`);
   return label;
 }
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { FxSection } from "./propertyPanelFxSection.js";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const roots: Root[] = [];
+function rootIn(host: HTMLElement): Root {
+  const root = createRoot(host);
+  roots.push(root);
+  return root;
+}
+
 function renderInto(node: React.ReactElement) {
   const host = document.createElement("div");
   document.body.append(host);
-  const root = createRoot(host);
+  const root = rootIn(host);
   act(() => {
     root.render(node);
   });
@@ -157,6 +164,7 @@ const typeInto = (input: HTMLInputElement, value: string) => {
 };
 
 afterEach(() => {
+  act(() => roots.splice(0).forEach((root) => root.unmount()));
   vi.restoreAllMocks();
   document.body.innerHTML = "";
 });
@@ -345,7 +353,7 @@ describe("FxSection chain", () => {
 
     const host = document.createElement("div");
     document.body.append(host);
-    const root = createRoot(host);
+    const root = rootIn(host);
     const render = (chain: HfAudioFxChain) =>
       act(() => {
         root.render(
@@ -1785,5 +1793,61 @@ describe("voiceover carve visibility", () => {
       carve: { ...DEFAULT_CARVE, sources: ["vo"] },
     });
     expect(carveBlock(host)).toBeTruthy();
+  });
+});
+
+vi.mock("../../utils/studioTelemetry", () => ({ trackStudioEvent: vi.fn() }));
+import { trackStudioEvent } from "../../utils/studioTelemetry";
+import { __resetDesignInputThrottle } from "../../utils/designInputTracking";
+import { DesignPanelInputProvider } from "../../contexts/DesignPanelInputContext";
+function renderTrackedFx(props: Partial<Parameters<typeof FxSection>[0]> = {}) {
+  vi.mocked(trackStudioEvent).mockClear();
+  __resetDesignInputThrottle();
+  return renderInto(
+    <DesignPanelInputProvider ui="flat" section="media">
+      <FxSection
+        chain={chainOf("lowpass", "gain")}
+        onChainChange={vi.fn()}
+        carve={null}
+        onCarveChange={vi.fn()}
+        sourceOptions={[]}
+        {...props}
+      />
+    </DesignPanelInputProvider>,
+  );
+}
+
+describe("custom FX inspector input usage", () => {
+  it.each([
+    [".hf-fx-bypass", "toggle", "effect-bypass"],
+    ['.hf-fx-move[title="Move down"]', "button", "move-effect"],
+    [".hf-fx-remove", "button", "remove-effect"],
+  ])("tracks %s through design_input once", (selector, control, name) => {
+    const onChainChange = vi.fn();
+    const { host, root } = renderTrackedFx({ onChainChange });
+    click(host.querySelector(selector));
+    expect(onChainChange).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(trackStudioEvent).mock.calls.filter(([event]) => event === "design_input"),
+    ).toEqual([["design_input", { ui: "flat", section: "media", control, name }]]);
+    expect(vi.mocked(trackStudioEvent).mock.calls.some(([event]) => event === "feature_used")).toBe(
+      false,
+    );
+    act(() => root.unmount());
+  });
+  it.each([false, true])("tracks a levelling button once (already levelled: %s)", (levelled) => {
+    const action = vi.fn();
+    const { host, root } = renderTrackedFx({ levelled, onLevel: action, onRemoveLevel: action });
+    click(byText(host, "button", "+ effect"));
+    vi.mocked(trackStudioEvent).mockClear();
+    click(byText(host, "button", levelled ? "Remove levelling" : "Even Out Levels"));
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(trackStudioEvent).toHaveBeenCalledExactlyOnceWith("design_input", {
+      ui: "flat",
+      section: "media",
+      control: "button",
+      name: levelled ? "remove-levelling" : "add-levelling",
+    });
+    act(() => root.unmount());
   });
 });

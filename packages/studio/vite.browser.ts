@@ -1,97 +1,29 @@
 // Shared Puppeteer browser management and thumbnail generation for Studio dev server.
 
-import { existsSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, win32 as pathWin32 } from "node:path";
-import { thumbnailDeviceScaleFactor } from "@hyperframes/studio-server";
+import { terminalText } from "../core/src/terminalText";
+import {
+  getElementScreenshotClip,
+  grantCaptureLoads,
+  thumbnailDeviceScaleFactor,
+  thumbnailLoadLimitMs,
+  thumbnailSeekReadyInBrowser,
+  type ScreenshotClip,
+} from "@hyperframes/studio-server";
 import { createStudioDevRenderBodyScripts } from "./vite.studioMotion";
+import { browserVersion, findSystemChrome } from "./vite.chrome";
 import { seekThumbnailPreview } from "./vite.thumbnail";
+
+export { browserVersion, findSystemChrome };
 
 let browser: import("puppeteer-core").Browser | null = null;
 let browserLaunch: Promise<import("puppeteer-core").Browser | null> | null = null;
+let describeBrowser = () => "unknown browser";
 
-function systemChromePaths(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
-  if (platform === "win32") {
-    const programFiles = env["PROGRAMFILES"] ?? "C:\\Program Files";
-    const programFilesX86 = env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)";
-    const localAppData = env["LOCALAPPDATA"];
-    return [
-      pathWin32.join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
-      pathWin32.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
-      ...(localAppData
-        ? [pathWin32.join(localAppData, "Google", "Chrome", "Application", "chrome.exe")]
-        : []),
-    ];
-  }
-  if (platform === "darwin") {
-    return [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-      "/Applications/Chromium.app/Contents/MacOS/Chromium",
-      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ];
-  }
-  return [
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ];
-}
-
-function findPuppeteerCacheChrome(
-  env: NodeJS.ProcessEnv,
-  pathExists: (path: string) => boolean,
-): string | undefined {
-  const chromeRoot = join(
-    env["PUPPETEER_CACHE_DIR"] ?? join(homedir(), ".cache", "puppeteer"),
-    "chrome",
-  );
-  let versionDirs: string[];
-  try {
-    versionDirs = readdirSync(chromeRoot);
-  } catch {
-    return undefined;
-  }
-  const buildOrder = (directory: string): number =>
-    (directory.split("-").pop() ?? "")
-      .split(".")
-      .map((part) => Number.parseInt(part, 10) || 0)
-      .reduce((order, part) => order * 100000 + part, 0);
-  const relativeCandidates = [
-    "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-    "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-    "chrome-linux64/chrome",
-    "chrome-win64/chrome.exe",
-  ];
-  for (const directory of versionDirs.sort((left, right) => buildOrder(right) - buildOrder(left))) {
-    for (const relativePath of relativeCandidates) {
-      const executable = join(chromeRoot, directory, relativePath);
-      if (pathExists(executable)) return executable;
-    }
-  }
-  return undefined;
-}
-
-/** Resolve explicit CLI overrides before system installs and Puppeteer's cache. */
-export function findSystemChrome(
-  env: NodeJS.ProcessEnv = process.env,
-  pathExists: (path: string) => boolean = existsSync,
-  platform: NodeJS.Platform = process.platform,
-): string | undefined {
-  const override = [
-    env["HYPERFRAMES_BROWSER_PATH"],
-    env["PRODUCER_HEADLESS_SHELL_PATH"],
-    env["PUPPETEER_EXECUTABLE_PATH"],
-    env["CHROME_PATH"],
-    env["CHROME_BIN"],
-  ].find((candidate): candidate is string => Boolean(candidate) && pathExists(candidate));
-  return (
-    override ??
-    systemChromePaths(env, platform).find(pathExists) ??
-    findPuppeteerCacheChrome(env, pathExists)
-  );
+/** Reading the version blocks the server (a PowerShell start on Windows), so only a failure's wording pays for it. */
+function versionWhenAsked(executable: string): () => string {
+  let description: string | undefined;
+  return () =>
+    (description ??= `${executable}, ${browserVersion(executable) ?? "unknown version"}`);
 }
 
 async function getSharedBrowser(): Promise<import("puppeteer-core").Browser | null> {
@@ -101,19 +33,30 @@ async function getSharedBrowser(): Promise<import("puppeteer-core").Browser | nu
     const puppeteer = await import("puppeteer-core");
     const executablePath = findSystemChrome();
     if (!executablePath) return null;
-    browser = await puppeteer.default.launch({
-      headless: true,
-      executablePath,
-      args: [
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--enable-webgl",
-        "--ignore-gpu-blocklist",
-        "--use-gl=angle",
-        "--use-angle=swiftshader",
-        "--enable-unsafe-swiftshader",
-      ],
-    });
+    describeBrowser = versionWhenAsked(executablePath);
+    try {
+      browser = await puppeteer.default.launch({
+        headless: true,
+        // Over a pipe, Chrome exits with this process however it dies; over a websocket it outlived a killed server.
+        pipe: true,
+        executablePath,
+        args: [
+          "--no-sandbox",
+          "--disable-dev-shm-usage",
+          "--enable-webgl",
+          "--ignore-gpu-blocklist",
+          "--use-gl=angle",
+          "--use-angle=swiftshader",
+          "--enable-unsafe-swiftshader",
+        ],
+      });
+    } catch (error) {
+      console.warn(
+        `[Studio] Thumbnail browser launch failed (${terminalText(describeBrowser())}):`,
+        terminalText(error instanceof Error ? error.message : String(error)),
+      );
+      throw error;
+    }
     return browser;
   })();
   browserLaunch = launch;
@@ -124,11 +67,14 @@ async function getSharedBrowser(): Promise<import("puppeteer-core").Browser | nu
   }
 }
 
-interface ScreenshotClip {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
+/** Closes the shared Chrome, or the one still launching; the next thumbnail starts a new one. */
+export async function closeSharedBrowser(): Promise<void> {
+  const launching = browserLaunch;
+  const open = browser;
+  browser = null;
+  browserLaunch = null;
+  const started = open ?? (await launching?.catch(() => null));
+  await started?.close().catch(() => started.process()?.kill("SIGKILL"));
 }
 
 async function applyStudioRenderBodyScriptsToThumbnailPage(
@@ -177,54 +123,24 @@ async function prepareThumbnailPage(
     height: opts.height,
     deviceScaleFactor: thumbnailDeviceScaleFactor(opts),
   });
-  await page.goto(opts.previewUrl, { waitUntil: "domcontentloaded", timeout: 10000 });
+  await grantCaptureLoads(await page.createCDPSession(), opts.previewUrl);
+  await page.goto(opts.previewUrl, {
+    waitUntil: "domcontentloaded",
+    timeout: thumbnailLoadLimitMs(),
+  });
   await page.evaluate(() => {
     document.documentElement.style.background = "#1c2028";
     document.body.style.background = "#1c2028";
     document.body.style.margin = "0";
     document.body.style.overflow = "hidden";
   });
-  await page
-    .waitForFunction(`!!(window.__timelines && Object.keys(window.__timelines).length > 0)`, {
-      timeout: 5000,
-    })
-    .catch(() => {});
+  await page.waitForFunction(thumbnailSeekReadyInBrowser, { timeout: 5000 }).catch(() => {});
   await seekThumbnailPreview(page, opts.seekTime);
+  await page.evaluate("window.__hfWaitForSeekCompletion?.()");
   await applyStudioRenderBodyScriptsToThumbnailPage(page, opts.project.dir, opts.compPath);
   await page.evaluate("document.fonts?.ready");
   await new Promise((resolve) => setTimeout(resolve, 200));
   await reapplyStudioRenderBodyScriptsToThumbnailPage(page);
-}
-
-async function resolveScreenshotClip(
-  page: import("puppeteer-core").Page,
-  selector: string | undefined,
-  selectorIndex: number | undefined,
-): Promise<ScreenshotClip | undefined> {
-  if (!selector) return undefined;
-  return page.evaluate(
-    (targetSelector: string, targetIndex: number | undefined) => {
-      const matches = Array.from(document.querySelectorAll(targetSelector)).filter(
-        (element): element is HTMLElement => element instanceof HTMLElement,
-      );
-      const safeIndex = Math.max(0, Math.min(matches.length - 1, Math.floor(targetIndex ?? 0)));
-      const element = matches[safeIndex] ?? null;
-      if (!(element instanceof HTMLElement)) return undefined;
-      const rect = element.getBoundingClientRect();
-      if (rect.width < 4 || rect.height < 4) return undefined;
-      const padding = 8;
-      const x = Math.max(0, rect.left - padding);
-      const y = Math.max(0, rect.top - padding);
-      return {
-        x,
-        y,
-        width: Math.max(1, Math.min(rect.width + padding * 2, window.innerWidth - x)),
-        height: Math.max(1, Math.min(rect.height + padding * 2, window.innerHeight - y)),
-      };
-    },
-    selector,
-    selectorIndex,
-  );
 }
 
 async function captureThumbnail(
@@ -252,14 +168,16 @@ export async function generateThumbnail(opts: GenerateThumbnailOptions): Promise
     page = await sharedBrowser.newPage();
     if (opts.signal.aborted) return null;
     await prepareThumbnailPage(page, opts);
-    const clip = await resolveScreenshotClip(page, opts.selector, opts.selectorIndex);
+    const clip = opts.selector
+      ? await page.evaluate(getElementScreenshotClip, opts.selector, opts.selectorIndex)
+      : undefined;
     if (opts.signal.aborted) return null;
     return await captureThumbnail(page, opts.format, clip);
   } catch (error) {
     if (!opts.signal.aborted) {
       console.warn(
-        "[Studio] Thumbnail generation failed:",
-        error instanceof Error ? error.message : error,
+        `[Studio] Thumbnail generation failed (${terminalText(describeBrowser())}):`,
+        terminalText(error instanceof Error ? error.message : String(error)),
       );
     }
     return null;

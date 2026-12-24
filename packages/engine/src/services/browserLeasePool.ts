@@ -6,9 +6,11 @@ export type BrowserPoolState = "launching" | "ready" | "closing";
 export interface BrowserLaunchFingerprint {
   readonly args: readonly string[];
   readonly executablePath?: string;
+  readonly withoutWaylandDisplay?: boolean;
   readonly browserTimeoutMs: number;
   readonly protocolTimeoutMs: number;
   readonly requestedCaptureMode: CaptureMode;
+  readonly publicOnly?: { readonly pageServerHost?: string };
 }
 
 export interface BrowserLaunchResult {
@@ -30,6 +32,7 @@ interface BrowserPoolEntry {
   refCount: number;
   closeRequested: boolean;
   result?: BrowserLaunchResult;
+  readonly launchController: AbortController;
   launchPromise: Promise<BrowserLaunchResult>;
   closePromise?: Promise<void>;
   forceCloseRequested: boolean;
@@ -37,9 +40,16 @@ interface BrowserPoolEntry {
 }
 
 export interface BrowserLeasePoolOptions {
-  launch(fingerprint: Readonly<BrowserLaunchFingerprint>): Promise<BrowserLaunchResult>;
+  launch(
+    fingerprint: Readonly<BrowserLaunchFingerprint>,
+    signal?: AbortSignal,
+  ): Promise<BrowserLaunchResult>;
   close(browser: Browser): Promise<void>;
   forceClose(browser: Browser): void;
+}
+
+function browserAcquireAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error("Browser acquisition aborted");
 }
 
 function freezeFingerprint(
@@ -55,42 +65,83 @@ function fingerprintKey(fingerprint: Readonly<BrowserLaunchFingerprint>): string
   return JSON.stringify([
     fingerprint.args,
     fingerprint.executablePath ?? null,
+    fingerprint.withoutWaylandDisplay === true,
     fingerprint.browserTimeoutMs,
     fingerprint.protocolTimeoutMs,
     fingerprint.requestedCaptureMode,
+    fingerprint.publicOnly ?? null,
   ]);
 }
 
 /** Owns pooled browser generations and hands callers exactly-once leases. */
 export class BrowserLeasePool {
+  /** Under the CLI's 3s exit watchdog, alongside the render-wait bound it races. */
+  private static readonly DRAIN_FORCE_CLOSE_MS = 1_000;
   private readonly available = new Map<string, BrowserPoolEntry>();
   private readonly entries = new Set<BrowserPoolEntry>();
   private readonly leasesByBrowser = new Map<Browser, Set<BrowserLease>>();
   private drainPromise: Promise<void> | null = null;
+  private closed = false;
 
   constructor(private readonly options: BrowserLeasePoolOptions) {}
 
   async acquire(
     fingerprintInput: BrowserLaunchFingerprint,
     pooled: boolean,
+    signal?: AbortSignal,
   ): Promise<BrowserLease> {
+    if (signal?.aborted) throw browserAcquireAbortError(signal);
+    if (this.closed) throw new Error("Browser pool is closed; no new browsers can be acquired");
     if (this.drainPromise) await this.drainPromise;
+    if (signal?.aborted) throw browserAcquireAbortError(signal);
+    // Re-check: close() can land while this call was awaiting an unrelated,
+    // already-resolving drain -- drainPromise resets to null on completion,
+    // so only `closed` (permanent) still catches a request that raced it.
+    if (this.closed) throw new Error("Browser pool is closed; no new browsers can be acquired");
 
     const fingerprint = freezeFingerprint(fingerprintInput);
     const entry = this.reserveEntry(fingerprint, pooled);
-    return this.issueLease(entry);
+    return this.issueLease(entry, signal);
   }
 
-  private async issueLease(entry: BrowserPoolEntry): Promise<BrowserLease> {
+  private async issueLease(entry: BrowserPoolEntry, signal?: AbortSignal): Promise<BrowserLease> {
+    let released = false;
+    const releaseReservation = (abortLaunch: boolean) => {
+      if (released) return;
+      released = true;
+      entry.refCount = Math.max(0, entry.refCount - 1);
+      if (abortLaunch && entry.refCount === 0) {
+        this.requestClose(entry, true);
+        entry.launchController.abort(signal?.reason);
+      }
+    };
+    let onAbort: (() => void) | undefined;
     try {
-      const result = await entry.launchPromise;
+      const result = await (signal
+        ? new Promise<BrowserLaunchResult>((resolve, reject) => {
+            if (signal.aborted) {
+              reject(browserAcquireAbortError(signal));
+              return;
+            }
+            onAbort = () => reject(browserAcquireAbortError(signal));
+            signal.addEventListener("abort", onAbort, { once: true });
+            entry.launchPromise.then(resolve, reject);
+          })
+        : entry.launchPromise);
+      if (signal?.aborted) {
+        releaseReservation(true);
+        throw browserAcquireAbortError(signal);
+      }
       if (entry.state !== "ready") {
+        releaseReservation(false);
         throw new Error("Browser pool drained during acquisition");
       }
       return this.createLease(entry, result);
     } catch (error) {
-      entry.refCount = Math.max(0, entry.refCount - 1);
+      releaseReservation(signal?.aborted === true);
       throw error;
+    } finally {
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
     }
   }
 
@@ -141,10 +192,27 @@ export class BrowserLeasePool {
     if (this.drainPromise) return this.drainPromise;
     const entries = [...this.entries];
     for (const entry of entries) this.requestClose(entry, false);
-    this.drainPromise = Promise.all(entries.map((entry) => entry.closePromise)).then(() => {
-      this.drainPromise = null;
-    });
+    const settle = Promise.all(entries.map((entry) => entry.closePromise));
+    const bound = new Promise<void>((resolve) =>
+      setTimeout(resolve, BrowserLeasePool.DRAIN_FORCE_CLOSE_MS).unref(),
+    );
+    this.drainPromise = Promise.race([settle, bound])
+      .then(() => {
+        // A close() past the bound gets escalated instead of left to block
+        // the caller's own shutdown deadline indefinitely.
+        for (const entry of entries) if (this.entries.has(entry)) this.requestClose(entry, true);
+        return settle;
+      })
+      .then(() => {
+        this.drainPromise = null;
+      });
     return this.drainPromise;
+  }
+
+  /** Terminal: drains every entry and refuses every `acquire()` after. */
+  close(): Promise<void> {
+    this.closed = true;
+    return this.drain();
   }
 
   /** Test-only state reset. Call `drain()` first when entries own real browsers. */
@@ -153,6 +221,7 @@ export class BrowserLeasePool {
     this.entries.clear();
     this.leasesByBrowser.clear();
     this.drainPromise = null;
+    this.closed = false;
   }
 
   private createEntry(
@@ -160,6 +229,7 @@ export class BrowserLeasePool {
     fingerprint: Readonly<BrowserLaunchFingerprint>,
     pooled: boolean,
   ): BrowserPoolEntry {
+    const launchController = new AbortController();
     const entry: BrowserPoolEntry = {
       key,
       fingerprint,
@@ -168,9 +238,10 @@ export class BrowserLeasePool {
       refCount: 1,
       closeRequested: false,
       forceCloseRequested: false,
+      launchController,
       launchPromise: undefined as unknown as Promise<BrowserLaunchResult>,
     };
-    entry.launchPromise = this.options.launch(fingerprint).then(
+    entry.launchPromise = this.options.launch(fingerprint, launchController.signal).then(
       (result) => {
         entry.result = result;
         if (entry.closeRequested) {

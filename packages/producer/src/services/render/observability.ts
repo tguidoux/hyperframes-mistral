@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { redactTelemetryString } from "@hyperframes/core";
+import { CaptureFailure, classifyCaptureFailure, createStallClock } from "@hyperframes/engine";
 import type { ProducerLogger } from "../../logger.js";
 import { normalizeErrorMessage } from "../../utils/errorMessage.js";
+import type { MissingFrame } from "./missingFrame.js";
 
 export type RenderObservationStatus = "start" | "end" | "error" | "checkpoint";
 export type RenderObservationValue = string | number | boolean | null;
@@ -30,6 +32,12 @@ export interface BrowserDiagnosticSummary {
   consoleWarnings: number;
 }
 
+/**
+ * Which capture stage produced the frames. Maps 1:1 from `CapturePlan.kind`
+ * (see `capturePathForPlanKind`); named in render telemetry as `capture_path`.
+ */
+export type CapturePath = "streaming" | "disk" | "segmented" | "hdr_layered";
+
 export interface RenderCaptureObservability {
   forceScreenshot: boolean;
   captureMode: "screenshot" | "beginframe";
@@ -45,7 +53,7 @@ export interface RenderCaptureObservability {
    * render re-ran via screenshot. NARROWED semantics since the pinned-fallback
    * retry was widened (review): OOM- and generic-capture-error-triggered
    * fallbacks report FALSE here, with `deFallbackReason` ∈ {oom,
-   * capture_error}. The "any fallback fired" signal is `deFallbackReason`
+   * de_renderer_stall, encoder_death, parallel_stall, capture_error}. The "any fallback fired" signal is `deFallbackReason`
    * being set, NOT this flag — dashboards keyed on `de_self_verify_fallback =
    * true` as any-fallback must migrate to `de_fallback_reason IS NOT NULL`.
    */
@@ -53,14 +61,15 @@ export interface RenderCaptureObservability {
   /**
    * Why the capture-stage retry (self-verify OR the pinned-worker-count
    * fallback) fired: "blank"/"psnr" for a real self-verify trip,
-   * "oom"/"capture_error" for the widened generic-failure retry. Set
+   * "oom"/"de_renderer_stall"/"encoder_death"/"parallel_stall"/"capture_error"
+   * for the widened generic-failure retry. Set
    * whenever a fallback is attempted, independent of whether that retry
    * itself later succeeds — so a render that fails AFTER a fallback attempt
    * (perfSummary never built) is still distinguishable in failure-path
    * telemetry from one that never attempted any fallback.
    */
   deFallbackReason?: string;
-  /** The failing PSNR (dB) when `deFallbackReason === "psnr"`; undefined for blank/oom/capture_error (no score exists). */
+  /** The failing PSNR (dB) when `deFallbackReason === "psnr"`; undefined for every other reason (no score exists). */
   deFallbackFailedDb?: number;
   /** Frame index the verification failure was detected at; set for both "psnr" and "blank" fallback reasons. */
   deFallbackFrameIndex?: number;
@@ -74,7 +83,7 @@ export interface RenderCaptureObservability {
    * Element count for the short-comp band gate (`resolveCompositionElementCount`):
    * the LIVE DOM size from the already-running probe session when one is
    * initialized, falling back to a static scan of the compiled HTML
-   * (`countElementTags`) otherwise. Live is authoritative — a static scan
+   * (`scanElementTags`) otherwise. Live is authoritative — a static scan
    * cannot see elements a composition's own script creates at runtime.
    *
    * Emitted on every render, not just inverted ones — this is the variable the
@@ -93,6 +102,42 @@ export interface RenderCaptureObservability {
    * unlock for the band.
    */
   compositionElementCountSource?: "live" | "static";
+  /**
+   * Per-tag breakdown of the same static scan behind `compositionElementCount`
+   * — one shared regex pass feeds both fields, so a fleet query summing this
+   * map's values always reconciles against the integer. Capped by
+   * `scanElementTags` (top tags by count + an `other` bucket) so a
+   * pathological composition's distinct tag count can't inflate the event
+   * payload. Only set when
+   * `compositionElementCountSource` is "static" — the live path measures a
+   * DOM node count directly and never runs this scan.
+   */
+  compositionElementTags?: Readonly<Record<string, number>>;
+  /**
+   * `<video data-aroll="true">` elements from the same static scan as
+   * `compositionElementTags`. Only set when `compositionElementCountSource`
+   * is "static".
+   */
+  arollVideoCount?: number;
+  /**
+   * `<video data-media-source="heygen">` elements from the same static scan
+   * as `compositionElementTags` — the media-use skill stamps this attribute
+   * only when the mounted video's ledger record traces to the "heygen.video"
+   * provider. Only set when `compositionElementCountSource` is "static".
+   */
+  heygenVideoCount?: number;
+  /** Runtime adapters exercised (see `KNOWN_RUNTIME_ADAPTERS`), a live+static union, always set. */
+  adaptersUsed?: readonly string[];
+  /** Element/attribute counts from the same static scan; only set when the source above is "static". */
+  audioCount?: number;
+  imageCount?: number;
+  subCompositionCount?: number;
+  audioGroupCount?: number;
+  colorGradingCount?: number;
+  hasLut?: boolean;
+  /** Authored root data-width/height vs. the scaffold's html/body CSS size; absent when either is undetectable. */
+  rootBodyMismatch?: boolean;
+  rootBodyDeltaPxBucket?: "0" | "1-10" | "11-50" | "51+";
   /**
    * Short-comp band decision, emitted only when the band is DECISIVE — every
    * other inversion-eligibility condition passed and only the floor (250 vs
@@ -119,13 +164,20 @@ export interface RenderCaptureObservability {
   /** Worker count the resolver would have used absent the router; undefined if it never fired. */
   dePreRouterWorkers?: number;
   /**
-   * Non-DE parallel-streaming router outcome (HF_CAPTURE_PARALLEL_STREAM):
-   * "screenshot" | "beginframe" — the render passed every gate AND the kill
-   * switch was on, so it was routed through the interleaved streaming encoder
-   * (the value is the capture mode that streamed); "eligible_off" — the render
-   * passed every gate EXCEPT the kill switch (passive cohort-sizing signal for
-   * the default-off soak: how many renders WOULD route if enabled). Absent =
+   * Non-DE parallel-streaming router outcome. "screenshot" | "beginframe" —
+   * the render passed every gate and the router was on for its capture mode
+   * (BeginFrame by default; screenshot only with HF_CAPTURE_PARALLEL_STREAM
+   * set), so it streamed through the interleaved encoder; the value is the
+   * mode that streamed. "eligible_off" — the render passed every gate but the
+   * router was off for it: the screenshot cohort the mode split holds back,
+   * plus explicit HF_CAPTURE_PARALLEL_STREAM=false opt-outs. Absent =
    * ineligible regardless of the switch.
+   *
+   * The mode comes from resolveParallelCaptureMode, which mirrors the engine's
+   * launch rule, not from the platform-only captureMode label. The two can
+   * disagree on Linux with system Chrome or DPR > 1 (captureMode says
+   * "beginframe", this field says "screenshot"); this field is the one that
+   * matches what actually streamed.
    */
   captureParallelStream?: "screenshot" | "beginframe" | "eligible_off";
   protocolTimeoutMs?: number;
@@ -139,7 +191,29 @@ export interface RenderCaptureObservability {
    * out-of-memory exhaustion (`Set maximum size exceeded` and friends).
    */
   transientRetries?: number;
+  missingFrame?: MissingFrame;
+  missingFrameEncoder?: string;
+  screenshotRetries?: number;
   memoryExhaustionDetected?: boolean;
+  /**
+   * Chrome process memory from the engine's per-session sampler (Phase −1 of
+   * the long-form render plan). Updated live during capture so a
+   * render_error still carries the last known state — the failure path never
+   * builds a RenderPerfSummary, so this is the only channel that survives a
+   * mid-capture target loss.
+   */
+  chromeBrowserRssPeakMb?: number;
+  chromeRendererRssPeakMb?: number;
+  chromeRssLastMb?: number;
+  chromeGpuProcessSeenLastSample?: boolean;
+  chromeMemorySamples?: number;
+  /** Which capture stage ran. Set once the capture plan resolves. */
+  capturePath?: CapturePath;
+  /** Segmented capture only (Phase 2): current segment and retries so far. */
+  segmentIndex?: number;
+  segmentRetries?: number;
+  videoFrameWindow?: "on" | "off";
+  videoFrameWindowPeakBytes?: number;
 }
 
 export interface RenderExtractionObservability {
@@ -153,6 +227,7 @@ export interface RenderExtractionObservability {
   vfrPreflightCount?: number;
   cacheHits?: number;
   cacheMisses?: number;
+  cachePublishFailures?: number;
   /** Per-source transient download/metadata/FFmpeg retries performed during extraction. */
   transientRetries?: number;
   /**
@@ -174,7 +249,7 @@ export interface RenderExtractionObservability {
    * a coarse proxy for the ts=1784144554 field signal shape (147-clip
    * composition, 130 word-level caption divs authored-clip-count-scaled
    * failure). Static scan; dynamic script-inserted timed clips land in
-   * the probe-stage's `hasRuntimeInsertedMedia` path (PR #2474).
+   * the probe-stage's `hasRuntimeMediaChanges` path (PR #2474).
    */
   authoredTimedClipCount?: number;
 }
@@ -233,7 +308,7 @@ const ALLOWED_STRING_DATA_KEYS = new Set([
   "stagePhase",
   // Full-fidelity fast-capture fallback trigger — the specific reason
   // drawElement gated off ("filter:blur", "filter:drop-shadow",
-  // "backdrop-filter", "clip-path", "at_risk_timeline", "swiftshader", …).
+  // "backdrop-filter", "clip-path", "at_risk_timeline", "swiftshader", "webgl_unavailable", …).
   // Populated on the `capture_fallback_profile` checkpoint emitted by
   // `fallbackCaptureProfile.ts` when the operator opts into
   // `HF_PROFILE_FALLBACK_CAPTURE=true` so downstream metric consumers can
@@ -531,13 +606,122 @@ export interface ObserveRenderStageOptions {
    * Defaults to "stage still running".
    */
   heartbeatMessage?: string;
+  stall?: StageStallRule;
 }
+
+/** Watches a stage's `progress()`; any change, in either direction, is progress. */
+export interface StageStallRule {
+  progress: () => number;
+  /** Allowed silence once `progress()` has changed in the current attempt. */
+  noProgressMs: number;
+  /** Allowed silence before the current attempt's first change. */
+  firstProgressMs: number;
+  /** True once every unit of work has landed: nothing more can change `progress()`, only the tail work runs. */
+  complete?: () => boolean;
+  /** Allowed silence once `complete()` holds; defaults to `noProgressMs`. */
+  tailMs?: number;
+  detail?: () => string | undefined;
+  attemptOpened?: () => void;
+  /** Bounded work that is not progress but not a stall either: a change keeps the current window open. */
+  activity?: () => number;
+}
+
+/**
+ * Classified like the per-call protocol timeout it replaces, so the capture retry ladder retries it.
+ * Not retryable on the wire: the producer already spent its retries on it.
+ */
+export class RenderStageStalledError extends CaptureFailure {
+  readonly code = "RENDER_STAGE_STALLED";
+  readonly owner = "system" as const;
+  readonly retryable = false as const;
+  readonly stallMs: number;
+
+  constructor(phase: string, silentMs: number, progress: number, detail?: string) {
+    super({
+      kind: "protocol_timeout",
+      message: `[Render] ${phase} stalled: no progress for ${silentMs}ms (stuck at ${progress}).${detail ? ` ${detail}` : ""}`,
+    });
+    this.name = "RenderStageStalledError";
+    this.stallMs = silentMs;
+  }
+}
+
+/** Opens a capture attempt: a fresh no-progress window, and a signal the rule aborts when that window runs out. */
+export type OpenStallAttempt = (parent?: AbortSignal) => AbortSignal;
+
+const STALL_POLL_MS = 5_000;
+
+// A trip aborts the open attempt and gives the stage one more window to retry or settle; a trip with
+// no live attempt fails the stage.
+function watchStall(phase: string, rule: StageStallRule) {
+  const detail = rule.detail ?? (() => undefined);
+  let last = rule.progress();
+  let lastActivity = rule.activity?.();
+  let budgetMs = rule.firstProgressMs;
+  const silence = createStallClock();
+  const pollMs = Math.min(STALL_POLL_MS, rule.noProgressMs, rule.firstProgressMs);
+  let attempt: AbortController | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let inTail = false;
+  let failedWith: unknown;
+  let stall: RenderStageStalledError | undefined;
+  const activityMoved = (): boolean => {
+    const activity = rule.activity?.();
+    if (activity === lastActivity) return false;
+    lastActivity = activity;
+    return true;
+  };
+  const restartWindow = (ms: number) => {
+    last = rule.progress();
+    budgetMs = ms;
+    silence.reset();
+  };
+  const tripped = new Promise<never>((_, reject) => {
+    const trip = (current: number) => {
+      const error = new RenderStageStalledError(phase, budgetMs, current, detail());
+      if (attempt && !stall) {
+        stall = error;
+        if (!attempt.signal.aborted) attempt.abort(error);
+        return restartWindow(rule.noProgressMs);
+      }
+      clearInterval(timer);
+      failedWith = stall ?? error;
+      reject(error);
+    };
+    timer = setInterval(() => {
+      const current = rule.progress();
+      if (rule.complete?.() && !inTail) {
+        inTail = true;
+        return restartWindow(rule.tailMs ?? rule.noProgressMs);
+      }
+      if (current !== last) {
+        stall = undefined;
+        return restartWindow(rule.noProgressMs);
+      }
+      if (activityMoved()) return silence.reset();
+      if (silence.idle(pollMs) >= budgetMs) trip(current);
+    }, pollMs);
+  });
+  const openAttempt: OpenStallAttempt = (parent) => {
+    if (failedWith !== undefined) return AbortSignal.abort(failedWith);
+    attempt = new AbortController();
+    stall = undefined;
+    inTail = false;
+    rule.attemptOpened?.();
+    restartWindow(rule.firstProgressMs);
+    return parent ? AbortSignal.any([parent, attempt.signal]) : attempt.signal;
+  };
+  const stalledBy = (): unknown => stall;
+  return { tripped, openAttempt, stalledBy, stop: () => clearInterval(timer) };
+}
+
+const openUnwatchedAttempt: OpenStallAttempt = (parent) => parent ?? new AbortController().signal;
 
 export async function observeRenderStage<T>(
   recorder: RenderObservabilityRecorder,
   phase: string,
   data: RenderObservationData | undefined,
-  fn: () => Promise<T>,
+  fn: (openAttempt: OpenStallAttempt) => Promise<T>,
   options: ObserveRenderStageOptions = {},
 ): Promise<T> {
   const heartbeatMessage = options.heartbeatMessage ?? "stage still running";
@@ -560,15 +744,24 @@ export async function observeRenderStage<T>(
     heartbeatTimer.unref?.();
   };
   scheduleNextHeartbeat();
+  const stall = options.stall ? watchStall(phase, options.stall) : undefined;
   const clearHeartbeats = () => {
     clearTimeout(heartbeatTimer);
+    stall?.stop();
   };
   try {
-    const result = await fn();
+    const run = fn(stall?.openAttempt ?? openUnwatchedAttempt);
+    const result = await (stall ? Promise.race([run, stall.tripped]) : run);
     clearHeartbeats();
     recorder.stageEnd(phase, startedAt, data);
     return result;
-  } catch (error) {
+  } catch (caught) {
+    // A failure the composition caused explains its stall better than the stall does.
+    const stalled = stall?.stalledBy();
+    const error =
+      stalled !== undefined && classifyCaptureFailure(caught).kind !== "authoring"
+        ? stalled
+        : caught;
     clearHeartbeats();
     recorder.stageError(phase, startedAt, error, data);
     throw error;

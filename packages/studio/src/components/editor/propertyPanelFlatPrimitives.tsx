@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useTrackDesignInput } from "../../contexts/DesignPanelInputContext";
 import { RotateCcw } from "../../icons/SystemIcons";
+import { useDelayedStudioEdit } from "../../hooks/useDelayedStudioEdit";
 import { CommitField } from "./propertyPanelPrimitives";
+import { FlatSliderReadout } from "./propertyPanelFlatSliderReadout";
 import {
   VALUE_TIER_LABEL_CLASS,
   VALUE_TIER_VALUE_CLASS,
@@ -19,6 +21,7 @@ export function FlatRow({
   value,
   tier,
   disabled,
+  tooltip,
   liveCommit,
   suffix,
   dropdown,
@@ -30,6 +33,8 @@ export function FlatRow({
   value: string;
   tier: PropertyValueTier;
   disabled?: boolean;
+  /** Shown as a title attribute, e.g. why the row is disabled. */
+  tooltip?: string;
   liveCommit?: boolean;
   suffix?: ReactNode;
   /** Renders a trailing 10px caret-down, for select-backed rows. */
@@ -40,9 +45,9 @@ export function FlatRow({
 }) {
   const track = useTrackDesignInput();
   return (
-    <div className="group flex min-h-[30px] items-center justify-between gap-3">
+    <div className="group flex min-h-[30px] items-center justify-between gap-3" title={tooltip}>
       <span className={`text-[11px] ${VALUE_TIER_LABEL_CLASS[tier]}`}>{label}</span>
-      <span className="flex min-w-0 flex-shrink-0 items-center gap-1.5">
+      <span className="flex min-w-0 shrink-0 items-center gap-1.5">
         <span
           data-flat-row-value="true"
           className={`min-w-0 border-b pb-px font-mono text-[11px] ${VALUE_TIER_VALUE_CLASS[tier]} ${
@@ -68,12 +73,12 @@ export function FlatRow({
           <button
             type="button"
             data-flat-row-reset="true"
-            title="Remove — fall back to default"
+            title="Remove and fall back to default"
             onClick={() => {
               track("button", `Reset ${label}`);
               onReset();
             }}
-            className="flex-shrink-0 text-panel-text-3 opacity-0 transition-opacity hover:text-panel-text-1 group-hover:opacity-100"
+            className="shrink-0 text-panel-text-3 opacity-0 transition-opacity hover:text-panel-text-1 group-hover:opacity-100"
           >
             <RotateCcw size={11} />
           </button>
@@ -84,7 +89,7 @@ export function FlatRow({
             height="10"
             viewBox="0 0 10 10"
             fill="currentColor"
-            className="flex-shrink-0 text-panel-text-5"
+            className="shrink-0 text-panel-text-5"
           >
             <path d="M2 3l3 4 3-4z" />
           </svg>
@@ -196,7 +201,7 @@ export function FlatGroupHeader({
         type="button"
         data-flat-group-collapsed="true"
         onClick={onToggleOpen}
-        className={`${animateEntrance ? "hf-flat-group-enter " : ""}flex min-h-10 w-full flex-shrink-0 items-center justify-between gap-2 border-b border-panel-hairline bg-panel-bg px-4 text-left`}
+        className={`${animateEntrance ? "hf-flat-group-enter " : ""}flex min-h-10 w-full shrink-0 items-center justify-between gap-2 border-b border-panel-hairline bg-panel-bg px-4 text-left`}
       >
         <span className="flex min-w-0 items-center gap-2">
           <span className="text-[12px] font-medium text-panel-text-2">{title}</span>
@@ -211,7 +216,7 @@ export function FlatGroupHeader({
           height="12"
           viewBox="0 0 12 12"
           fill="currentColor"
-          className="flex-shrink-0 text-panel-text-5"
+          className="shrink-0 text-panel-text-5"
         >
           <path d="M4 2l4 4-4 4z" />
         </svg>
@@ -221,7 +226,7 @@ export function FlatGroupHeader({
 
   return (
     <div
-      className={`${animateEntrance ? "hf-flat-group-enter " : ""}flex min-h-10 flex-shrink-0 items-center justify-between bg-panel-bg px-4`}
+      className={`${animateEntrance ? "hf-flat-group-enter " : ""}flex min-h-10 shrink-0 items-center justify-between bg-panel-bg px-4`}
     >
       <span className="text-[12px] font-semibold text-panel-text-0">{title}</span>
       <span className="flex items-center gap-2.5 text-panel-text-5">
@@ -275,6 +280,7 @@ export function FlatSlider({
   centerTick,
   onReset,
   onCommit,
+  onCommitText,
 }: {
   label: string;
   value: number;
@@ -287,6 +293,8 @@ export function FlatSlider({
   centerTick?: boolean;
   onReset?: () => void;
   onCommit: (nextValue: number) => void;
+  /** Typed readout: return false to refuse the text, keep the field open, and mark it invalid. */
+  onCommitText?: (text: string) => boolean | void;
 }) {
   const track = useTrackDesignInput();
   // `draft` gives the knob instant, drag-local visual feedback. `onCommit` is
@@ -297,7 +305,7 @@ export function FlatSlider({
   // the leading edge and on a trailing timer, so the preview keeps updating
   // while dragging, with an immediate flush on release for the final value.
   const [draft, setDraft] = useState(value);
-  const commitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const delayedCommit = useDelayedStudioEdit("commit");
   const lastCommitAtRef = useRef(0);
   const pendingRef = useRef<number | null>(null);
   // True from pointerdown to pointerup/cancel. While dragging, the committed
@@ -348,19 +356,6 @@ export function FlatSlider({
     setDraft(value);
     lastCommittedRef.current = value;
   }, [value]);
-  useEffect(
-    () => () => {
-      if (commitTimerRef.current) {
-        clearTimeout(commitTimerRef.current);
-        // Flush rather than drop a still-queued edit — this only fires if the
-        // component unmounts mid-drag (e.g. selection changes away), and
-        // silently discarding the user's last dragged position would look
-        // like data loss.
-        if (pendingRef.current !== null) onCommitRef.current(pendingRef.current);
-      }
-    },
-    [],
-  );
 
   const clampedPct = Math.max(0, Math.min(100, ((draft - min) / Math.max(max - min, 1e-6)) * 100));
 
@@ -371,16 +366,13 @@ export function FlatSlider({
     return Math.max(min, Math.min(max, stepped));
   };
   const commitDraft = (nextDraft: number) => {
-    if (commitTimerRef.current) {
-      clearTimeout(commitTimerRef.current);
-      commitTimerRef.current = null;
-    }
     pendingRef.current = null;
     lastCommitAtRef.current = Date.now();
-    if (nextDraft !== lastCommittedRef.current) {
+    return delayedCommit.commit(() => {
+      if (nextDraft === lastCommittedRef.current) return undefined;
       lastCommittedRef.current = nextDraft;
-      onCommitRef.current(nextDraft);
-    }
+      return onCommitRef.current(nextDraft);
+    });
   };
   const scheduleCommit = (nextDraft: number) => {
     const elapsed = Date.now() - lastCommitAtRef.current;
@@ -388,13 +380,13 @@ export function FlatSlider({
       commitDraft(nextDraft);
       return;
     }
+    const waiting = pendingRef.current !== null;
     pendingRef.current = nextDraft;
-    if (!commitTimerRef.current) {
-      commitTimerRef.current = setTimeout(() => {
-        commitTimerRef.current = null;
-        if (pendingRef.current !== null) commitDraft(pendingRef.current);
-      }, 40 - elapsed);
-    }
+    if (!waiting)
+      delayedCommit.schedule(
+        () => pendingRef.current !== null && commitDraft(pendingRef.current),
+        40 - elapsed,
+      );
   };
   // Reverts to the pre-drag value instead of leaving whatever position the
   // pointer last reached committed — the drag's own leading-edge commit (in
@@ -415,7 +407,7 @@ export function FlatSlider({
 
   return (
     <div className="flex min-h-[28px] items-center gap-2.5">
-      <span className="w-[86px] flex-shrink-0 text-[11px] text-panel-text-3">{label}</span>
+      <span className="w-[86px] shrink-0 text-[11px] text-panel-text-3">{label}</span>
       <div
         data-flat-slider-track="true"
         role="slider"
@@ -516,7 +508,7 @@ export function FlatSlider({
           {centerTick && (
             <div
               data-flat-slider-center-tick="true"
-              className="absolute left-1/2 top-[-1px] h-1 w-px -translate-x-1/2 bg-panel-text-5"
+              className="absolute left-1/2 -top-px h-1 w-px -translate-x-1/2 bg-panel-text-5"
             />
           )}
           {tier === "explicitCustom" && (
@@ -530,26 +522,26 @@ export function FlatSlider({
         <div
           data-flat-slider-knob="true"
           className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full ${
-            tier === "explicitCustom" ? "h-2 w-2 bg-white" : "h-[7px] w-[7px] bg-panel-text-4"
+            tier === "explicitCustom" ? "h-2 w-2 bg-text-0" : "h-[7px] w-[7px] bg-panel-text-4"
           }`}
           style={{ left: `${clampedPct}%` }}
         />
       </div>
-      <span
-        data-flat-slider-value="true"
-        className={`w-11 flex-shrink-0 text-right font-mono text-[10px] ${
-          tier === "explicitCustom" ? "text-panel-text-0" : "text-panel-text-3"
-        }`}
-      >
-        {displayValue}
-      </span>
+      <FlatSliderReadout
+        label={label}
+        displayValue={displayValue}
+        tier={tier}
+        disabled={disabled}
+        onCommitText={onCommitText}
+        onCommitted={() => track("input", label)}
+      />
       {(centerTick || onReset) && (
-        <span data-flat-slider-reset-slot="true" className="w-3.5 flex-shrink-0">
+        <span data-flat-slider-reset-slot="true" className="w-3.5 shrink-0">
           {tier === "explicitCustom" && onReset && (
             <button
               type="button"
               data-flat-slider-reset="true"
-              title="Remove — fall back to default"
+              title="Remove and fall back to default"
               disabled={disabled}
               onClick={() => {
                 track("button", `Reset ${label}`);

@@ -9,6 +9,8 @@ import { browserTelemetryAllowed } from "./policy";
 import { getBrowserSystemMeta } from "./system";
 import { canaryEventProperties } from "./canary";
 import { recordBreadcrumb } from "./breadcrumbs";
+import { shapeEventProperties } from "./eventShape";
+import { studioApiFetch } from "../utils/studioApiFetch";
 
 // Write-only PostHog project key, safe to embed in client code.
 const POSTHOG_API_KEY = "phc_zjjbX0PnWxERXrMHhkEJWj9A9BhGVLRReICgsfTMmpx";
@@ -40,7 +42,8 @@ export function trackEvent(event: string, properties: EventProperties = {}): voi
 
   // Every studio event passes through here, so this is the one place that can
   // build a repro trail without asking each call site to opt in.
-  recordBreadcrumb(event, properties);
+  const shaped = shapeEventProperties(event, properties);
+  recordBreadcrumb(event, shaped);
 
   const sys = getBrowserSystemMeta();
   eventQueue.push({
@@ -48,7 +51,7 @@ export function trackEvent(event: string, properties: EventProperties = {}): voi
     // Canary assignments as `$feature/canary-<name>`, mirroring the CLI so a
     // rollout spanning both surfaces reads as one flag in PostHog. Resolved
     // after the shouldTrack guard, so opted-out users never pay for it.
-    properties: { ...properties, ...sys, ...canaryEventProperties() },
+    properties: { ...shaped, ...sys, ...canaryEventProperties() },
     timestamp: new Date().toISOString(),
   });
 
@@ -67,6 +70,13 @@ export function trackEvent(event: string, properties: EventProperties = {}): voi
 // would risk double-counting events on transient PostHog 5xx responses.
 function flush(): void {
   if (eventQueue.length === 0) return;
+  if (!shouldTrack()) {
+    // Sending was turned off after these were queued.
+    eventQueue = [];
+    if (flushTimer !== null) clearTimeout(flushTimer);
+    flushTimer = null;
+    return;
+  }
   const distinctId = getAnonymousId();
   const batch = eventQueue.map((e) => ({
     event: e.event,
@@ -83,7 +93,7 @@ function send(url: string, payload: string): void {
   // Prefer fetch with keepalive (survives page navigation). sendBeacon is a
   // fallback for older runtimes where fetch isn't available.
   try {
-    void fetch(url, {
+    void studioApiFetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: payload,

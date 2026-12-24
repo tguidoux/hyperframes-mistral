@@ -8,7 +8,9 @@ import {
   isStudioSaveErrorAlreadyToasted,
   trackStudioSaveFailure,
 } from "../utils/studioSaveDiagnostics";
+import { startStudioPendingEdit } from "../utils/studioPendingEdits";
 import { trackStudioEvent } from "../utils/studioTelemetry";
+import { selectionDataAttribute } from "../components/editor/previewSelection";
 import type { CommitMutationOptions } from "./gsapScriptCommitTypes";
 
 /**
@@ -75,7 +77,7 @@ export function useGsapSelectionHandlers({
     percentage: number,
     property: string,
     value: number | string,
-  ) => void;
+  ) => Promise<void>;
   addKeyframeBatch: (
     sel: DomEditSelection,
     animId: string,
@@ -88,7 +90,7 @@ export function useGsapSelectionHandlers({
     animId: string,
     percentage: number,
     commitOverrides?: Partial<CommitMutationOptions>,
-  ) => void;
+  ) => Promise<void>;
   moveKeyframe: (
     sel: DomEditSelection,
     animId: string,
@@ -109,9 +111,16 @@ export function useGsapSelectionHandlers({
     duration?: number,
     commitOverrides?: Partial<CommitMutationOptions>,
   ) => Promise<void>;
-  removeAllKeyframes: (sel: DomEditSelection, animId: string) => Promise<void>;
+  removeAllKeyframes: (
+    sel: DomEditSelection,
+    animId: string,
+    action?: "remove_all" | "reset",
+    telemetry?: boolean,
+  ) => Promise<boolean>;
 
-  handleDomManualEditsReset: (sel: DomEditSelection) => Promise<void>;
+  handleDomManualEditsReset: (
+    sel: DomEditSelection,
+  ) => Promise<void | import("./domEditCommitTypes").DomEditPersistOutcome>;
   selectedGsapAnimations: GsapAnimation[];
   showToast: (message: string, tone?: "error" | "info") => void;
 }) {
@@ -216,7 +225,7 @@ export function useGsapSelectionHandlers({
       const sel = domEditSelection ?? lastSelectionRef.current;
       if (!sel) return;
       trackStudioEvent("keyframe", { action: "delete_all" });
-      observeGsapMutation(
+      return observeGsapMutation(
         deleteAllForSelector(sel, targetSelector),
         sel,
         "delete-all-for-selector",
@@ -236,7 +245,7 @@ export function useGsapSelectionHandlers({
         "add",
         `Add GSAP ${method} animation`,
       );
-      if (selection.element.hasAttribute("data-hf-studio-path-offset")) {
+      if (selectionDataAttribute(selection, "data-hf-studio-path-offset") !== null) {
         // The reset owns rollback and the position commit already owns user and
         // telemetry reporting. This is only the fire-and-forget UI boundary.
         void landed.then((didLand) => {
@@ -251,7 +260,7 @@ export function useGsapSelectionHandlers({
   const handleGsapAddProperty = useCallback(
     (animId: string, prop: string) => {
       if (!domEditSelection) return;
-      observeGsapMutation(
+      return observeGsapMutation(
         addGsapProperty(domEditSelection, animId, prop),
         domEditSelection,
         "add-property",
@@ -264,7 +273,7 @@ export function useGsapSelectionHandlers({
   const handleGsapRemoveProperty = useCallback(
     (animId: string, prop: string) => {
       if (!domEditSelection) return;
-      observeGsapMutation(
+      return observeGsapMutation(
         removeGsapProperty(domEditSelection, animId, prop),
         domEditSelection,
         "remove-property",
@@ -277,7 +286,7 @@ export function useGsapSelectionHandlers({
   const handleGsapUpdateFromProperty = useCallback(
     (animId: string, prop: string, value: number | string) => {
       if (!domEditSelection) return;
-      observeGsapMutation(
+      return observeGsapMutation(
         updateGsapFromProperty(domEditSelection, animId, prop, value),
         domEditSelection,
         "update-from-property",
@@ -290,7 +299,7 @@ export function useGsapSelectionHandlers({
   const handleGsapAddFromProperty = useCallback(
     (animId: string, prop: string) => {
       if (!domEditSelection) return;
-      observeGsapMutation(
+      return observeGsapMutation(
         addGsapFromProperty(domEditSelection, animId, prop),
         domEditSelection,
         "add-from-property",
@@ -303,7 +312,7 @@ export function useGsapSelectionHandlers({
   const handleGsapRemoveFromProperty = useCallback(
     (animId: string, prop: string) => {
       if (!domEditSelection) return;
-      observeGsapMutation(
+      return observeGsapMutation(
         removeGsapFromProperty(domEditSelection, animId, prop),
         domEditSelection,
         "remove-from-property",
@@ -323,8 +332,7 @@ export function useGsapSelectionHandlers({
     ) => {
       const sel = resolveWriteSelection(selectionOverride);
       if (!sel) return;
-      trackStudioEvent("keyframe", { action: "add", property });
-      addKeyframe(sel, animId, percentage, property, value);
+      return addKeyframe(sel, animId, percentage, property, value);
     },
     [resolveWriteSelection, addKeyframe],
   );
@@ -357,7 +365,7 @@ export function useGsapSelectionHandlers({
       const sel = resolveWriteSelection(selectionOverride);
       if (!sel) return;
       trackStudioEvent("keyframe", { action: "remove" });
-      removeKeyframe(sel, animId, percentage, commitOverrides);
+      return removeKeyframe(sel, animId, percentage, commitOverrides);
     },
     [resolveWriteSelection, removeKeyframe],
   );
@@ -379,7 +387,7 @@ export function useGsapSelectionHandlers({
       const anim = animationOverride ?? selectedGsapAnimations.find((a) => a.id === animId);
       const toPercentage = computeCurrentPercentage(sel, anim);
       trackStudioEvent("keyframe", { action: "move_to_playhead" });
-      void moveKeyframe(sel, animId, fromPercentage, toPercentage);
+      return moveKeyframe(sel, animId, fromPercentage, toPercentage);
     },
     [resolveWriteSelection, selectedGsapAnimations, moveKeyframe],
   );
@@ -441,31 +449,33 @@ export function useGsapSelectionHandlers({
   );
 
   const handleGsapRemoveAllKeyframes = useCallback(
-    (animId: string, selectionOverride?: DomEditSelection | null) => {
+    (animId: string, selectionOverride?: DomEditSelection | null, telemetry = true) => {
       const selection = resolveWriteSelection(selectionOverride);
       if (!selection) return Promise.resolve(false);
-      return observeGsapMutation(
-        removeAllKeyframes(selection, animId),
-        selection,
-        "remove-all-keyframes",
-        "Remove all keyframes",
-      );
+      return removeAllKeyframes(selection, animId, "remove_all", telemetry).catch((error) => {
+        trackGsapHandlerFailure(error, selection, "remove-all-keyframes", "Remove all keyframes");
+        return false;
+      });
     },
-    [resolveWriteSelection, observeGsapMutation, removeAllKeyframes],
+    [resolveWriteSelection, trackGsapHandlerFailure, removeAllKeyframes],
   );
 
   const handleResetSelectedElementKeyframes = useCallback((): boolean => {
     if (!domEditSelection) return false;
     const withKeyframes = selectedGsapAnimations.find((a) => a.keyframes);
     if (!withKeyframes) return false;
-    observeGsapMutation(
-      removeAllKeyframes(domEditSelection, withKeyframes.id),
-      domEditSelection,
-      "remove-all-keyframes",
-      "Remove all keyframes",
+    void startStudioPendingEdit(() =>
+      removeAllKeyframes(domEditSelection, withKeyframes.id, "reset").catch((error) => {
+        trackGsapHandlerFailure(
+          error,
+          domEditSelection,
+          "remove-all-keyframes",
+          "Remove all keyframes",
+        );
+      }),
     );
     return true;
-  }, [domEditSelection, observeGsapMutation, removeAllKeyframes, selectedGsapAnimations]);
+  }, [domEditSelection, trackGsapHandlerFailure, removeAllKeyframes, selectedGsapAnimations]);
 
   return {
     handleGsapUpdateProperty,

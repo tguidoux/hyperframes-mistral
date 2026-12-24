@@ -1,8 +1,9 @@
 /**
  * RAF-driven hook that tracks overlay, hover, and group rects from the iframe DOM.
  * Runs a requestAnimationFrame loop and writes React state only when rects change.
+ * A frame Studio cannot script is measured over its channel, one read per pick, asked as the pick is set.
  */
-import { useRef, useState, type RefObject } from "react";
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useMountEffect } from "../../hooks/useMountEffect";
 import { hugRectForElement } from "./domEditOverlayCrop";
 import { type DomEditSelection, findElementForSelection } from "./domEditing";
@@ -19,6 +20,40 @@ import {
   selectionCacheKey,
   orientedVisibleOverlayRect,
 } from "./domEditOverlayGeometry";
+import { computeOverlayRootScale } from "./domEditOverlayBasis";
+import { subscribeOverlayFrame } from "./overlayFrameLoop";
+import { previewFrameOpaque } from "../../player/lib/previewChannel";
+import { measurePreviewOverlay } from "./previewOverlayRects";
+import { currentLoadHandle } from "./previewSelection";
+import { frameFactsChanged } from "../../player/lib/frameFacts";
+
+/** A selection from the page before a reload stays where it was shown until Studio finds it on the new page. */
+function keepingPageBefore(
+  iframe: HTMLIFrameElement,
+  rects: { selection: OverlayRect | null; group: Array<OverlayRect | null> },
+  selection: DomEditSelection | null,
+  shown: OverlayRect | null,
+  members: Array<{ key: string; selection: DomEditSelection }>,
+  shownGroup: GroupOverlayItem[],
+) {
+  const before = (target: DomEditSelection | null) =>
+    !!target?.handle && currentLoadHandle(iframe, target.element) !== target.handle;
+  const kept = (
+    rect: OverlayRect | null,
+    target: DomEditSelection | null,
+    last: OverlayRect | null,
+  ) => rect ?? (before(target) ? last : null);
+  return {
+    selection: kept(rects.selection, selection, shown),
+    group: members.map(({ key, selection: member }, index) =>
+      kept(
+        rects.group[index] ?? null,
+        member,
+        shownGroup.find((item) => item.key === key)?.rect ?? null,
+      ),
+    ),
+  };
+}
 
 function childRectsEqual(a: OverlayRect[], b: OverlayRect[]): boolean {
   if (a.length !== b.length) return false;
@@ -27,6 +62,20 @@ function childRectsEqual(a: OverlayRect[], b: OverlayRect[]): boolean {
   }
   return true;
 }
+
+interface ShownSet {
+  sel: DomEditSelection | null;
+  group: DomEditSelection[];
+  hover: DomEditSelection | null;
+}
+
+// By members, not array: a parent may pass a fresh array with the same picks on every render.
+const samePick = (a: ShownSet, b: ShownSet) =>
+  a.sel === b.sel &&
+  a.group.length === b.group.length &&
+  a.group.every((member, i) => member === b.group[i]);
+
+const sameShownSet = (a: ShownSet, b: ShownSet) => samePick(a, b) && a.hover === b.hover;
 
 interface UseDomEditOverlayRectsOptions {
   iframeRef: RefObject<HTMLIFrameElement | null>;
@@ -72,6 +121,8 @@ export function useDomEditOverlayRects({
   const resolvedHoverElementRef = useRef<{ key: string; element: HTMLElement } | null>(null);
   const resolvedGroupElementRef = useRef<Map<string, HTMLElement>>(new Map());
   const childRectsRef = useRef<OverlayRect[]>([]);
+  const channelReadRef = useRef<ShownSet | null>(null);
+  const channelAskedRef = useRef<ShownSet | null>(null);
 
   const setOverlayRect = (next: OverlayRect | null) => {
     if (rectsEqual(overlayRectRef.current, next)) return;
@@ -105,9 +156,98 @@ export function useDomEditOverlayRects({
     return next;
   };
 
-  useMountEffect(() => {
-    let frame = 0;
+  const setChildRects = (next: OverlayRect[]) => {
+    if (childRectsEqual(childRectsRef.current, next)) return;
+    childRectsRef.current = next;
+    setChildRectsState(next);
+  };
 
+  /** Members of the same group collapse to one selection under select-as-unit, so one key each. */
+  const distinctGroup = (group: DomEditSelection[]) => {
+    const keys = new Set<string>();
+    return group.flatMap((selection) => {
+      const key = selectionCacheKey(selection);
+      if (keys.has(key)) return [];
+      keys.add(key);
+      return [{ key, selection }];
+    });
+  };
+
+  const hoverShown = (sel: DomEditSelection | null, group: DomEditSelection[]) => {
+    const hoverSel = hoverSelectionRef.current;
+    const key = hoverSel && selectionCacheKey(hoverSel);
+    const covered =
+      (sel && selectionCacheKey(sel) === key) ||
+      group.some((entry) => selectionCacheKey(entry) === key);
+    return covered ? null : hoverSel;
+  };
+
+  const shownNow = (): ShownSet => {
+    const [sel, group] = [selectionRef.current, groupSelectionsRef.current];
+    return { sel, group, hover: hoverShown(sel, group) };
+  };
+
+  const updateOverChannel = (
+    iframe: HTMLIFrameElement,
+    overlayEl: HTMLDivElement,
+    asked: ShownSet,
+  ) => {
+    channelAskedRef.current = asked;
+    const { sel, group, hover } = asked;
+    const members = distinctGroup(group);
+    const targets = {
+      selection: sel?.handle ?? null,
+      group: members.map(({ selection }) => selection.handle ?? null),
+      hover: hover?.handle ?? null,
+    };
+    if (!sel && !members.length && !hover) {
+      setOverlayRect(null);
+      setChildRects([]);
+      setGroupOverlayItems([]);
+      setHoverRect(null);
+      return;
+    }
+    channelReadRef.current = asked;
+    void measurePreviewOverlay(iframe, overlayEl, targets, "behind-drafts")
+      .then((rects) => {
+        const current = sameShownSet(shownNow(), asked);
+        if (!rects || !current || rafPausedRef.current || iframeRef.current !== iframe) return;
+        const [shown, shownGroup] = [overlayRectRef.current, groupOverlayItemsRef.current];
+        const measured = keepingPageBefore(iframe, rects, sel, shown, members, shownGroup);
+        setOverlayRect(measured.selection);
+        setChildRects(rects.children);
+        setGroupOverlayItems(
+          members.flatMap(({ key, selection }, index) => {
+            const rect = measured.group[index];
+            return rect ? [{ key, selection, element: selection.element, rect }] : [];
+          }),
+        );
+        setHoverRect(rects.hover);
+        if (overlayRectRef.current !== shown || groupOverlayItemsRef.current !== shownGroup)
+          frameFactsChanged("geometry");
+      })
+      .finally(() => {
+        if (channelReadRef.current === asked) channelReadRef.current = null;
+      });
+  };
+
+  const overChannel = () => {
+    const [iframe, overlayEl] = [iframeRef.current, overlayRef.current];
+    if (rafPausedRef.current || !iframe || !overlayEl || iframe.contentDocument) return false;
+    if (!previewFrameOpaque(iframe)) return false;
+    // One read in flight per pick; one for a pick that is gone is not waited on.
+    const [asked, out] = [shownNow(), channelReadRef.current];
+    if (!out || !samePick(out, asked)) updateOverChannel(iframe, overlayEl, asked);
+    return true;
+  };
+
+  // A pick set in this commit asks for its boxes now, ahead of the reads this commit's effects send.
+  useLayoutEffect(() => {
+    const last = channelAskedRef.current;
+    if (last && !samePick(last, shownNow())) overChannel();
+  });
+
+  useMountEffect(() => {
     const clearAll = () => {
       setOverlayRect(null);
       setHoverRect(null);
@@ -115,7 +255,6 @@ export function useDomEditOverlayRects({
     };
 
     const update = () => {
-      frame = requestAnimationFrame(update);
       if (rafPausedRef.current) {
         if (childRectsRef.current.length > 0) {
           childRectsRef.current = [];
@@ -144,6 +283,14 @@ export function useDomEditOverlayRects({
         return;
       }
 
+      // One basis for the whole frame: the selection box, up to 60 child
+      // outlines, every group box and the hover box all map through the same
+      // iframe→overlay transform, and nothing below writes to the preview DOM
+      // or moves the canvas. Resolved per call it was one
+      // `querySelector("[data-composition-id]")` and three layout reads EACH,
+      // every frame.
+      const scale = computeOverlayRootScale(overlayEl, iframe, doc);
+
       if (sel) {
         const el = resolveElementForOverlay(
           doc,
@@ -164,7 +311,7 @@ export function useDomEditOverlayRects({
           // (a cheap per-call check) and only pays for the full corner-transform
           // measurement when the element is actually rotated — this RAF loop runs
           // every frame for any single selection, so that gate matters here most.
-          const nextRect = orientedGroupAwareOverlayRect(overlayEl, iframe, el);
+          const nextRect = orientedGroupAwareOverlayRect(overlayEl, iframe, el, scale);
           setOverlayRect(nextRect);
           const descendants = el.querySelectorAll("*");
           if (descendants.length > 0 && descendants.length <= 60) {
@@ -174,7 +321,7 @@ export function useDomEditOverlayRects({
               if (!child.getBoundingClientRect) continue;
               // Oriented, not axis-aligned: a child of a rotated element drew its
               // outline square around the rotated glyphs instead of on them.
-              const r = orientedVisibleOverlayRect(overlayEl, iframe, child);
+              const r = orientedVisibleOverlayRect(overlayEl, iframe, child, scale);
               if (r && r.width > 2 && r.height > 2) nextChildRects.push(r);
             }
             if (!childRectsEqual(childRectsRef.current, nextChildRects)) {
@@ -213,7 +360,7 @@ export function useDomEditOverlayRects({
           if (liveGroupKeys.has(key)) continue;
           liveGroupKeys.add(key);
           const el = resolveGroupElement(doc, groupSelection);
-          const base = el ? groupAwareOverlayRect(overlayEl, iframe, el) : null;
+          const base = el ? groupAwareOverlayRect(overlayEl, iframe, el, scale) : null;
           const rect = base && el ? { ...base, ...hugRectForElement(base, el) } : base;
           if (el && rect)
             nextGroupItems.push({ key, selection: groupSelection, element: el, rect });
@@ -251,11 +398,13 @@ export function useDomEditOverlayRects({
         return;
       }
 
-      setHoverRect(orientedGroupAwareOverlayRect(overlayEl, iframe, hoverEl));
+      setHoverRect(orientedGroupAwareOverlayRect(overlayEl, iframe, hoverEl, scale));
     };
 
-    frame = requestAnimationFrame(update);
-    return () => cancelAnimationFrame(frame);
+    const frame = () => {
+      if (!overChannel()) update();
+    };
+    return subscribeOverlayFrame(frame);
   });
 
   return {

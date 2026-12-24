@@ -1,6 +1,18 @@
 import type { TimelineElement } from "../store/playerStore";
+import { sameTimelineText } from "../lib/timelineText";
 
-/** Whether a derived timeline changes any field that affects rendering. */
+const sameValue = (a: unknown, b: unknown): boolean =>
+  Array.isArray(a) && Array.isArray(b)
+    ? a.length === b.length && a.every((item, index) => item === b[index])
+    : a === b;
+
+function sameInEveryField(a: TimelineElement, b: TimelineElement): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)] as (keyof TimelineElement)[]);
+  return [...keys].every((key) =>
+    key === "text" ? sameTimelineText(a.text, b.text) : sameValue(a[key], b[key]),
+  );
+}
+
 export function timelineElementsChanged(
   previous: TimelineElement[],
   next: TimelineElement[],
@@ -8,13 +20,17 @@ export function timelineElementsChanged(
   if (next.length !== previous.length) return true;
   return next.some((element, index) => {
     const prior = previous[index];
-    return (
-      !prior ||
-      element.id !== prior.id ||
-      element.start !== prior.start ||
-      element.duration !== prior.duration ||
-      element.track !== prior.track ||
-      element.sourceDuration !== prior.sourceDuration
-    );
+    return !prior || !sameInEveryField(prior, element);
+  });
+}
+
+export function keepUnchangedElements(
+  previous: TimelineElement[],
+  next: TimelineElement[],
+): TimelineElement[] {
+  const prior = new Map(previous.map((el) => [el.key ?? el.id, el]));
+  return next.map((el) => {
+    const before = prior.get(el.key ?? el.id);
+    return before && sameInEveryField(before, el) ? before : el;
   });
 }

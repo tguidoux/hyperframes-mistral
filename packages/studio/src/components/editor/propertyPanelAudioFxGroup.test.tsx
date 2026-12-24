@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoot } from "react-dom/client";
 import { AudioFxGroup } from "./propertyPanelAudioFxGroup.js";
 import type { DomEditSelection } from "./domEditingTypes";
@@ -28,11 +28,33 @@ const CHAIN = JSON.stringify({
   nodes: [{ type: "lowpass", id: "n1", params: { frequency: 900, q: 1.2, poles: "2" } }],
 });
 
+const roots: ReturnType<typeof createRoot>[] = [];
+
+/** A root unmounted after the test, so none keeps scheduled work past the test environment's teardown. */
+function trackedRoot(host: HTMLElement): ReturnType<typeof createRoot> {
+  const root = createRoot(host);
+  roots.push(root);
+  return root;
+}
+
 // Each mount appends its tracks to the document; without clearing, a later
 // "only one audio track" case would still find the previous test's sibling.
 afterEach(() => {
+  for (const root of roots.splice(0)) act(() => root.unmount());
   document.body.innerHTML = "";
+  usePlayerStore.setState(usePlayerStore.getInitialState());
 });
+
+/** Clips with no project path come from another site, so they decode in the page. */
+function fromAnotherSite(): void {
+  let base: HTMLBaseElement;
+  beforeEach(() => {
+    base = document.createElement("base");
+    base.href = "https://cdn.example/";
+    document.head.append(base);
+  });
+  afterEach(() => base.remove());
+}
 
 /**
  * A selected `<audio>` with sibling tracks, so carve — which needs another track
@@ -80,6 +102,8 @@ function byTextButton(host: HTMLElement, text: string): HTMLButtonElement | unde
   return Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(text));
 }
 
+const SAMPLE_RATE = 48000;
+
 function mount(dataAttributes: Record<string, string>, alone = false, voices = 2) {
   // Every write is quiet: persisted without the preview reload that would
   // restart every playing track, but with a selection resync so the panel sees
@@ -90,7 +114,7 @@ function mount(dataAttributes: Record<string, string>, alone = false, voices = 2
   document.body.append(host);
   const selection = audioSelection(dataAttributes, alone, voices);
   act(() => {
-    createRoot(host).render(
+    trackedRoot(host).render(
       <AudioFxGroup
         element={selection}
         onSetAttributeQuiet={onSetAttributeQuiet}
@@ -101,11 +125,11 @@ function mount(dataAttributes: Record<string, string>, alone = false, voices = 2
   return { host, onSetAttributeQuiet, onSetAttributeLive };
 }
 
-function mountGroup(memberStart: number) {
+function mountGroup(memberStart: number, memberTag: "audio" | "video" = "audio") {
   const bus = document.createElement("hf-audio-group");
   bus.id = "voiceover";
   document.body.append(bus);
-  const member = document.createElement("audio");
+  const member = document.createElement(memberTag);
   member.id = "vo-1";
   member.setAttribute("data-audio-group", "voiceover");
   member.setAttribute("data-start", String(memberStart));
@@ -121,7 +145,7 @@ function mountGroup(memberStart: number) {
     tagName: "hf-audio-group",
   } as unknown as DomEditSelection;
   act(() => {
-    createRoot(host).render(
+    trackedRoot(host).render(
       <AudioFxGroup
         element={selection}
         onSetAttributeQuiet={vi.fn()}
@@ -369,6 +393,7 @@ describe("AudioFxGroup carve", () => {
 });
 
 describe("AudioFxGroup dynamic carve", () => {
+  fromAnotherSite();
   const carvedChain = JSON.stringify({
     version: 1,
     nodes: [{ type: "lowpass", id: "n1", params: { frequency: 400, q: 0.9, poles: "2" } }],
@@ -404,7 +429,11 @@ describe("AudioFxGroup dynamic carve", () => {
     }
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => ({ arrayBuffer: async () => new ArrayBuffer(8) })),
+      vi.fn(async () => ({
+        ok: true,
+        headers: new Headers(),
+        arrayBuffer: async () => new ArrayBuffer(8),
+      })),
     );
     vi.stubGlobal(
       "OfflineAudioContext",
@@ -434,7 +463,11 @@ describe("AudioFxGroup dynamic carve", () => {
     });
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => ({ arrayBuffer: async () => new ArrayBuffer(8) })),
+      vi.fn(async () => ({
+        ok: true,
+        headers: new Headers(),
+        arrayBuffer: async () => new ArrayBuffer(8),
+      })),
     );
     vi.stubGlobal(
       "OfflineAudioContext",
@@ -459,45 +492,23 @@ describe("AudioFxGroup dynamic carve", () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
-  /**
-   * Hover-auditioning the leveller has to measure before there is anything to
-   * hear, and measuring a long voiceover takes seconds — by which time the
-   * pointer has usually moved on. Applying then would put levelling on a track
-   * nobody asked to level, through a channel that does not persist: audible,
-   * absent from the document, and gone on the next reload.
-   */
-  it("levels the part of the file the clip plays, not the file from its start", async () => {
-    // A lane's `t` is seconds from the start of the CLIP, but the decode is the
-    // whole file — so a trimmed clip got an envelope offset by exactly
-    // `media-start`, and every correction landed early.
-    //
-    // The file is loud 0-2s, quiet 2-5s, loud again 5-8s, and the clip trims the
-    // first 2s. Measured from the clip's own zero, t=0.5 sits in the quiet
-    // passage and wants a real lift; measured from the file's zero it sits in
-    // the loud head and wants none. That gap is the bug.
-    const sampleRate = 48000;
-    const data = new Float32Array(sampleRate * 8);
-    for (let i = 0; i < data.length; i++) {
-      const t = i / sampleRate;
-      const amp = t < 2 ? 0.5 : t < 5 ? 0.05 : 0.5;
-      data[i] = amp * Math.sin(2 * Math.PI * 300 * t);
-    }
+  /** Runs Even Out Levels on a decode of `data` and returns the fx lane's nearest point to a clip time. */
+  async function levelledLane(data: Float32Array, dataAttributes: Record<string, string>) {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => ({ arrayBuffer: async () => new ArrayBuffer(8) })),
+      vi.fn(async () => ({
+        ok: true,
+        headers: new Headers(),
+        arrayBuffer: async () => new ArrayBuffer(8),
+      })),
     );
     vi.stubGlobal(
       "OfflineAudioContext",
       class {
-        decodeAudioData = async () => ({ sampleRate, getChannelData: () => data });
+        decodeAudioData = async () => ({ sampleRate: SAMPLE_RATE, getChannelData: () => data });
       },
     );
-
-    const { host, onSetAttributeQuiet } = mount({
-      "fx-chain": CHAIN,
-      "media-start": "2",
-      duration: "6",
-    });
+    const { host, onSetAttributeQuiet } = mount({ "fx-chain": CHAIN, ...dataAttributes });
     document.getElementById("bed")?.setAttribute("src", "bed.wav");
     act(() => byTextButton(host, "Audio FX")?.click());
     act(() => byTextButton(host, "+ effect")?.click());
@@ -513,10 +524,152 @@ describe("AudioFxGroup dynamic carve", () => {
       JSON.parse(String(write[1])).lanes as { target: string; points: { t: number; v: number }[] }[]
     ).find((l) => l.target.startsWith("fx."));
     if (!lane) throw new Error("no fx lane");
-    const near = (t: number) =>
+    return (t: number) =>
       lane.points.reduce((best, p) => (Math.abs(p.t - t) < Math.abs(best.t - t) ? p : best));
-    // The quiet passage, from the clip's zero, gets its lift.
+  }
+
+  it("Even Out Levels never fetches an hour-long clip with no project path, too long to decode in the page", async () => {
+    stubDecode();
+    vi.stubGlobal("mediaHeaderSeconds", () => 3600);
+    const { host, onSetAttributeQuiet } = mount({ "fx-chain": CHAIN });
+    document.getElementById("bed")?.setAttribute("src", "bed.wav");
+    act(() => byTextButton(host, "Audio FX")?.click());
+    act(() => byTextButton(host, "+ effect")?.click());
+    await act(async () => {
+      byTextButton(host, "Even Out Levels")?.click();
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(writeTo(onSetAttributeQuiet.mock.calls, "data-automation")).toBeFalsy();
+  });
+
+  /** A 300 Hz tone, 16 s long: quiet between `quietFrom` and `quietTo`, loud elsewhere. */
+  function toneWithQuietPassage(quietFrom: number, quietTo: number): Float32Array {
+    const data = new Float32Array(SAMPLE_RATE * 16);
+    for (let i = 0; i < data.length; i++) {
+      const t = i / SAMPLE_RATE;
+      data[i] = (t >= quietFrom && t < quietTo ? 0.05 : 0.5) * Math.sin(2 * Math.PI * 300 * t);
+    }
+    return data;
+  }
+
+  /** A project file: the preview frame's base is the project's preview path, so its clips read the server's PCM. */
+  function inProject(): () => void {
+    usePlayerStore.setState({ timelineProjectId: "p" });
+    const base = document.createElement("base");
+    base.href = `${window.location.origin}/api/projects/p/preview/`;
+    document.head.prepend(base);
+    return () => base.remove();
+  }
+
+  /** The server's PCM for every file: `data` as float32 bytes, at whatever rate was asked. */
+  function stubServerPcm(data: Float32Array): ReturnType<typeof vi.fn> {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        headers: new Headers(),
+        arrayBuffer: async () => data.slice().buffer,
+      })),
+    );
+    const decode = vi.fn();
+    vi.stubGlobal(
+      "OfflineAudioContext",
+      class {
+        decodeAudioData = decode;
+      },
+    );
+    return decode;
+  }
+
+  const askedUrls = () =>
+    (globalThis.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls.map((c) =>
+      String(c[0]),
+    );
+
+  async function runLeveller(host: HTMLElement): Promise<void> {
+    act(() => byTextButton(host, "Audio FX")?.click());
+    act(() => byTextButton(host, "+ effect")?.click());
+    await act(async () => {
+      byTextButton(host, "Even Out Levels")?.click();
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  }
+
+  it.each([
+    { minutes: 90, rate: 24_000 },
+    { minutes: 12, rate: 48_000 },
+  ])(
+    "levels a $minutes-minute project clip from the server's $rate Hz samples, never decoding it in the page",
+    async ({ minutes, rate }) => {
+      const leave = inProject();
+      vi.stubGlobal("mediaHeaderSeconds", () => minutes * 60);
+      const decode = stubServerPcm(toneWithQuietPassage(2, 5));
+      const { host, onSetAttributeQuiet } = mount({ "fx-chain": CHAIN });
+      document.getElementById("bed")?.setAttribute("src", "bed.wav");
+      await runLeveller(host);
+      expect(askedUrls()).toEqual([`/api/projects/p/pcm/bed.wav?rate=${rate}`]);
+      expect(decode).not.toHaveBeenCalled();
+      expect(writeTo(onSetAttributeQuiet.mock.calls, "data-automation")).toBeTruthy();
+      leave();
+    },
+  );
+
+  it("levels the part of the file the clip plays, not the file from its start", async () => {
+    // A lane's `t` is seconds from the start of the CLIP, but the decode is the
+    // whole file. The file is quiet 2-5 s and the clip trims the first 2 s, so
+    // from the clip's zero t=0.5 wants a real lift; from the file's zero it wants none.
+    const near = await levelledLane(toneWithQuietPassage(2, 5), {
+      "playback-start": "2",
+      "media-start": "0",
+      duration: "6",
+    });
     expect(near(0.5).v).toBeGreaterThan(4);
+  });
+
+  it.each<{
+    label: string;
+    attrs: Record<string, string>;
+    quiet: [number, number];
+    quietAt: number;
+    loudAt: number;
+  }>([
+    // 2x: 6 s of clip play source 0-12 s; source 2-6 s is quiet, so clip 1-3 s wants lift.
+    {
+      label: "2x",
+      attrs: { "playback-rate": "2", duration: "6" },
+      quiet: [2, 6],
+      quietAt: 2,
+      loudAt: 5,
+    },
+    // 0.5x: 8 s of clip play source 0-4 s; source 1-2 s is quiet, so clip 2-4 s wants lift and clip 1 s none.
+    {
+      label: "0.5x",
+      attrs: { "playback-rate": "0.5", duration: "8" },
+      quiet: [1, 2],
+      quietAt: 3.5,
+      loudAt: 1,
+    },
+    // A rate lane holding 2x: playback reads the lane, not the missing data-playback-rate.
+    {
+      label: "a 2x rate lane",
+      attrs: {
+        automation:
+          '{"version":1,"lanes":[{"target":"rate","points":[{"t":0,"v":2},{"t":6,"v":2}]}]}',
+        duration: "6",
+      },
+      quiet: [2, 6],
+      quietAt: 2,
+      loudAt: 5,
+    },
+  ])("levels on the clip's clock at $label", async (c) => {
+    const near = await levelledLane(toneWithQuietPassage(...c.quiet), c.attrs);
+    expect({ quiet: near(c.quietAt).v > 4, loud: near(c.loudAt).v < 2 }).toEqual({
+      quiet: true,
+      loud: true,
+    });
   });
 
   it("removes every lane a preset owned, not just the last node's", () => {
@@ -607,6 +760,16 @@ describe("AudioFxGroup dynamic carve", () => {
       const host = mountGroup(10);
       hoverPreset(host);
       expect(store().requestedSeekTime).toBe(10);
+      leaveShelf(host);
+    });
+
+    it("seeks a group audition to an audible video member's span", () => {
+      act(() =>
+        usePlayerStore.setState({ isPlaying: false, currentTime: 2, requestedSeekTime: null }),
+      );
+      const host = mountGroup(7, "video");
+      hoverPreset(host);
+      expect(store().requestedSeekTime).toBe(7);
       leaveShelf(host);
     });
 
@@ -807,6 +970,87 @@ describe("AudioFxGroup dynamic carve", () => {
     expect(nodes.some((n) => n.type === "peaking")).toBe(true);
   });
 
+  it("carves a 90-minute project bed under a short voice, both read from the server at 24 kHz, no page decode", async () => {
+    const leave = inProject();
+    stubDecode();
+    const decode = vi.fn();
+    vi.stubGlobal(
+      "OfflineAudioContext",
+      class {
+        decodeAudioData = decode;
+      },
+    );
+    const voice = new Float32Array(24_000 * 4).map((_, i) => {
+      const t = i / 24_000;
+      return t > 1 && t < 3 ? 0.7 * Math.sin(2 * Math.PI * 1000 * t) : 0;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        headers: new Headers(),
+        arrayBuffer: async () => voice.slice().buffer,
+      })),
+    );
+    vi.stubGlobal("mediaHeaderSeconds", (url: string) => (url.includes("bed") ? 90 * 60 : 60));
+    const { host, onSetAttributeQuiet } = mount(
+      {
+        "fx-chain": JSON.stringify({ version: 1, nodes: [] }),
+        "fx-carve": JSON.stringify({ enabled: true, sources: ["vo"], strength: 0.3 }),
+        start: "0",
+      },
+      false,
+    );
+    document.getElementById("vo")!.setAttribute("src", "voice.wav");
+    document.getElementById("bed")!.setAttribute("src", "bed.m4a");
+    const dial = host.querySelector<HTMLInputElement>(".hf-fx-carve input[type=range]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(dial, "0.6");
+      dial.dispatchEvent(new Event("input", { bubbles: true }));
+      dial.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    });
+    expect(askedUrls().sort()).toEqual([
+      "/api/projects/p/pcm/bed.m4a?rate=24000",
+      "/api/projects/p/pcm/voice.wav?rate=24000",
+    ]);
+    expect(decode).not.toHaveBeenCalled();
+    const chainWrite = writeTo(onSetAttributeQuiet.mock.calls, "data-fx-chain");
+    expect(parseWrite(chainWrite!).nodes.some((n: { fromCarve?: boolean }) => n.fromCarve)).toBe(
+      true,
+    );
+    leave();
+  });
+
+  it("leaves out an hour-long bed with no project path, never fetched, and still carves for the voice", async () => {
+    stubDecode();
+    vi.stubGlobal("mediaHeaderSeconds", (url: string) => (url.includes("bed") ? 3600 : 60));
+    const { host, onSetAttributeQuiet } = mount(
+      {
+        "fx-chain": JSON.stringify({ version: 1, nodes: [] }),
+        "fx-carve": JSON.stringify({ enabled: true, sources: ["vo"], strength: 0.3 }),
+        start: "0",
+      },
+      false,
+    );
+    document.getElementById("vo")!.setAttribute("src", "voice.wav");
+    document.getElementById("bed")!.setAttribute("src", "bed.m4a");
+    const dial = host.querySelector<HTMLInputElement>(".hf-fx-carve input[type=range]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(dial, "0.6");
+      dial.dispatchEvent(new Event("input", { bubbles: true }));
+      dial.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    });
+    const fetched = (
+      globalThis.fetch as unknown as { mock: { calls: unknown[][] } }
+    ).mock.calls.map((c) => String(c[0]));
+    expect(fetched.some((u) => u.includes("voice.wav"))).toBe(true);
+    expect(fetched.some((u) => u.includes("bed.m4a"))).toBe(false);
+    const chainWrite = writeTo(onSetAttributeQuiet.mock.calls, "data-fx-chain");
+    expect(parseWrite(chainWrite!).nodes.some((n: { fromCarve?: boolean }) => n.fromCarve)).toBe(
+      true,
+    );
+  });
+
   it("analyses every named voice, not just the first", async () => {
     // The point of a list: a bed running under a narrator and an interview answer
     // should make room for both, so both are decoded and summed onto the bed's clock
@@ -950,6 +1194,145 @@ describe("AudioFxGroup dynamic carve", () => {
     expect(onSetAttributeLive.mock.calls.every((c) => c[0] === "data-fx-carve")).toBe(true);
     expect(onSetAttributeQuiet.mock.calls.some((c) => c[0] === "data-fx-chain")).toBe(false);
   });
+
+  describe("on each clip's own clock", () => {
+    type Point = { t: number; v: number };
+    /** `hz` at `amp` over [from, to) of a `seconds`-long file, silence elsewhere. */
+    const tone = (seconds: number, [from, to]: [number, number], hz = 1000, amp = 0.7) =>
+      Float32Array.from({ length: SAMPLE_RATE * seconds }, (_, i) => {
+        const t = i / SAMPLE_RATE;
+        return t >= from && t < to ? amp * Math.sin(2 * Math.PI * hz * t) : 0;
+      });
+
+    /** Each file decodes to its own samples, found by the URL that was fetched. */
+    function stubFiles(files: Record<string, Float32Array>): void {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => ({
+          ok: true,
+          headers: new Headers(),
+          arrayBuffer: async () => url,
+        })),
+      );
+      vi.stubGlobal(
+        "OfflineAudioContext",
+        class {
+          decodeAudioData = async (url: string) => {
+            const data = Object.entries(files).find(([name]) => url.endsWith(name))![1];
+            return { sampleRate: SAMPLE_RATE, getChannelData: () => data };
+          };
+        },
+      );
+    }
+
+    const valueAt = (points: Point[], t: number): number => {
+      const i = points.findIndex((p) => p.t >= t);
+      if (i <= 0) return points.at(i)!.v;
+      const [a, b] = [points[i - 1]!, points[i]!];
+      return a.v + ((b.v - a.v) * (t - a.t)) / (b.t - a.t);
+    };
+
+    /** Carves the bed against `vo` and reads back the lane driving the first node of `type`. */
+    async function carveLane(
+      type: string,
+      voice: Record<string, string>,
+      bed: Record<string, string> = {},
+      strength = 0,
+    ) {
+      const { host, onSetAttributeQuiet } = mount({
+        "fx-chain": carvedChain,
+        "fx-carve": settings(true, { strength, sources: [] }),
+        start: "0",
+        ...bed,
+      });
+      const vo = document.getElementById("vo")!;
+      vo.setAttribute("src", "voice.wav");
+      for (const [name, value] of Object.entries(voice)) vo.setAttribute(`data-${name}`, value);
+      document.getElementById("bed")!.setAttribute("src", "bed.wav");
+      await act(async () => {
+        pickSource(host, "vo");
+      });
+      const calls = onSetAttributeQuiet.mock.calls;
+      const nodes = parseWrite(writeTo(calls, "data-fx-chain")!).nodes as {
+        id: string;
+        type: string;
+        params: { gain: number; frequency: number };
+      }[];
+      const node = nodes.find((n) => n.type === type)!;
+      const lanes = parseWrite(writeTo(calls, "data-automation")!).lanes as {
+        target: string;
+        points: Point[];
+      }[];
+      const points = lanes.find((l) => l.target === `fx.${node.id}.gain`)!.points;
+      return {
+        depth: node.params.gain,
+        frequency: node.params.frequency,
+        points,
+        at: (t: number) => valueAt(points, t),
+      };
+    }
+
+    /** Quiet 1 kHz speech at 0-2 s, loud 4 kHz speech at 4-6 s, in an 8 s file. */
+    const lateSpeech = () => {
+      const after = tone(8, [4, 6], 4000, 0.9);
+      return tone(8, [0, 2], 1000, 0.3).map((v, i) => v + after[i]!);
+    };
+
+    it("ignores speech after the bed has stopped playing", async () => {
+      // The bed file runs 8 s, but the clip plays only its first 3 s.
+      stubFiles({ "voice.wav": lateSpeech(), "bed.wav": tone(8, [0, 8], 200) });
+      const lane = await carveLane("peaking", { start: "0" }, { duration: "3" });
+      expect(lane.frequency).toBe(1000);
+    });
+
+    it("ignores speech after a bed with no duration runs out, when it ducks", async () => {
+      // No data-duration: the bed plays its 3 s file. Strength 0.05 ducks and keeps one band.
+      stubFiles({ "voice.wav": lateSpeech(), "bed.wav": tone(3, [0, 3], 200) });
+      const lane = await carveLane("peaking", { start: "0" }, {}, 0.05);
+      expect(lane.frequency).toBe(1000);
+    });
+
+    it.each([
+      ["no duration", {}],
+      ["a duration longer than its file", { duration: "6" }],
+    ])("ignores speech after a 3 s bed file with %s, without ducking", async (_, bed) => {
+      stubFiles({ "voice.wav": lateSpeech(), "bed.wav": tone(3, [0, 3], 200) });
+      const lane = await carveLane("peaking", { start: "0" }, bed);
+      expect(lane.frequency).toBe(1000);
+    });
+
+    it("cuts where a trimmed voice speaks, not where its file does", async () => {
+      // File speech 2-3.5 s; the clip plays 2-4 s of it, so the bed hears it at 0-1.5 s.
+      stubFiles({ "voice.wav": tone(6, [2, 3.5]), "bed.wav": tone(8, [0, 8], 200) });
+      const lane = await carveLane("peaking", { start: "0", "media-start": "2", duration: "2" });
+      expect({ speaking: lane.at(0.8) <= lane.depth * 0.5, after: lane.at(3) }).toEqual({
+        speaking: true,
+        after: 0,
+      });
+    });
+
+    it("cuts over half the source length for a voice at 2x", async () => {
+      // File speech 1-3 s at 2x: the bed hears it at 0.5-1.5 s.
+      stubFiles({ "voice.wav": tone(4, [1, 3]), "bed.wav": tone(8, [0, 8], 200) });
+      const lane = await carveLane("peaking", { start: "0", "playback-rate": "2", duration: "2" });
+      expect({
+        speaking: lane.at(0.8) <= lane.depth * 0.5 && lane.at(1.3) <= lane.depth * 0.5,
+        after: lane.at(2.5),
+      }).toEqual({ speaking: true, after: 0 });
+    });
+
+    it("ducks against the part of the bed that plays", async () => {
+      // The bed file is silent for 4 s and loud after; the clip starts 4 s in, so it is loud under the voice.
+      stubFiles({ "voice.wav": tone(4, [1, 3]), "bed.wav": tone(8, [4, 8], 200, 0.9) });
+      const lane = await carveLane(
+        "gain",
+        { start: "0" },
+        { "media-start": "4", duration: "4" },
+        1,
+      );
+      expect(Math.min(...lane.points.map((p) => p.v))).toBeLessThan(0);
+    });
+  });
 });
 
 describe("AudioFxGroup successive edits", () => {
@@ -1028,7 +1411,7 @@ describe("AudioFxGroup carve visibility", () => {
       element: voice,
     } as unknown as DomEditSelection;
     act(() => {
-      createRoot(host).render(
+      trackedRoot(host).render(
         <AudioFxGroup
           element={selection}
           onSetAttributeQuiet={vi.fn()}
@@ -1058,7 +1441,7 @@ describe("AudioFxGroup carve visibility", () => {
       element: bed,
     } as unknown as DomEditSelection;
     act(() => {
-      createRoot(host).render(
+      trackedRoot(host).render(
         <AudioFxGroup
           element={selection}
           onSetAttributeQuiet={vi.fn()}
@@ -1406,7 +1789,7 @@ describe("AudioFxGroup carve by default", () => {
     const host = document.createElement("div");
     document.body.append(host);
     act(() => {
-      createRoot(host).render(
+      trackedRoot(host).render(
         <AudioFxGroup
           element={
             {
@@ -1447,7 +1830,14 @@ describe("AudioFxGroup carve by default", () => {
 describe("AudioFxGroup carve source list", () => {
   /** Mount a bed alongside tracks named however the test needs. */
   const mountWith = (
-    tracks: { id: string; src?: string; start?: string; duration?: string }[],
+    tracks: {
+      id: string;
+      src?: string;
+      start?: string;
+      duration?: string;
+      tag?: "audio" | "video";
+      muted?: boolean;
+    }[],
     bedAttrs: Record<string, string> = {},
   ) => {
     const bed = document.createElement("audio");
@@ -1455,8 +1845,9 @@ describe("AudioFxGroup carve source list", () => {
     for (const [k, v] of Object.entries(bedAttrs)) bed.setAttribute(`data-${k}`, v);
     document.body.append(bed);
     for (const t of tracks) {
-      const el = document.createElement("audio");
+      const el = document.createElement(t.tag ?? "audio");
       el.id = t.id;
+      if (t.muted) el.setAttribute("muted", "");
       if (t.src) el.setAttribute("src", t.src);
       if (t.start !== undefined) el.setAttribute("data-start", t.start);
       if (t.duration !== undefined) el.setAttribute("data-duration", t.duration);
@@ -1466,7 +1857,7 @@ describe("AudioFxGroup carve source list", () => {
     const host = document.createElement("div");
     document.body.append(host);
     act(() => {
-      createRoot(host).render(
+      trackedRoot(host).render(
         <AudioFxGroup
           element={
             { dataAttributes: bedAttrs, id: "bed", element: bed } as unknown as DomEditSelection
@@ -1485,6 +1876,16 @@ describe("AudioFxGroup carve source list", () => {
     const boxes = offered.filter((el): el is HTMLInputElement => el instanceof HTMLInputElement);
     return { host, options, boxes, onSetAttributeQuiet };
   };
+
+  it("offers an audible video as a voice and never a muted one", () => {
+    const { options } = mountWith([
+      { id: "a-roll", tag: "video" },
+      { id: "b-roll", tag: "video", muted: true },
+      { id: "narration" },
+    ]);
+    expect(options).toContain("a-roll");
+    expect(options).not.toContain("b-roll");
+  });
 
   it("reads the one voice out instead of offering a picker with one entry", () => {
     // A question with one answer is not a question. It is also the common case: a
@@ -1534,7 +1935,7 @@ describe("AudioFxGroup carve source list", () => {
     const host = document.createElement("div");
     document.body.append(host);
     act(() => {
-      createRoot(host).render(
+      trackedRoot(host).render(
         <AudioFxGroup
           element={
             {
@@ -1609,20 +2010,6 @@ describe("AudioFxGroup carve source list", () => {
 });
 
 describe("AudioFxGroup carve targets groups (B6)", () => {
-  // These tests are the only ones in this file whose auto-carve effect makes a
-  // real cross-element write call (`onAutoGroupCarveSources`), which can be a
-  // genuine Promise. None of this file's other `mount*` helpers ever unmount
-  // their React root — harmless everywhere else because their effects only
-  // ever touch a plain `onSetAttributeQuiet` mock, so an orphaned root left
-  // over from an earlier test does nothing observable if it ever re-renders.
-  // Here it can re-fire the auto-group effect against WHATEVER a later test's
-  // fixture put in the (file-global) `document`, calling a long-dead test's
-  // mock — unmounting is what prevents that.
-  const roots: ReturnType<typeof createRoot>[] = [];
-  afterEach(() => {
-    for (const root of roots.splice(0)) act(() => root.unmount());
-  });
-
   /** A bed, plus tracks that may carry `data-audio-group`, plus an optional auto-group handler. */
   const mountWith = (
     tracks: { id: string; group?: string; start?: string; duration?: string }[],
@@ -1642,8 +2029,7 @@ describe("AudioFxGroup carve targets groups (B6)", () => {
     const onSetAttributeQuiet = vi.fn();
     const host = document.createElement("div");
     document.body.append(host);
-    const root = createRoot(host);
-    roots.push(root);
+    const root = trackedRoot(host);
     act(() => {
       root.render(
         <AudioFxGroup
@@ -1759,7 +2145,7 @@ describe("AudioFxGroup carve source range", () => {
     const host = document.createElement("div");
     document.body.append(host);
     act(() => {
-      createRoot(host).render(
+      trackedRoot(host).render(
         <AudioFxGroup
           element={
             {
@@ -1823,7 +2209,7 @@ describe("AudioFxGroup carve across tracks", () => {
     document.body.append(host);
     const onSetAttributeQuiet = vi.fn();
     act(() => {
-      createRoot(host).render(
+      trackedRoot(host).render(
         <AudioFxGroup
           element={
             {
@@ -1900,7 +2286,7 @@ describe("AudioFxGroup carve against a deleted voice", () => {
     const host = document.createElement("div");
     document.body.append(host);
     act(() => {
-      createRoot(host).render(
+      trackedRoot(host).render(
         <AudioFxGroup
           element={
             {
@@ -1955,7 +2341,7 @@ describe("AudioFxGroup carve against a deleted voice", () => {
     const host = document.createElement("div");
     document.body.append(host);
     act(() => {
-      createRoot(host).render(
+      trackedRoot(host).render(
         <AudioFxGroup
           element={
             {
@@ -2004,6 +2390,7 @@ describe("AudioFxGroup carve against a deleted voice", () => {
 });
 
 describe("AudioFxGroup while the carve is measuring", () => {
+  fromAnotherSite();
   /**
    * `analyse` captures the chain and the automation before its fetch and decode,
    * then rewrites the whole `data-fx-chain` from that snapshot. An effect added
@@ -2039,7 +2426,7 @@ describe("AudioFxGroup while the carve is measuring", () => {
       const host = document.createElement("div");
       document.body.append(host);
       await act(async () => {
-        createRoot(host).render(
+        trackedRoot(host).render(
           <AudioFxGroup
             element={
               {

@@ -25,7 +25,7 @@ export {
 
 export { configDir, credentialPath } from "./paths.js";
 
-export { tryResolveCredential } from "./resolver.js";
+export { ENV_CREDENTIAL_VAR, tryResolveCredential } from "./resolver.js";
 export type { ResolvedCredential } from "./resolver.js";
 
 export { AuthClient } from "./client.js";
@@ -33,9 +33,18 @@ export type { UserInfo } from "./client.js";
 
 export {
   assertOAuthConfiguredOrExit,
+  issueDeviceAuthorization,
   persistVerifiedOAuthSession,
+  pollIssuedDeviceAuthorization,
   refreshTokens,
   revokeTokens,
   startAuthorizationCodeFlow,
   startDeviceAuthorizationFlow,
+  toStoredUserInfo,
 } from "./oauth.js";
+export type { IssuedDeviceAuthorization } from "./oauth.js";
+export {
+  clearPendingDeviceLogin,
+  readPendingDeviceLogin,
+  savePendingDeviceLogin,
+} from "./devicePending.js";

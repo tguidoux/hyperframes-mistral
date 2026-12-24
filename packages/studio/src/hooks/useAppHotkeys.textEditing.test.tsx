@@ -5,7 +5,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TextAreaField } from "../components/editor/propertyPanelSections";
 import type { DomEditSelection } from "../components/editor/domEditing";
-import type { LeftSidebarHandle } from "../components/sidebar/LeftSidebar";
 import { usePlayerStore } from "../player/store/playerStore";
 import { useAppHotkeys } from "./useAppHotkeys";
 
@@ -70,8 +69,6 @@ function Harness() {
   const [selectionRefreshed, setSelectionRefreshed] = useState(false);
   const selectionRef = useRef<DomEditSelection | null>(parentWithTextChild());
   const clearSelectionRef = useRef<() => void>(() => undefined);
-  const saveTimestampRef = useRef(0);
-  const leftSidebarRef = useRef<LeftSidebarHandle | null>(null);
 
   useAppHotkeys({
     handleTimelineElementsDelete: timelineDeleteMany,
@@ -87,16 +84,17 @@ function Harness() {
     readOptionalProjectFile: vi.fn(async () => ""),
     readProjectFile: vi.fn(async () => ""),
     writeProjectFile: vi.fn(async () => undefined),
-    domEditSaveTimestampRef: saveTimestampRef,
     showToast: vi.fn(),
+    replaceToast: vi.fn(),
     syncHistoryPreviewAfterApply: vi.fn(async () => undefined),
-    waitForPendingDomEditSaves: vi.fn(async () => undefined),
-    leftSidebarRef,
+    settlePendingEdits: vi.fn(async () => undefined),
     handleCopy: vi.fn(() => false),
     handlePaste: vi.fn(async () => undefined),
     handleCut: vi.fn(async () => false),
+    handleDuplicate: vi.fn(async () => false),
     onResetKeyframes: vi.fn(() => false),
     onDeleteSelectedKeyframes: keyframeDelete,
+    readOnlyPreview: false,
   });
 
   return (
@@ -126,6 +124,12 @@ function setTextareaValue(textarea: HTMLTextAreaElement, value: string) {
   setter.call(textarea, value);
   textarea.dispatchEvent(new Event("input", { bubbles: true }));
   textarea.setSelectionRange(value.length, value.length);
+}
+
+function pressDelete(target: HTMLElement): KeyboardEvent {
+  const event = new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true });
+  target.dispatchEvent(event);
+  return event;
 }
 
 function pressBackspace(target: HTMLElement): KeyboardEvent {
@@ -163,6 +167,25 @@ afterEach(() => {
   document.body.innerHTML = "";
   usePlayerStore.getState().reset();
   vi.useRealTimers();
+});
+
+describe("useAppHotkeys with a dialog open", () => {
+  it("leaves the selection alone when focus has dropped to the page behind the dialog", () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    act(() => root?.render(<Harness />));
+    const deletes = () => domDelete.mock.calls.length + timelineDeleteMany.mock.calls.length;
+    const dialog = document.body.appendChild(document.createElement("div"));
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+
+    act(() => void pressDelete(document.body));
+    expect(deletes()).toBe(0);
+    dialog.remove();
+    act(() => void pressDelete(document.body));
+    expect(deletes()).toBe(1);
+  });
 });
 
 describe("useAppHotkeys text-field ownership", () => {

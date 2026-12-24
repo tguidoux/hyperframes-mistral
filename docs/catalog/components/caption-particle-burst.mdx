@@ -1,28 +1,36 @@
 ---
 title: "Particle Burst"
 description: "Keyword words trigger colored particle explosions"
+mode: "frame"
 ---
 
+import { CatalogDetail, CatalogSlot } from "/snippets/catalog-detail.jsx";
 import { InstallCommand } from "/snippets/install-command.jsx";
 
-<iframe
-  className="w-full aspect-video rounded-xl border-0 bg-zinc-100 dark:bg-zinc-800"
-  title="caption-particle-burst preview"
-  loading="lazy"
-  srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;overflow:hidden;background:transparent}hyperframes-player{display:block;width:100%;height:100%}</style><script src="https://cdn.jsdelivr.net/npm/@hyperframes/player@latest/dist/hyperframes-player.global.js"><\/script></head><body><script>fetch("/public/catalog/components/caption-particle-burst.json").then(function(r){return r.json()}).then(function(d){var p=document.createElement("hyperframes-player");p.setAttribute("srcdoc",d.html);p.setAttribute("controls","");p.setAttribute("autoplay","");p.setAttribute("loop","");p.setAttribute("muted","");p.setAttribute("poster","https://static.heygen.ai/hyperframes-oss/docs/images/catalog/components/caption-particle-burst.png");document.body.appendChild(p)});<\/script></body></html>`}
-/>
+<div className="hf-ve-static-head not-prose">
+  <h1>Particle Burst</h1>
+  <p>Keyword words trigger colored particle explosions</p>
+  <div className="mt-4 flex flex-wrap items-center gap-3">
+    <a href="https://hyperframes.studio/agent?send=1&amp;src=docs-component-caption-particle-burst&amp;prompt=Make%20a%20video%20with%20the%20Particle%20Burst%20component" className="inline-flex items-center rounded-full bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-500 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200">Use this in Studio, free →</a>
+    <span className="text-sm text-zinc-600 dark:text-zinc-400">Opens Studio with this component in the prompt · no credit card</span>
+  </div>
+</div>
 
-## Install
+<CatalogDetail
+  previewSrc="/public/catalog/components/caption-particle-burst.json"
+  compositionId="caption-particle-burst"
+  compositionSrc="compositions/components/caption-particle-burst.html"
+  title="Particle Burst"
+  variables={[]}
+  meta={{"category":"Captions","badge":"Stable","codeLines":327}}
+  attribution={{"path":"registry/components/caption-particle-burst","tags":["captions","caption-style","particles","burst","effects"]}}
+  hasCode
+  rawUrl="https://raw.githubusercontent.com/heygen-com/hyperframes/main/registry/components/caption-particle-burst/caption-particle-burst.html"
+>
 
-<InstallCommand command="npx hyperframes add caption-particle-burst" item="caption-particle-burst" />
+<CatalogSlot slot="code">
 
-That writes one file: `compositions/components/caption-particle-burst.html`.
-
-## Source
-
-<Accordion title={`caption-particle-burst.html`}>
-
-```html
+```html caption-particle-burst.html
 <!doctype html>
 <html lang="en">
   <head>
@@ -184,7 +192,8 @@ That writes one file: `compositions/components/caption-particle-burst.html`.
         // Keywords get particle burst + gold color
         var KEYWORDS = new Set([8, 12, 15, 24, 27]); // HyperFrames, HTML, professional, code, cinema.
 
-        var RAW_GROUPS = [
+        // Hand-tuned for the demo WORDS; a replaced transcript is grouped by buildGroups instead.
+        var DEMO_GROUPS = [
           [0, 3],
           [4, 7],
           [8, 8],
@@ -196,10 +205,40 @@ That writes one file: `compositions/components/caption-particle-burst.html`.
           [23, 24],
           [25, 27],
         ];
+
+        function buildGroups(words) {
+          var groups = [];
+          var start = 0;
+          var chars = 0;
+          for (var i = 0; i < words.length; i++) {
+            chars += words[i].text.length + 1;
+            var endsSentence = /[.!?]$/.test(words[i].text);
+            var nextGap = i + 1 < words.length ? words[i + 1].start - words[i].end : 0;
+            var full = i - start >= 3 || chars >= 21;
+            if (endsSentence || nextGap > 0.28 || full || i === words.length - 1) {
+              groups.push([start, i]);
+              start = i + 1;
+              chars = 0;
+            }
+          }
+          return groups;
+        }
+
+        function tilesWords(groups, words) {
+          var next = 0;
+          for (var i = 0; i < groups.length; i++) {
+            if (groups[i][0] !== next || groups[i][1] < next) return false;
+            next = groups[i][1] + 1;
+          }
+          return next === words.length;
+        }
+
+        var RAW_GROUPS = tilesWords(DEMO_GROUPS, WORDS) ? DEMO_GROUPS : buildGroups(WORDS);
         var GROUPS = RAW_GROUPS.map(function (pair, gi) {
           var ws = pair[0],
             we = pair[1];
-          var nextStart = gi + 1 < RAW_GROUPS.length ? WORDS[RAW_GROUPS[gi + 1][0]].start : 8.0;
+          var nextStart =
+            gi + 1 < RAW_GROUPS.length ? WORDS[RAW_GROUPS[gi + 1][0]].start : Infinity;
           var gEnd = Math.min(WORDS[we].end + 0.35, nextStart - 0.05);
           return { wordStart: ws, wordEnd: we, start: WORDS[ws].start, end: gEnd };
         });
@@ -321,11 +360,26 @@ That writes one file: `compositions/components/caption-particle-burst.html`.
 </html>
 ```
 
-</Accordion>
+</CatalogSlot>
 
-## Usage
+<CatalogSlot slot="install">
 
-Open `compositions/components/caption-particle-burst.html` and paste its contents into your composition. See the comment header in the file for detailed instructions.
+<InstallCommand command="npx hyperframes add caption-particle-burst" item="caption-particle-burst" />
+
+That writes one file: `compositions/components/caption-particle-burst.html`.
+
+</CatalogSlot>
+
+</CatalogDetail>
+
+<div data-static-slot="docs" className="prose prose-gray dark:prose-invert">
+
+## Paste it into your composition
+
+Open `compositions/components/caption-particle-burst.html` and copy what is inside into your own composition.
+
+A component has no size or duration of its own. It takes both from the composition
+you paste it into.
 
 {/* hf:generated-footer */}
 
@@ -334,5 +388,7 @@ Tagged `captions` `caption-style` `particles` `burst` `effects`.
 ## Related topics
 
 - [Browse the complete Catalog](/catalog)
-- [Add assets and Catalog items in Studio](/studio/assets-and-blocks)
-- [Build a richer composition](/go-further)
+- [Add assets and Catalog items in the browser editor](/studio/assets-and-blocks)
+- [Put blocks together into one video](/concepts/compositions)
+
+</div>

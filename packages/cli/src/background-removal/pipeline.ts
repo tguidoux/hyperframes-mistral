@@ -14,11 +14,24 @@
  * decode the alpha plane.
  */
 import { spawn } from "node:child_process";
-import { extname } from "node:path";
+import { randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, rmdirSync, renameSync, rmSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import { mediaInputArgs } from "@hyperframes/parsers/ff-binaries";
 import { findFFmpeg, findFFprobe, getFFmpegInstallHint } from "../browser/ffmpeg.js";
+import { runCancellableProcess } from "../utils/cancellableProcess.js";
+import { sha256File } from "../whisper/modelFile.js";
+import { compareFiles, fileId } from "@hyperframes/core/file-id";
+import { sameFile } from "../utils/sameFile.js";
+import { readFrames } from "./frameReader.js";
 import { createSession, type Session } from "./inference.js";
 import { type Device, type ModelId } from "./manager.js";
-import { DEFAULT_VP9_CPU_USED, renderProvenanceArgs } from "@hyperframes/engine";
+import {
+  DEFAULT_VP9_CPU_USED,
+  SDR_RGB_TO_BT709_FILTER,
+  SDR_RGB_TO_TAGGED_BT709_FILTER,
+  renderProvenanceArgs,
+} from "@hyperframes/engine";
 
 export type OutputFormat = "webm" | "mov" | "png";
 
@@ -41,13 +54,8 @@ export interface RenderOptions {
   inputPath: string;
   outputPath: string;
   /**
-   * Optional second output: an inverse-alpha background plate (same source
-   * RGB, transparent where the subject was). Only valid for video inputs and
-   * .webm/.mov outputs — not allowed alongside a .png output. The plate's
-   * format is inferred from this path independently of the foreground's.
-   *
-   * NOTE: this is a hole-cut plate, not an inpainted clean plate. Composite
-   * something opaque (graphics, blur, scene) under it to fill the hole.
+   * Inverse-alpha plate with the subject region transparent.
+   * Use PNG for stills and WebM or MOV for video.
    */
   backgroundOutputPath?: string;
   device?: Device;
@@ -109,6 +117,61 @@ interface EngineMetadata {
   durationSeconds: number;
 }
 
+async function decoderTransposesDimensions(inputPath: string): Promise<boolean> {
+  const ffprobePath = findFFprobe();
+  if (!ffprobePath) throw new Error(`ffprobe is required. Install: ${getFFmpegInstallHint()}`);
+  const { stdout } = await runCancellableProcess(
+    ffprobePath,
+    [
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-show_streams",
+      "-print_format",
+      "json",
+      ...mediaInputArgs(ffprobePath, inputPath),
+      "--",
+      inputPath,
+    ],
+    { timeoutMs: 30_000, maxBufferBytes: 256 * 1024 },
+  );
+  const probe: unknown = JSON.parse(stdout);
+  if (
+    typeof probe !== "object" ||
+    probe === null ||
+    !("streams" in probe) ||
+    !Array.isArray(probe.streams)
+  )
+    return false;
+  const stream: unknown = probe.streams[0];
+  if (typeof stream !== "object" || stream === null) return false;
+  const sideData =
+    "side_data_list" in stream && Array.isArray(stream.side_data_list) ? stream.side_data_list : [];
+  const matrix: unknown = sideData.find(
+    (entry: unknown) =>
+      typeof entry === "object" &&
+      entry !== null &&
+      "side_data_type" in entry &&
+      entry.side_data_type === "Display Matrix",
+  );
+  let rotation: unknown =
+    typeof matrix === "object" && matrix !== null && "rotation" in matrix
+      ? matrix.rotation
+      : undefined;
+  if (
+    rotation === undefined &&
+    "tags" in stream &&
+    typeof stream.tags === "object" &&
+    stream.tags !== null &&
+    "rotate" in stream.tags
+  )
+    rotation = Number(stream.tags.rotate);
+  if (typeof rotation !== "number" || !Number.isFinite(rotation)) return false;
+  const angle = ((rotation % 360) + 360) % 360;
+  return Math.abs(angle - 90) < 1 || Math.abs(angle - 270) < 1;
+}
+
 async function probeMedia(inputPath: string): Promise<MediaInfo> {
   const isImage = inferInputKind(inputPath) === "image";
   const engine = (await import("@hyperframes/engine")) as {
@@ -122,7 +185,14 @@ async function probeMedia(inputPath: string): Promise<MediaInfo> {
 
   const fps = meta.fps || 30;
   const frameCount = meta.durationSeconds ? Math.round(meta.durationSeconds * fps) : 0;
-  return { width: meta.width, height: meta.height, fps, frameCount };
+  // Phone-video display matrices transpose FFmpeg's decoded rows; raw frame sizing must follow them.
+  const transposed = await decoderTransposesDimensions(inputPath);
+  return {
+    width: transposed ? meta.height : meta.width,
+    height: transposed ? meta.width : meta.height,
+    fps,
+    frameCount,
+  };
 }
 
 export function buildEncoderArgs(
@@ -150,6 +220,8 @@ export function buildEncoderArgs(
   if (format === "webm") {
     return [
       ...base,
+      "-vf",
+      SDR_RGB_TO_BT709_FILTER,
       "-c:v",
       "libvpx-vp9",
       "-b:v",
@@ -166,11 +238,6 @@ export function buildEncoderArgs(
       "0",
       "-pix_fmt",
       "yuva420p",
-      // Tag the output as BT.709 limited range so browsers use the same
-      // YUV→RGB matrix the source video was encoded with. Without these tags
-      // ffmpeg's default RGB→YUV conversion is BT.601, which causes a visible
-      // color shift (red/skin tones in particular) when the matted overlay is
-      // composited over the original mp4.
       "-colorspace",
       "bt709",
       "-color_primaries",
@@ -189,6 +256,8 @@ export function buildEncoderArgs(
   if (format === "mov") {
     return [
       ...base,
+      "-vf",
+      SDR_RGB_TO_TAGGED_BT709_FILTER,
       "-c:v",
       "prores_ks",
       "-profile:v",
@@ -203,22 +272,6 @@ export function buildEncoderArgs(
     ];
   }
   return [...base, "-frames:v", "1", "-pix_fmt", "rgba", "-update", "1", outputPath];
-}
-
-async function* readFrames(
-  stream: NodeJS.ReadableStream,
-  frameBytes: number,
-): AsyncGenerator<Buffer> {
-  let buffered: Buffer = Buffer.alloc(0);
-  for await (const chunk of stream) {
-    buffered =
-      buffered.length === 0 ? (chunk as Buffer) : Buffer.concat([buffered, chunk as Buffer]);
-    while (buffered.length >= frameBytes) {
-      // Copy because the next concat would clobber the underlying memory.
-      yield Buffer.from(buffered.subarray(0, frameBytes));
-      buffered = buffered.subarray(frameBytes);
-    }
-  }
 }
 
 export interface RenderTargets {
@@ -252,16 +305,16 @@ export function resolveRenderTargets(
 
   let bgFormat: OutputFormat | undefined;
   if (backgroundOutputPath) {
-    if (inputKind === "image") {
-      throw new Error(
-        "--background-output is not supported for image inputs. Use a video input (mp4/mov/webm) to produce both a cutout and a background plate.",
-      );
-    }
     bgFormat = inferOutputFormat(backgroundOutputPath);
-    if (bgFormat === "png") {
-      throw new Error(
-        "--background-output must be .webm or .mov; .png is only valid for single-image inputs.",
-      );
+    if (inputKind === "image" && bgFormat !== "png") {
+      throw new Error("--background-output must be .png for image inputs.");
+    }
+    if (inputKind === "video" && bgFormat === "png") {
+      throw new Error("--background-output must be .webm or .mov for video inputs.");
+    }
+    const plate = resolve(backgroundOutputPath);
+    if (resolve(inputPath) === plate || resolve(outputPath) === plate) {
+      throw new Error("--background-output must use a different path from the input and cutout.");
     }
   }
 
@@ -280,6 +333,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     options.backgroundOutputPath,
   );
 
+  if (options.backgroundOutputPath)
+    validatePlatePaths(options.inputPath, options.outputPath, options.backgroundOutputPath);
   const media = await probeMedia(options.inputPath);
 
   options.onProgress?.({
@@ -296,16 +351,29 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     onProgress: (msg) => options.onProgress?.({ kind: "info", message: msg }),
   });
 
+  const output = tempBeside(options.outputPath);
+  const background = options.backgroundOutputPath && tempBeside(options.backgroundOutputPath);
   try {
     const start = Date.now();
     const framesProcessed = await runPipeline(
-      options,
+      { ...options, outputPath: output, backgroundOutputPath: background },
       session,
       media,
       format,
       bgFormat,
       ffmpegPath,
     );
+    const { inputPath, outputPath, backgroundOutputPath } = options;
+    await withOutputLock(outputPath, async () => {
+      if (background && backgroundOutputPath) {
+        await withOutputLock(backgroundOutputPath, async () => {
+          validatePlatePaths(inputPath, outputPath, backgroundOutputPath);
+          await publishPair(output, outputPath, background, backgroundOutputPath);
+        });
+      } else {
+        renameSync(output, outputPath);
+      }
+    });
     const durationSeconds = (Date.now() - start) / 1000;
     const avgMsPerFrame = framesProcessed ? (durationSeconds * 1000) / framesProcessed : 0;
 
@@ -320,7 +388,91 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     };
   } finally {
     await session.close();
+    rmSync(output, { force: true, maxRetries: 3 });
+    if (background) rmSync(background, { force: true, maxRetries: 3 });
   }
+}
+
+async function withOutputLock(path: string, publish: () => Promise<void>): Promise<void> {
+  const lock = path + ".hf-publish.lock";
+  try {
+    mkdirSync(lock);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error(
+        `Output busy: ${path}. Retry after publication or remove the stale lock at ${lock} if no render is running.`,
+      );
+    }
+    throw error;
+  }
+  try {
+    await publish();
+  } finally {
+    rmdirSync(lock);
+  }
+}
+
+function outputNamesAlias(cutout: string, plate: string): boolean {
+  const prefix = randomUUID();
+  const probe = tempBeside(cutout, prefix);
+  mkdirSync(probe);
+  try {
+    return !!lstatSync(tempBeside(plate, prefix), { throwIfNoEntry: false });
+  } finally {
+    rmdirSync(probe);
+  }
+}
+
+function validatePlatePaths(input: string, cutout: string, plate: string): void {
+  if (
+    sameFile(plate, input, false) ||
+    sameFile(plate, cutout, false) ||
+    outputNamesAlias(cutout, plate)
+  ) {
+    throw new Error("--background-output must use a different path from the input and cutout.");
+  }
+  for (const path of [cutout, plate]) {
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (entry && !entry.isFile() && !entry.isSymbolicLink())
+      throw new Error(`Expected a file at ${path}`);
+  }
+}
+
+async function publishPair(
+  output: string,
+  cutout: string,
+  background: string,
+  plate: string,
+): Promise<void> {
+  const encoded = lstatSync(output, { bigint: true });
+  const digest = fileId(encoded) === null ? await sha256File(output) : undefined;
+  const previous = lstatSync(cutout, { throwIfNoEntry: false }) && tempBeside(cutout);
+  if (previous) renameSync(cutout, previous);
+  try {
+    renameSync(output, cutout);
+    // The filesystem can resolve case and Unicode aliases once the cutout exists.
+    if (lstatSync(plate, { throwIfNoEntry: false }) && sameFile(plate, cutout, false)) {
+      throw new Error("--background-output must use a different path from the cutout.");
+    }
+    renameSync(background, plate);
+  } catch (error) {
+    const current = lstatSync(cutout, { bigint: true, throwIfNoEntry: false });
+    const owned =
+      current?.isFile() &&
+      compareFiles(current, encoded) === (digest === undefined ? "same" : "unknown") &&
+      (digest === undefined ||
+        (current.size === encoded.size && (await sha256File(cutout)) === digest));
+    if (previous && (!current || owned)) renameSync(previous, cutout);
+    else if (previous) rmSync(previous, { force: true });
+    else if (owned) rmSync(cutout, { force: true });
+    throw error;
+  }
+  if (previous) rmSync(previous, { force: true });
+}
+
+/** ffmpeg follows a link planted at its output mid-job; a fresh unguessable name renamed over the output cannot. */
+function tempBeside(path: string, id = randomUUID()): string {
+  return join(dirname(path), `.tmp-${id}-${basename(path)}`);
 }
 
 const RECENT_WINDOW = 30;
@@ -371,7 +523,10 @@ async function runPipeline(
 
   const decoder = spawnFfmpeg(
     ffmpegPath,
-    ["-loglevel", "error", "-i", inputPath, "-f", "rawvideo", "-pix_fmt", "rgb24", "-an", "-"],
+    [
+      ...["-loglevel", "error", ...mediaInputArgs(ffmpegPath, inputPath), "-i", inputPath],
+      ...["-f", "rawvideo", "-pix_fmt", "rgb24", "-an", "-"],
+    ],
     "ffmpeg decoder",
     ["ignore", "pipe", "pipe"],
   );

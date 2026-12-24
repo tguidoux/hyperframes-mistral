@@ -25,7 +25,7 @@ const frozenSamples = [
 
 vi.mock("./useGestureRecording", () => ({
   useGestureRecording: () => ({
-    startRecording: vi.fn(),
+    startRecording: vi.fn(() => true),
     stopRecording: () => frozenSamples,
     clearSamples: vi.fn(),
     samples: frozenSamples,
@@ -196,6 +196,7 @@ function renderGestureCommit(
       previewIframeRef: { current: document.createElement("iframe") },
       showToast: vi.fn(),
       isGestureRecordingRef: { current: false },
+      readOnlyPreview: false,
     });
     toggle = handleToggleRecording;
     return null;

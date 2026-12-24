@@ -1,8 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
-import { applyInlineStyle } from "./inlineTextStyleRange";
-import { readInlineStyle, readInlineStyleSpread } from "./inlineTextStyleRead";
-import { parseCssColor, toHexColor } from "./colorValue";
+import { createPortal } from "react-dom";
+import {
+  applyInlineStyle,
+  INLINE_STYLE_PROPERTIES,
+  readFirstPaintedElement,
+  readInlineStyle,
+  readInlineStyleSpread,
+} from "@hyperframes/core/inline-text-style";
+import type { TextEditSelection } from "@hyperframes/core/runtime/editing-port";
+import { resolvePickerColor } from "./colorValue";
 import type { InlineTextEditSession } from "../../hooks/useInlineTextEdit";
+import { previewEditingClient } from "../../player/lib/previewChannel";
+import { previewTextEdit } from "../../player/lib/previewElements";
+import { cssValueCanLoad, parensCloseInOrder } from "../../utils/cssLoads";
 
 /**
  * The controls for styling the characters selected inside an open text edit.
@@ -16,12 +26,10 @@ import type { InlineTextEditSession } from "../../hooks/useInlineTextEdit";
  * of the canvas' several nested coordinate systems it was mounted into.
  */
 
-const READ_PROPERTIES = ["color", "font-weight", "font-style", "text-decoration-line"];
-
 /** Enough above the text to clear it, without leaving the element behind. */
-const GAP_PX = 10;
+export const GAP_PX = 10;
 /** h-6 controls + p-1 + the border. Used only to keep an above-toolbar onscreen. */
-const TOOLBAR_HEIGHT_PX = 34;
+export const TOOLBAR_HEIGHT_PX = 34;
 const DEFAULT_COLOR = "#ffffff";
 
 interface ToolbarPlacement {
@@ -43,22 +51,43 @@ export function InlineTextToolbar({
   const [placement, setPlacement] = useState<ToolbarPlacement | null>(null);
 
   const refresh = useCallback(() => {
-    setPlacement(session && iframe ? placeOverSelection(session.element, iframe) : null);
+    const live = session && iframe && !session.sealed;
+    setPlacement(live ? placeOverSelection(session.element, iframe) : null);
   }, [session, iframe]);
 
   // The selection lives in the preview's document, so the event does too.
   useEffect(() => {
-    const doc = session?.element.ownerDocument;
+    const doc = session && !session.sealed ? session.element.ownerDocument : null;
     if (!doc) {
       setPlacement(null);
       return;
     }
     doc.addEventListener("selectionchange", refresh);
+    refresh();
     return () => doc.removeEventListener("selectionchange", refresh);
   }, [session, refresh]);
 
+  // A sealed frame keeps the selection itself and posts what it is.
+  useEffect(() => {
+    const sealed = session?.sealed;
+    if (!sealed || !iframe) return;
+    return previewEditingClient(sealed.iframe).onTextEditSelection((event) => {
+      if (event.handle !== sealed.handle) return;
+      setPlacement(event.selection && placeAt(event.selection, iframe));
+    });
+  }, [session, iframe]);
+
   const apply = useCallback(
     (delta: Record<string, string | null>) => {
+      const sealed = session?.sealed;
+      if (sealed) {
+        void previewTextEdit(sealed.iframe, {
+          handle: sealed.handle,
+          action: "style",
+          style: delta,
+        });
+        return;
+      }
       const doc = session?.element.ownerDocument;
       const selection = doc?.defaultView?.getSelection();
       if (!selection || selection.rangeCount === 0) return;
@@ -69,15 +98,15 @@ export function InlineTextToolbar({
     [session, refresh],
   );
 
-  if (!placement) return null;
+  if (!placement || !iframe) return null;
   const styles = placement.styles;
 
-  return (
+  return createPortal(
     <div
       data-inline-text-toolbar="true"
       role="toolbar"
       aria-label="Text formatting"
-      className="pointer-events-auto fixed z-[200] flex items-center gap-1 rounded-lg border border-white/10 bg-[#15171c] p-1 shadow-[0_8px_24px_rgba(0,0,0,0.55)]"
+      className="pointer-events-auto fixed z-200 flex items-center gap-1 rounded-lg border border-border bg-raised p-1 shadow-[0_8px_24px_rgba(0,0,0,0.55)]"
       style={{
         left: placement.left,
         top: placement.top,
@@ -89,8 +118,8 @@ export function InlineTextToolbar({
       // The default, because a press anywhere in Studio moves the focus, and
       // moving it out of the text collapses the selection being styled.
       //
-      // The propagation, because this renders inside the canvas overlay: a
-      // press that reaches the canvas is read as a click on the composition,
+      // The propagation, because React bubbles it through the canvas overlay
+      // that renders this bar: a press that reaches the canvas is read as a click on the composition,
       // which deselects the element and commits the edit out from under the
       // button that was just pressed.
       onPointerDown={swallow}
@@ -98,12 +127,12 @@ export function InlineTextToolbar({
       onClick={(event) => event.stopPropagation()}
     >
       <label
-        className="group relative flex h-6 w-6 cursor-pointer items-center justify-center rounded-md hover:bg-white/10"
+        className="group relative flex h-6 w-6 cursor-pointer items-center justify-center rounded-md hover:bg-hover"
         title="Text colour"
       >
         <span
           aria-hidden="true"
-          className="h-4 w-4 rounded-full border-2 border-white/25 transition-transform duration-150 group-hover:scale-110 group-active:scale-95"
+          className="h-4 w-4 rounded-full border-2 border-border-strong transition-transform duration-150 group-hover:scale-110 group-active:scale-95"
           // `background` maps a gradient to the PADDING box and then repeats it
           // to fill the border box, so the 1px border shows the strip either
           // side of the tile: the end colour on the left, the start colour on
@@ -147,7 +176,8 @@ export function InlineTextToolbar({
         on={styles["text-decoration-line"] === "underline"}
         onToggle={(on) => apply({ "text-decoration-line": on ? "underline" : null })}
       />
-    </div>
+    </div>,
+    iframe.ownerDocument.body,
   );
 }
 
@@ -161,11 +191,11 @@ export function InlineTextToolbar({
  * character has to be as visible as one used by thirty or it may as well not be
  * drawn.
  */
-export function swatchBackground(
-  distinctColours: readonly string[],
-  agreed: string | undefined,
-): string {
-  if (distinctColours.length === 0) return agreed || DEFAULT_COLOR;
+export function swatchBackground(reported: readonly string[], agreed: string | undefined): string {
+  const drawableAsBackground = (colour: string | undefined) =>
+    !!colour && parensCloseInOrder(colour) && !cssValueCanLoad(colour);
+  const distinctColours = reported.filter(drawableAsBackground);
+  if (distinctColours.length === 0) return drawableAsBackground(agreed) ? agreed! : DEFAULT_COLOR;
   if (distinctColours.length === 1) return distinctColours[0]!;
   const stops = distinctColours.map(
     (colour, index) => `${colour} ${((index / (distinctColours.length - 1)) * 100).toFixed(2)}%`,
@@ -202,7 +232,7 @@ function ToolbarToggle({
       aria-label={label}
       aria-pressed={on}
       className={`flex h-6 w-6 items-center justify-center rounded-md text-xs ${
-        on ? "bg-studio-accent/20 text-studio-accent" : "text-white/70 hover:bg-white/10"
+        on ? "bg-studio-accent/20 text-accent-ink" : "text-text-2 hover:bg-hover"
       }`}
       style={{
         fontWeight: bold ? 700 : 400,
@@ -228,25 +258,40 @@ function placeOverSelection(
 
   const range = selection.getRangeAt(0);
   if (!element.contains(range.commonAncestorContainer)) return null;
-  const rect = range.getBoundingClientRect();
+  const { left, top, width, height } = range.getBoundingClientRect();
+  const painted = readFirstPaintedElement(range, "color");
+  return placeAt(
+    {
+      rect: { x: left, y: top, width, height },
+      viewportWidth: view.innerWidth,
+      styles: readInlineStyle(range, INLINE_STYLE_PROPERTIES),
+      colours: readInlineStyleSpread(range, "color"),
+      painted: painted ? view.getComputedStyle(painted).color : null,
+    },
+    iframe,
+  );
+}
 
+function placeAt(
+  { rect, viewportWidth, styles, colours, painted }: TextEditSelection,
+  iframe: HTMLIFrameElement,
+): ToolbarPlacement {
   // The composition is drawn scaled into the iframe's box, so a point inside it
   // is that scale away from a point on Studio's screen. This is the inverse of
   // the mapping the canvas uses to turn a press into a caret position.
   const box = iframe.getBoundingClientRect();
-  const scale = view.innerWidth ? box.width / view.innerWidth : 1;
-  const above = box.top + rect.top * scale - GAP_PX;
+  const scale = viewportWidth ? box.width / viewportWidth : 1;
+  const above = box.top + rect.y * scale - GAP_PX;
   const placeBelow = above < TOOLBAR_HEIGHT_PX;
-
-  const styles = readInlineStyle(range, READ_PROPERTIES);
-  const colours = readInlineStyleSpread(range, "color");
   return {
-    left: box.left + (rect.left + rect.width / 2) * scale,
-    top: placeBelow ? box.top + (rect.top + rect.height) * scale + GAP_PX : above,
+    left: box.left + (rect.x + rect.width / 2) * scale,
+    top: placeBelow ? box.top + (rect.y + rect.height) * scale + GAP_PX : above,
     placeBelow,
     styles,
     colours,
-    pickerColour: toPickerColour(styles.color ?? colours[0], doc),
+    pickerColour:
+      resolvePickerColor(styles.color ?? colours[0], null, "") ||
+      resolvePickerColor(painted ?? undefined, null, DEFAULT_COLOR),
   };
 }
 
@@ -254,28 +299,4 @@ function isBold(weight: string | undefined): boolean {
   if (!weight) return false;
   if (weight === "bold" || weight === "bolder") return true;
   return Number.parseInt(weight, 10) >= 600;
-}
-
-/** A colour input accepts only `#rrggbb`; normalise any valid CSS colour to it. */
-function toPickerColour(value: string | undefined, doc: Document): string {
-  if (!value) return DEFAULT_COLOR;
-  const parsed = parseCssColor(value);
-  if (parsed) return toHexColor(parsed);
-
-  // Canvas delegates the full CSS colour grammar to the browser, including
-  // named colours that the small serialisation parser intentionally omits.
-  // DOM-only test environments can lack a canvas implementation, in which
-  // case the picker degrades to its explicit default while the swatch remains
-  // truthful because CSS still paints the original value.
-  try {
-    const context = doc.createElement("canvas").getContext("2d");
-    if (!context) return DEFAULT_COLOR;
-    context.fillStyle = DEFAULT_COLOR;
-    context.fillStyle = value;
-    const normalised =
-      typeof context.fillStyle === "string" ? parseCssColor(context.fillStyle) : null;
-    return normalised ? toHexColor(normalised) : DEFAULT_COLOR;
-  } catch {
-    return DEFAULT_COLOR;
-  }
 }

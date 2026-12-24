@@ -7,13 +7,25 @@
  */
 
 import { tmpdir } from "node:os";
+import { DISTRIBUTED_FPS, type DistributedFps } from "@hyperframes/core/distributed-fps";
+import { chromeMajorCeiling } from "./services/chromeHostCeiling.js";
+import {
+  DEFAULT_PAGE_UNRESPONSIVE_TIMEOUT_MS,
+  PING_EVERY_MS,
+} from "./services/pageResponsiveness.js";
 import { join } from "node:path";
 import {
   getSystemTotalMb,
   isLowMemorySystem,
   LOW_MEMORY_TOTAL_MB_THRESHOLD,
 } from "./services/systemMemory.js";
-import { DEFAULT_VP9_CPU_USED, normalizeVp9CpuUsed } from "./services/vp9Options.js";
+import {
+  DEFAULT_VP9_CPU_USED,
+  DEFAULT_VP9_DEADLINE,
+  isVp9DeadlineSetting,
+  normalizeVp9CpuUsed,
+  type Vp9DeadlineSetting,
+} from "./services/vp9Options.js";
 
 /**
  * Full engine configuration. All fields are wired through the config
@@ -22,7 +34,7 @@ import { DEFAULT_VP9_CPU_USED, normalizeVp9CpuUsed } from "./services/vp9Options
  */
 export interface EngineConfig {
   // ── Rendering ────────────────────────────────────────────────────────
-  fps: 24 | 30 | 60;
+  fps: DistributedFps;
   quality: "draft" | "standard" | "high";
   format: "jpeg" | "png";
   jpegQuality: number;
@@ -39,6 +51,10 @@ export interface EngineConfig {
 
   // ── Browser ──────────────────────────────────────────────────────────
   chromePath?: string;
+  /** Where auto GPU mode keeps the GPU-or-software choice it measured on this machine; unset measures per render. */
+  gpuChoiceFile?: string;
+  /** The HyperFrames version; a stored GPU choice is reused only by the version that measured it. */
+  hyperframesVersion?: string;
   disableGpu: boolean;
   /**
    * Chrome/WebGL rendering backend.
@@ -50,6 +66,13 @@ export interface EngineConfig {
    *   Cost: one extra Chrome launch (~1-2 s) per process; result cached.
    */
   browserGpuMode: "software" | "hardware" | "auto";
+  /**
+   * Render a `data-requires-webgpu` composition on SwiftShader when no GPU is in use, instead of refusing it.
+   * Off by default: software WebGPU is slow and skips the compositor workaround for HF#3049.
+   */
+  allowSoftwareWebGpu: boolean;
+  /** With no WebGL context at all, parallel capture drops to one worker instead of refusing. Local renders only. */
+  allowNoWebGlFallback?: boolean;
   enableBrowserPool: boolean;
   browserTimeout: number;
   protocolTimeout: number;
@@ -57,12 +80,18 @@ export interface EngineConfig {
   expectedChromiumMajor?: number;
   /** Force screenshot capture mode (skip BeginFrame even on Linux). */
   forceScreenshot: boolean;
+  /** Windows may request BeginFrame too (`PRODUCER_WINDOWS_BEGINFRAME=true`), behind the startup probe. */
+  windowsBeginFrame: boolean;
   /**
    * Static-frame dedup: reuse byte-identical frames instead of re-seeking +
    * re-screenshotting (anchor-verified at init). Default ON; disable via
    * `HF_STATIC_DEDUP` in {false,0,off}. Only arms in screenshot capture mode.
    */
   staticFrameDedup: boolean;
+  /** Pre-bake static large CSS blur layers onto canvases at init (`HF_PREBAKE_STATIC_BLUR=false` to disable). */
+  prebakeStaticBlur: boolean;
+  /** Opt-in `HF_VIDEO_LAYER_PASSTHROUGH`: ffmpeg composites a full-canvas source video under the page capture. */
+  videoLayerPassthrough: boolean;
   /**
    * Use drawElementImage for frame capture (requires the CanvasDrawElement
    * Chrome flag, added globally in buildChromeArgs). Default ON, clamped in
@@ -81,6 +110,7 @@ export interface EngineConfig {
    * true. Kill switch: `HF_DE_WORKER_ENCODE=false`.
    */
   enableDrawElementWorkerEncode: boolean;
+  useInPageEncode: boolean;
   /**
    * INTERNAL. Set by resolveConfig when it disabled enablePageSideCompositing
    * solely because drawElement was on. Lets the producer's compile-time gates
@@ -101,6 +131,10 @@ export interface EngineConfig {
    * the runtime probe fires). Not intended to be set by callers.
    */
   forceScreenshotExplicitlyOptedOut?: boolean;
+  /** How long a BeginFrame capture may take to draw its first frame before the render retries by screenshot. */
+  beginFrameFirstFrameDeadlineMs?: number;
+  /** How long a capture page's main thread may go without answering before the page is closed; 0 turns it off. */
+  pageUnresponsiveTimeoutMs?: number;
   /**
    * Low-memory render profile. When `true`, the orchestrator collapses the
    * pipeline to its cheapest shape on memory-constrained hosts: it skips the
@@ -147,6 +181,14 @@ export interface EngineConfig {
    * larger quality/size tradeoff. FFmpeg accepts integer values from -8 to 8.
    */
   vp9CpuUsed: number;
+  /**
+   * libvpx-vp9 `-deadline`. `auto` (the default) derives it from the quality
+   * preset; `good` or `realtime` pins it for every WebM encode. libvpx clamps
+   * `vp9CpuUsed` to 5 under `good`, so faster settings need `realtime`.
+   *
+   * Env fallback: `PRODUCER_VP9_DEADLINE`.
+   */
+  vp9Deadline: Vp9DeadlineSetting;
   enableChunkedEncode: boolean;
   chunkSizeFrames: number;
   enableStreamingEncode: boolean;
@@ -160,16 +202,25 @@ export interface EngineConfig {
    */
   streamingEncodeAutoDisabledOnWin32Compound?: boolean;
   /**
-   * Max composition duration eligible for streaming encode (seconds).
-   * Mirrors GSAP rendering's 4-minute streaming guard: production has seen
-   * ffmpeg's streaming pipe hit FFMPEG_STREAMING_TIMEOUT_MS on longer videos.
+   * Max composition duration eligible for streaming encode (seconds). Only
+   * applied when `streamingEncodeDurationCapEnabled` is true. Historical: the
+   * 240 s default (#579) guarded a total-render ffmpeg timeout that became an
+   * inactivity timeout in efc16a945, so the cap is off by default. Because of
+   * that, `PRODUCER_STREAMING_ENCODE_MAX_DURATION_SECONDS=0` no longer
+   * disables streaming on its own; `PRODUCER_ENABLE_STREAMING_ENCODE=false`
+   * is the supported off switch.
    */
   streamingEncodeMaxDurationSeconds: number;
+  /**
+   * Apply `streamingEncodeMaxDurationSeconds`. Default false: long single-worker
+   * renders stream. Env: PRODUCER_STREAMING_ENCODE_DURATION_CAP_ENABLED.
+   */
+  streamingEncodeDurationCapEnabled: boolean;
 
   // ── FFmpeg timeouts ──────────────────────────────────────────────────
-  /** Timeout for FFmpeg frame encoding (ms). Default: 600_000 */
+  /** How long a disk-frame encode may go without a new frame before it is stopped (ms). Default: 600_000 */
   ffmpegEncodeTimeout: number;
-  /** Timeout for FFmpeg mux/faststart processes (ms). Default: 300_000 */
+  /** How long any other FFmpeg step (audio, mux, extraction) may go without progress (ms). Default: 300_000 */
   ffmpegProcessTimeout: number;
   /**
    * Inactivity timeout for FFmpeg streaming encode (ms). The timer resets on
@@ -259,8 +310,164 @@ export interface EngineConfig {
    */
   extractCacheMaxBytes: number;
 
+  /** Capture switches that were read where used; each can change pixels. Unset keeps the engine's default. */
+  captureOverrides?: CaptureOverrides;
+
   // ── Debug ────────────────────────────────────────────────────────────
   debug: boolean;
+}
+
+export interface CaptureOverrides {
+  forceDrawElement?: boolean;
+  /** drawElement asked for outright, which keeps it for compositions the default would route away. */
+  drawElementOptIn?: boolean;
+  cssEffects?: boolean;
+  intervalScreenshots?: boolean;
+  intervalFraction?: number;
+  boundaryScreenshots?: boolean;
+  rootProps?: boolean;
+  threeD?: boolean;
+  ancestorBackground?: boolean;
+  staticDedupSamples?: number;
+  staticDedupVerify?: boolean;
+  verifySamples?: number;
+  verifyMinDb?: number;
+  shortBandRoute?: boolean;
+  strictBoundarySeek?: boolean;
+  seekStep?: number;
+  seekOffsetFraction?: number;
+  deParallelRouter?: boolean;
+  captureParallelStream?: boolean;
+  deSingleMinFrames?: number;
+  segmentedCapture?: boolean;
+  segmentedMinSeconds?: number;
+  shortBandMinFrames?: number;
+  shortBandMaxElements?: number;
+  parallelWebmSegments?: boolean;
+}
+
+const CAPTURE_OVERRIDE_ENV: Record<keyof CaptureOverrides, string> = {
+  forceDrawElement: "HF_FORCE_DRAWELEMENT",
+  drawElementOptIn: "PRODUCER_EXPERIMENTAL_FAST_CAPTURE",
+  cssEffects: "HF_FAST_CAPTURE_CSSFX",
+  intervalScreenshots: "HF_FAST_CAPTURE_INTERVAL_SS",
+  intervalFraction: "HF_FAST_CAPTURE_INTERVAL_FRACTION",
+  boundaryScreenshots: "HF_FAST_CAPTURE_BOUNDARY_SS",
+  rootProps: "HF_FAST_CAPTURE_ROOT_PROPS",
+  threeD: "HF_FAST_CAPTURE_3D",
+  ancestorBackground: "HF_FAST_CAPTURE_ANCESTOR_BG",
+  staticDedupSamples: "HF_STATIC_DEDUP_SAMPLES",
+  staticDedupVerify: "HF_STATIC_DEDUP_VERIFY",
+  verifySamples: "HF_DE_VERIFY",
+  verifyMinDb: "HF_DE_VERIFY_MIN_DB",
+  shortBandRoute: "HF_DE_SHORT_BAND_ROUTE",
+  strictBoundarySeek: "PRODUCER_RUNTIME_RENDER_SEEK_MODE",
+  seekStep: "PRODUCER_RENDER_SEEK_STEP",
+  seekOffsetFraction: "PRODUCER_RUNTIME_RENDER_SEEK_OFFSET_FRACTION",
+  deParallelRouter: "HF_DE_PARALLEL_ROUTER",
+  captureParallelStream: "HF_CAPTURE_PARALLEL_STREAM",
+  deSingleMinFrames: "HF_DE_SINGLE_MIN_FRAMES",
+  segmentedCapture: "HF_SEGMENTED_CAPTURE",
+  segmentedMinSeconds: "HF_SEGMENTED_MIN_SECONDS",
+  shortBandMinFrames: "HF_DE_SHORT_MIN_FRAMES",
+  shortBandMaxElements: "HF_DE_SHORT_MAX_ELEMENTS",
+  parallelWebmSegments: "HF_PARALLEL_WEBM_SEGMENTS",
+};
+
+/** The value that turns a switch on, where it isn't "true". */
+const CAPTURE_OVERRIDE_ON: Partial<Record<keyof CaptureOverrides, string>> = {
+  forceDrawElement: "1",
+  strictBoundarySeek: "strict-boundary",
+};
+
+const NUMERIC_CAPTURE_OVERRIDES = new Set<string>([
+  "intervalFraction",
+  "staticDedupSamples",
+  "verifySamples",
+  "verifyMinDb",
+  "seekStep",
+  "seekOffsetFraction",
+  "deSingleMinFrames",
+  "segmentedMinSeconds",
+  "shortBandMinFrames",
+  "shortBandMaxElements",
+]);
+
+const isOffSpelling = (raw: string): boolean => ["false", "0", "off", "no"].includes(raw);
+
+/** Capture-routing switches: any off spelling turns one off, and each reads other values as it always has. */
+const ROUTING_OVERRIDE_PARSE: Partial<
+  Record<keyof CaptureOverrides, (raw: string) => boolean | undefined>
+> = {
+  deParallelRouter: (raw) => !isOffSpelling(raw),
+  captureParallelStream: (raw) => !isOffSpelling(raw),
+  parallelWebmSegments: (raw) => !isOffSpelling(raw),
+  segmentedCapture: (raw) => (isOffSpelling(raw) ? false : raw === "true" ? true : undefined),
+};
+
+/** Defaults later code would otherwise reach for; resolution writes them so nothing rereads the environment. */
+export const CAPTURE_OVERRIDE_DEFAULTS = {
+  verifyMinDb: 32,
+  strictBoundarySeek: false,
+  seekStep: 1 / 120,
+  seekOffsetFraction: 0.5,
+} as const satisfies CaptureOverrides;
+
+/** One switch's value from its environment text, or undefined when the text doesn't set it. */
+function parseCaptureSwitch(
+  key: keyof CaptureOverrides,
+  raw: string,
+): number | boolean | undefined {
+  const routing = ROUTING_OVERRIDE_PARSE[key];
+  if (routing) return routing(raw.trim().toLowerCase());
+  if (NUMERIC_CAPTURE_OVERRIDES.has(key))
+    return Number.isFinite(Number(raw)) ? Number(raw) : undefined;
+  if (raw === (CAPTURE_OVERRIDE_ON[key] ?? "true")) return true;
+  return raw === "false" ? false : undefined;
+}
+
+function captureOverridesFromEnv(env: (key: string) => string | undefined): CaptureOverrides {
+  const entries = Object.entries(CAPTURE_OVERRIDE_ENV).flatMap(([key, name]) => {
+    const raw = env(name);
+    if (raw === undefined || raw.trim() === "") return [];
+    const value = parseCaptureSwitch(key as keyof CaptureOverrides, raw);
+    return value === undefined ? [] : [[key, value] as const];
+  });
+  return Object.fromEntries(entries);
+}
+
+/** The capture switches an environment sets, read the way resolveConfig reads them, defaults written in. */
+export function readCaptureOverrides(
+  env: Readonly<Record<string, string | undefined>>,
+): CaptureOverrides {
+  return captureOverridesFor(undefined, (key) => env[key]);
+}
+
+/** A caller's capture switches laid over the environment's, with every default the render depends on written in. */
+export function resolveCaptureOverrides(given?: CaptureOverrides): CaptureOverrides {
+  return captureOverridesFor({ captureOverrides: given }, (key) => process.env[key]);
+}
+
+/** Resolved or locked switches with the defaults written in; capture code uses this and never reads the environment. */
+export function withCaptureDefaults(given?: CaptureOverrides): CaptureOverrides {
+  return captureOverridesFor({ captureOverrides: given }, () => undefined);
+}
+
+function captureOverridesFor(
+  config: Pick<EngineConfig, "captureOverrides"> | undefined,
+  env: (key: string) => string | undefined,
+): CaptureOverrides {
+  const given = Object.entries(config?.captureOverrides ?? {}).filter(
+    ([, value]) => value !== undefined,
+  );
+  const chosen: CaptureOverrides = {
+    ...captureOverridesFromEnv(env),
+    ...Object.fromEntries(given),
+  };
+  const defaults = Object.entries(CAPTURE_OVERRIDE_DEFAULTS).filter(
+    ([key]) => chosen[key as keyof CaptureOverrides] === undefined,
+  );
+  return { ...chosen, ...Object.fromEntries(defaults) };
 }
 
 /** Default configuration — sensible for Hyperframes compositions. */
@@ -277,23 +484,30 @@ export const DEFAULT_CONFIG: EngineConfig = {
 
   disableGpu: false,
   browserGpuMode: "software",
+  allowSoftwareWebGpu: false,
   enableBrowserPool: true,
   browserTimeout: 120_000,
   protocolTimeout: 300_000,
   forceScreenshot: false,
+  windowsBeginFrame: false,
   staticFrameDedup: true,
+  prebakeStaticBlur: true,
+  videoLayerPassthrough: false,
   useDrawElement: true,
   enableDrawElementWorkerEncode: true,
+  useInPageEncode: false,
   // Auto-detected per host in `resolveConfig`; defaults off for the raw
   // DEFAULT_CONFIG (used directly by tests and worker-sizing fallbacks).
   lowMemoryMode: false,
   enablePageSideCompositing: true,
 
   vp9CpuUsed: DEFAULT_VP9_CPU_USED,
+  vp9Deadline: DEFAULT_VP9_DEADLINE,
   enableChunkedEncode: false,
   chunkSizeFrames: 360,
   enableStreamingEncode: true,
   streamingEncodeMaxDurationSeconds: 240,
+  streamingEncodeDurationCapEnabled: false,
 
   ffmpegEncodeTimeout: 600_000,
   ffmpegProcessTimeout: 300_000,
@@ -322,22 +536,41 @@ const OPTIONAL_ENGINE_CONFIG_FIELDS = [
   "expectedChromiumMajor",
   "pageSideCompositingAutoDisabled",
   "forceScreenshotExplicitlyOptedOut",
+  "beginFrameFirstFrameDeadlineMs",
+  "pageUnresponsiveTimeoutMs",
   "streamingEncodeAutoDisabledOnWin32Compound",
+  "allowNoWebGlFallback",
   "runtimeManifestPath",
   "extractCacheDir",
+  "gpuChoiceFile",
+  "hyperframesVersion",
+  "captureOverrides",
 ] as const;
+
+// Added after the snapshot format shipped: a snapshot written before one gets its default.
+const LATER_ENGINE_CONFIG_DEFAULTS = {
+  windowsBeginFrame: false,
+  vp9Deadline: DEFAULT_VP9_DEADLINE,
+  prebakeStaticBlur: true,
+} as const;
 
 const BOOLEAN_ENGINE_CONFIG_FIELDS = [
   "disableGpu",
+  "allowSoftwareWebGpu",
   "enableBrowserPool",
   "forceScreenshot",
+  "windowsBeginFrame",
   "staticFrameDedup",
+  "prebakeStaticBlur",
+  "videoLayerPassthrough",
   "useDrawElement",
   "enableDrawElementWorkerEncode",
+  "useInPageEncode",
   "lowMemoryMode",
   "enablePageSideCompositing",
   "enableChunkedEncode",
   "enableStreamingEncode",
+  "streamingEncodeDurationCapEnabled",
   "hdrAutoDetect",
   "verifyRuntime",
   "debug",
@@ -359,7 +592,7 @@ const POSITIVE_NUMBER_ENGINE_CONFIG_FIELDS = [
 ] as const;
 
 const ENUM_ENGINE_CONFIG_FIELDS = {
-  fps: [24, 30, 60],
+  fps: DISTRIBUTED_FPS,
   quality: ["draft", "standard", "high"],
   format: ["jpeg", "png"],
   browserGpuMode: ["software", "hardware", "auto"],
@@ -430,6 +663,23 @@ function validateEngineConfigScalars(config: Record<string, unknown>): void {
   if (typeof config.jpegQuality === "number" && config.jpegQuality > 100) {
     throw new Error("Engine config jpegQuality must be <= 100");
   }
+  if (config.beginFrameFirstFrameDeadlineMs !== undefined) {
+    assertEngineConfigNumber(config, "beginFrameFirstFrameDeadlineMs", 1, true);
+  }
+  assertPageUnresponsiveTimeout(config);
+}
+
+/** One rule for the config and its environment variable: a whole number of ms, 0 for off. */
+function assertPageUnresponsiveTimeout(config: Record<string, unknown>): void {
+  const value = config.pageUnresponsiveTimeoutMs;
+  if (value === undefined) return;
+  // Under one ping interval the watchdog could not tell a busy page from a slow answer.
+  const offOrPingable = value === 0 || (typeof value === "number" && value >= PING_EVERY_MS);
+  if (Number.isInteger(value) && offOrPingable) return;
+  throw new Error(
+    `Engine config pageUnresponsiveTimeoutMs must be 0 (off) or a whole number of ms >= ${PING_EVERY_MS} ` +
+      `(env PRODUCER_PAGE_UNRESPONSIVE_TIMEOUT_MS), got ${String(value)}`,
+  );
 }
 
 function validateEngineConfigParallelism(config: Record<string, unknown>): void {
@@ -455,6 +705,9 @@ function validateEngineConfigVp9(config: Record<string, unknown>): void {
     config.vp9CpuUsed > 8
   ) {
     throw new Error("Engine config vp9CpuUsed must be an integer in [-8, 8]");
+  }
+  if (!isVp9DeadlineSetting(config.vp9Deadline)) {
+    throw new Error('Engine config vp9Deadline must be "auto", "good" or "realtime"');
   }
 }
 
@@ -482,8 +735,30 @@ function validateEngineConfigHdr(config: Record<string, unknown>): void {
   }
 }
 
+function validateCaptureOverrides(value: unknown): void {
+  if (value === undefined) return;
+  if (!isPlainObject(value))
+    throw new Error("Engine config captureOverrides must be a plain object");
+  for (const [key, setting] of Object.entries(value)) {
+    if (!(key in CAPTURE_OVERRIDE_ENV)) {
+      throw new Error(`Engine config captureOverrides has an unknown setting ${key}`);
+    }
+    const valid = NUMERIC_CAPTURE_OVERRIDES.has(key)
+      ? Number.isFinite(setting)
+      : typeof setting === "boolean";
+    if (!valid) throw new Error(`Engine config captureOverrides.${key} has the wrong type`);
+  }
+}
+
 function validateOptionalEngineConfigFields(config: Record<string, unknown>): void {
-  for (const field of ["chromePath", "runtimeManifestPath", "extractCacheDir"] as const) {
+  validateCaptureOverrides(config.captureOverrides);
+  for (const field of [
+    "chromePath",
+    "runtimeManifestPath",
+    "extractCacheDir",
+    "gpuChoiceFile",
+    "hyperframesVersion",
+  ] as const) {
     if (
       config[field] !== undefined &&
       (typeof config[field] !== "string" || config[field].length === 0)
@@ -498,6 +773,7 @@ function validateOptionalEngineConfigFields(config: Record<string, unknown>): vo
     "pageSideCompositingAutoDisabled",
     "forceScreenshotExplicitlyOptedOut",
     "streamingEncodeAutoDisabledOnWin32Compound",
+    "allowNoWebGlFallback",
   ] as const) {
     if (config[field] !== undefined && typeof config[field] !== "boolean") {
       throw new Error(`Engine config ${field} must be a boolean`);
@@ -513,14 +789,21 @@ function validateOptionalEngineConfigFields(config: Record<string, unknown>): vo
  * snapshot would skip the orchestrator's `resolveConfig()` fallback entirely.
  */
 export function validateEngineConfigSnapshot(value: unknown): asserts value is EngineConfig {
+  parseEngineConfigSnapshot(value);
+}
+
+/** The snapshot, validated, with any field added after it was written set to its default. */
+export function parseEngineConfigSnapshot(value: unknown): EngineConfig {
   if (!isPlainObject(value)) throw new Error("Engine config snapshot must be a plain object");
-  validateRequiredEngineConfigFields(value);
-  validateEngineConfigScalars(value);
-  validateEngineConfigParallelism(value);
-  validateEngineConfigVp9(value);
-  validateEngineConfigRuntime(value);
-  validateEngineConfigHdr(value);
-  validateOptionalEngineConfigFields(value);
+  const config: Record<string, unknown> = { ...LATER_ENGINE_CONFIG_DEFAULTS, ...value };
+  validateRequiredEngineConfigFields(config);
+  validateEngineConfigScalars(config);
+  validateEngineConfigParallelism(config);
+  validateEngineConfigVp9(config);
+  validateEngineConfigRuntime(config);
+  validateEngineConfigHdr(config);
+  validateOptionalEngineConfigFields(config);
+  return config as unknown as EngineConfig;
 }
 
 /**
@@ -734,9 +1017,12 @@ export function resolveDefaultDrawElement(args: {
   platform: NodeJS.Platform;
   browserGpuMode: EngineConfig["browserGpuMode"];
   workerEncode: boolean;
+  /** Set on hosts that cannot run Chrome 151+; Chrome <=150 damages video and stacked fades. */
+  chromeCeiling?: number;
 }): boolean {
   if (!args.useDrawElement) return false;
   if (args.explicitOptIn) return true;
+  if (args.chromeCeiling !== undefined) return false;
   if (!isDrawElementPlatform(args.platform) || args.browserGpuMode === "software") return false;
   return args.workerEncode;
 }
@@ -766,12 +1052,45 @@ export function explainDrawElementDisabled(args: {
   platform: NodeJS.Platform;
   browserGpuMode: EngineConfig["browserGpuMode"];
   workerEncode: boolean;
-}): "unsupported_platform" | "software_gpu" | "worker_encode_off" | "disabled" {
+  chromeCeiling?: number;
+}): "unsupported_platform" | "old_chrome" | "software_gpu" | "worker_encode_off" | "disabled" {
   // Platform first: on an unsupported host the GPU mode is beside the point.
   if (!isDrawElementPlatform(args.platform)) return "unsupported_platform";
+  if (args.chromeCeiling !== undefined) return "old_chrome";
   if (args.browserGpuMode === "software") return "software_gpu";
   if (!args.workerEncode) return "worker_encode_off";
   return "disabled";
+}
+
+/** `pageNavigationTimeout` alone, for callers that need the page-load budget without the rest of the config. */
+export function resolvePageNavigationTimeout(): number {
+  const raw = process.env.PRODUCER_PAGE_NAVIGATION_TIMEOUT_MS;
+  const parsed = raw === undefined || raw === "" ? NaN : Number(raw);
+  return Number.isFinite(parsed) ? parsed : DEFAULT_CONFIG.pageNavigationTimeout;
+}
+
+const RESTRICT_PAGE_NETWORK_ON = new Set(["true", "1", "yes", "on"]);
+const RESTRICT_PAGE_NETWORK_OFF = new Set(["false", "0", "no", "off"]);
+let warnedRestrictPageNetworkValue: string | undefined;
+
+/**
+ * `PRODUCER_RESTRICT_PAGE_NETWORK=true`: the render page may reach only its own server and public addresses.
+ * Unset or blank is off. `true`, `1`, `yes` and `on` turn it on and `false`, `0`, `no` and `off` turn it off,
+ * in any letter case and with surrounding whitespace. Any other value restricts and logs a warning once.
+ * A property of the host (a shared render service), not of one render, so it stays out of EngineConfig snapshots.
+ */
+export function resolveRestrictPageNetwork(): boolean {
+  const raw = process.env.PRODUCER_RESTRICT_PAGE_NETWORK ?? "";
+  const value = raw.trim().toLowerCase();
+  if (value === "" || RESTRICT_PAGE_NETWORK_OFF.has(value)) return false;
+  if (RESTRICT_PAGE_NETWORK_ON.has(value)) return true;
+  if (warnedRestrictPageNetworkValue !== raw) {
+    warnedRestrictPageNetworkValue = raw;
+    console.warn(
+      `[hyperframes] PRODUCER_RESTRICT_PAGE_NETWORK=${JSON.stringify(raw)} is neither true nor false; the render network stays restricted.`,
+    );
+  }
+  return true;
 }
 
 export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
@@ -782,6 +1101,11 @@ export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
     const n = Number(raw);
     return Number.isFinite(n) ? n : fallback;
   };
+  // An unset variable takes the default; anything else must read as a number, which the config check then bounds.
+  const envStrictNum = (key: string, fallback: number): number => {
+    const raw = env(key);
+    return raw === undefined ? fallback : raw.trim() === "" ? Number.NaN : Number(raw);
+  };
   const envBool = (key: string, fallback: boolean): boolean => {
     const raw = env(key);
     if (raw === undefined) return fallback;
@@ -791,6 +1115,10 @@ export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
     const raw = env("PRODUCER_VP9_CPU_USED");
     if (raw === undefined || raw === "") return DEFAULT_CONFIG.vp9CpuUsed;
     return normalizeVp9CpuUsed(Number(raw));
+  };
+  const envVp9Deadline = (): Vp9DeadlineSetting => {
+    const raw = env("PRODUCER_VP9_DEADLINE");
+    return isVp9DeadlineSetting(raw) ? raw : DEFAULT_CONFIG.vp9Deadline;
   };
   const envBrowserGpuMode = (): EngineConfig["browserGpuMode"] => {
     const raw = env("PRODUCER_BROWSER_GPU_MODE");
@@ -820,26 +1148,40 @@ export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
       DEFAULT_CONFIG.largeRenderThreshold,
     ),
 
-    chromePath: env("PRODUCER_HEADLESS_SHELL_PATH"),
     disableGpu: envBool("PRODUCER_DISABLE_GPU", DEFAULT_CONFIG.disableGpu),
     browserGpuMode: envBrowserGpuMode(),
+    allowSoftwareWebGpu: envBool(
+      "PRODUCER_ALLOW_SOFTWARE_WEBGPU",
+      DEFAULT_CONFIG.allowSoftwareWebGpu,
+    ),
     enableBrowserPool: envBool("PRODUCER_ENABLE_BROWSER_POOL", DEFAULT_CONFIG.enableBrowserPool),
     browserTimeout: envNum("PRODUCER_PUPPETEER_LAUNCH_TIMEOUT_MS", DEFAULT_CONFIG.browserTimeout),
     protocolTimeout: envNum(
       "PRODUCER_PUPPETEER_PROTOCOL_TIMEOUT_MS",
       DEFAULT_CONFIG.protocolTimeout,
     ),
+    pageUnresponsiveTimeoutMs: envStrictNum(
+      "PRODUCER_PAGE_UNRESPONSIVE_TIMEOUT_MS",
+      DEFAULT_PAGE_UNRESPONSIVE_TIMEOUT_MS,
+    ),
     expectedChromiumMajor: env("PRODUCER_EXPECTED_CHROMIUM_MAJOR")
       ? Number(env("PRODUCER_EXPECTED_CHROMIUM_MAJOR"))
       : undefined,
 
     forceScreenshot: envBool("PRODUCER_FORCE_SCREENSHOT", DEFAULT_CONFIG.forceScreenshot),
+    windowsBeginFrame: envBool("PRODUCER_WINDOWS_BEGINFRAME", DEFAULT_CONFIG.windowsBeginFrame),
     staticFrameDedup: resolveStaticFrameDedup(),
+    prebakeStaticBlur: envBool("HF_PREBAKE_STATIC_BLUR", DEFAULT_CONFIG.prebakeStaticBlur),
+    videoLayerPassthrough: envBool(
+      "HF_VIDEO_LAYER_PASSTHROUGH",
+      DEFAULT_CONFIG.videoLayerPassthrough,
+    ),
     useDrawElement: envBool("PRODUCER_EXPERIMENTAL_FAST_CAPTURE", DEFAULT_CONFIG.useDrawElement),
     enableDrawElementWorkerEncode: envBool(
       "HF_DE_WORKER_ENCODE",
       DEFAULT_CONFIG.enableDrawElementWorkerEncode,
     ),
+    useInPageEncode: envBool("HF_INPAGE_ENCODE", DEFAULT_CONFIG.useInPageEncode),
     lowMemoryMode: resolveLowMemoryMode(),
     enablePageSideCompositing: envBool(
       "HF_PAGE_SIDE_COMPOSITING",
@@ -847,6 +1189,7 @@ export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
     ),
 
     vp9CpuUsed: envVp9CpuUsed(),
+    vp9Deadline: envVp9Deadline(),
     enableChunkedEncode: envBool(
       "PRODUCER_ENABLE_CHUNKED_ENCODE",
       DEFAULT_CONFIG.enableChunkedEncode,
@@ -865,6 +1208,10 @@ export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
         "PRODUCER_STREAMING_ENCODE_MAX_DURATION_SECONDS",
         DEFAULT_CONFIG.streamingEncodeMaxDurationSeconds,
       ),
+    ),
+    streamingEncodeDurationCapEnabled: envBool(
+      "PRODUCER_STREAMING_ENCODE_DURATION_CAP_ENABLED",
+      DEFAULT_CONFIG.streamingEncodeDurationCapEnabled,
     ),
 
     ffmpegEncodeTimeout: envNum("FFMPEG_ENCODE_TIMEOUT_MS", DEFAULT_CONFIG.ffmpegEncodeTimeout),
@@ -899,10 +1246,7 @@ export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
       "PRODUCER_RENDER_READY_TIMEOUT_MS",
       DEFAULT_CONFIG.renderReadyTimeout,
     ),
-    pageNavigationTimeout: envNum(
-      "PRODUCER_PAGE_NAVIGATION_TIMEOUT_MS",
-      DEFAULT_CONFIG.pageNavigationTimeout,
-    ),
+    pageNavigationTimeout: resolvePageNavigationTimeout(),
 
     verifyRuntime: env("PRODUCER_VERIFY_HYPERFRAME_RUNTIME") !== "false",
     runtimeManifestPath: env("PRODUCER_HYPERFRAME_MANIFEST_PATH"),
@@ -920,6 +1264,7 @@ export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
     ...DEFAULT_CONFIG,
     ...cleanEnv,
     ...overrides,
+    captureOverrides: captureOverridesFor(overrides, env),
   };
 
   // Default-on drawElement is clamped to hosts where it can actually engage
@@ -955,6 +1300,7 @@ export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
     platform: process.platform,
     browserGpuMode: merged.browserGpuMode,
     workerEncode: merged.enableDrawElementWorkerEncode,
+    chromeCeiling: chromeMajorCeiling(),
   });
 
   // Software GPU implies screenshot capture.
@@ -1038,7 +1384,7 @@ export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
     merged.enableStreamingEncode = false;
     merged.streamingEncodeAutoDisabledOnWin32Compound = true;
     console.error(
-      "[hyperframes] Windows compound-workaround auto-detected — disabling streaming-encode " +
+      "[hyperframes] Windows compound-workaround auto-detected, disabling streaming-encode " +
         "(platform=win32, software-GPU forced, workers=1). Field signal ts=1784131903. " +
         "Override: PRODUCER_ENABLE_STREAMING_ENCODE=true.",
     );
@@ -1059,6 +1405,7 @@ export function resolveConfig(overrides?: Partial<EngineConfig>): EngineConfig {
     // the programmatic API or HF_PAGE_SIDE_COMPOSITING=false.
     merged.pageSideCompositingAutoDisabled = true;
   }
+  assertPageUnresponsiveTimeout(merged as unknown as Record<string, unknown>);
 
   return {
     ...merged,

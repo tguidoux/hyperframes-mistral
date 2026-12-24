@@ -1,3 +1,5 @@
+import { useLivePreviewIframe } from "../../player/store/previewIframeStore";
+import { onPreviewContentReplaced } from "../../player/sceneSwap";
 import {
   useEffect,
   useLayoutEffect,
@@ -80,12 +82,35 @@ function useTopologyLensState(): TopologyLensState {
   return state;
 }
 
+function useLensGeometry(
+  overlayRef: RefObject<HTMLDivElement | null>,
+  iframeRef: TopologyLensProps["iframeRef"],
+  activeCompositionPath: string | null,
+  callId: string | null,
+  handle: string | null,
+  phase: TopologyLensState["phase"],
+): TopologyLensGeometry | null {
+  const [measured, setMeasured] = useState<MeasuredLens | null>(null);
+  useLayoutEffect(() => {
+    const overlay = overlayRef.current;
+    const iframe = iframeRef.current;
+    if (!callId || !handle || !overlay || !iframe) return setMeasured(null);
+    let current = true;
+    void measureTopologyLensGeometry({ overlay, iframe, activeCompositionPath, handle }).then(
+      (geometry) => current && setMeasured(geometry ? { callId, geometry } : null),
+    );
+    return () => {
+      current = false;
+    };
+  }, [activeCompositionPath, callId, handle, iframeRef, overlayRef, phase]);
+  return measured?.callId === callId ? measured.geometry : null;
+}
+
 /** Studio-parent chrome driven by the same invocation and receipt as WebMCP. */
 export function TopologyLens({ iframeRef, activeCompositionPath }: TopologyLensProps) {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const state = useTopologyLensState();
   const reducedMotion = useSyncExternalStore(subscribeReducedMotion, getReducedMotion, () => false);
-  const [measured, setMeasured] = useState<MeasuredLens | null>(null);
   const callId = state.phase === "hidden" ? null : state.callId;
   const handle = state.phase === "hidden" ? null : state.target.handle;
   const phase = state.phase;
@@ -93,33 +118,13 @@ export function TopologyLens({ iframeRef, activeCompositionPath }: TopologyLensP
   const pendingUnmountDismissRef = useRef<number | null>(null);
   ownedCallIdRef.current = callId;
 
-  useLayoutEffect(() => {
-    if (!callId || !handle) {
-      setMeasured(null);
-      return;
-    }
-    const overlay = overlayRef.current;
-    const iframe = iframeRef.current;
-    if (!overlay || !iframe) {
-      setMeasured(null);
-      return;
-    }
-    const geometry = measureTopologyLensGeometry({
-      overlay,
-      iframe,
-      activeCompositionPath,
-      handle,
-    });
-    setMeasured(geometry ? { callId, geometry } : null);
-  }, [activeCompositionPath, callId, handle, iframeRef, phase]);
-
+  const livePreviewIframe = useLivePreviewIframe();
   useEffect(() => {
     const iframe = iframeRef.current;
     if (!iframe || !callId) return;
     const dismiss = () => studioEditLifecycle.dismiss(callId);
-    iframe.addEventListener("load", dismiss);
-    return () => iframe.removeEventListener("load", dismiss);
-  }, [callId, iframeRef]);
+    return onPreviewContentReplaced(iframe, dismiss);
+  }, [callId, iframeRef, livePreviewIframe]);
 
   useEffect(() => {
     if (pendingUnmountDismissRef.current !== null) {
@@ -136,14 +141,21 @@ export function TopologyLens({ iframeRef, activeCompositionPath }: TopologyLensP
     };
   }, []);
 
-  const geometry = measured?.callId === callId ? measured.geometry : null;
+  const geometry = useLensGeometry(
+    overlayRef,
+    iframeRef,
+    activeCompositionPath,
+    callId,
+    handle,
+    phase,
+  );
   const visible = state.phase !== "hidden" && geometry;
   return (
     <div
       ref={overlayRef}
       aria-hidden="true"
       data-topology-lens={visible ? state.phase : "hidden"}
-      className="pointer-events-none absolute inset-0 z-[58] overflow-hidden"
+      className="pointer-events-none absolute inset-0 z-58 overflow-hidden"
     >
       {visible && (
         <>
@@ -171,7 +183,7 @@ export function TopologyLens({ iframeRef, activeCompositionPath }: TopologyLensP
                   key={index}
                   data-topology-contour="true"
                   data-topology-node={label}
-                  className="hf-topology-contour pointer-events-none absolute z-[1] rounded"
+                  className="hf-topology-contour pointer-events-none absolute z-1 rounded-sm"
                   style={{
                     ...rectStyle(rect),
                     animationDelay: `${Math.min(index, 5) * 28}ms`,
@@ -181,7 +193,7 @@ export function TopologyLens({ iframeRef, activeCompositionPath }: TopologyLensP
               {!reducedMotion && (
                 <div
                   data-topology-scan="true"
-                  className="pointer-events-none absolute z-[2] overflow-hidden rounded"
+                  className="pointer-events-none absolute z-2 overflow-hidden rounded-sm"
                   style={rectStyle(geometry.field.rect)}
                 >
                   <div className="hf-topology-scan absolute inset-y-0 left-0 w-1/4" />
@@ -196,7 +208,7 @@ export function TopologyLens({ iframeRef, activeCompositionPath }: TopologyLensP
             data-topology-terminal={
               state.phase === "localizing" ? (state.terminal ?? undefined) : undefined
             }
-            className="hf-topology-target pointer-events-none absolute z-[3] rounded-md"
+            className="hf-topology-target pointer-events-none absolute z-3 rounded-md"
             style={rectStyle(geometry.target.rect)}
           />
         </>

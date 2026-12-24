@@ -1,18 +1,60 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
+import { inCapturedStudioEdit } from "../utils/studioPendingEdits";
+import {
+  failedTimelineSave,
+  projectForTimelineSave,
+  type TimelineEditOutcome,
+} from "./timelineEditPermission";
 import { HF_AUDIO_FX_ATTR } from "@hyperframes/core/audio-fx";
 import { HF_AUDIO_AUTOMATION_ATTR } from "@hyperframes/core/audio-automation";
 import { usePlayerStore } from "../player";
 import type { TimelineElementPatch } from "../player/store/timelineElement";
 import { invalidateGroupInfoCache } from "../player/lib/timelineGroupInfo";
 import {
+  readPreviewDocumentCopy,
+  previewFrameOpaque,
+  previewRequest,
+} from "../player/lib/previewChannel";
+import {
   buildPatchTarget,
   persistElementAttribute,
+  readSavedAttribute,
   type RecordEditInput,
 } from "./timelineEditingHelpers";
+import { useLiveLanes, type LiveLaneRestore, type LiveLaneSource } from "./liveLanes";
 import type {
   MutableRef,
   UseTimelineElementVisibilityEditingInput,
 } from "./timelineTrackVisibility";
+
+type SealedLane = { busy: boolean; next: { value: string | null } | null };
+const sealedLanes = new WeakMap<HTMLIFrameElement, Map<string, SealedLane>>();
+
+/** A drag writes per frame: one write in flight per group attribute, and only the newest waits. */
+function writeSealedGroupAttribute(
+  iframe: HTMLIFrameElement,
+  groupId: string,
+  attr: string,
+  value: string | null,
+): void {
+  const lanes = sealedLanes.get(iframe) ?? new Map<string, SealedLane>();
+  sealedLanes.set(iframe, lanes);
+  const key = audioGroupAttributeLiveKey(groupId, attr);
+  const lane = lanes.get(key) ?? { busy: false, next: null };
+  lanes.set(key, lane);
+  lane.next = { value };
+  const pump = () => {
+    if (lane.busy || !lane.next) return;
+    const params = { id: groupId, attr, value: lane.next.value };
+    lane.next = null;
+    lane.busy = true;
+    void previewRequest(iframe, "set-audio-group-attribute", params).finally(() => {
+      lane.busy = false;
+      pump();
+    });
+  };
+  pump();
+}
 
 /** Direct DOM write on the group element for the gesture in progress — no
  *  file write, no history entry (mirrors FxParamRow's live/commit split). */
@@ -22,11 +64,19 @@ function patchLiveGroupAttribute(
   attr: string,
   value: string | null,
 ): void {
+  if (iframe && previewFrameOpaque(iframe)) {
+    writeSealedGroupAttribute(iframe, groupId, attr, value);
+    return;
+  }
   const target = iframe?.contentDocument?.getElementById(groupId);
   if (!target) return;
   if (value === null) target.removeAttribute(attr);
   else target.setAttribute(attr, value);
   invalidateGroupInfoCache(iframe?.contentDocument);
+}
+
+function audioGroupAttributeLiveKey(groupId: string, attr: string): string {
+  return `${groupId}\0${attr}`;
 }
 
 /**
@@ -68,7 +118,7 @@ const GROUP_ATTR_TO_MIRROR: Record<
  *
  * Invalidating the parse cache is necessary but not sufficient — it only
  * ensures the NEXT parse is honest, and a live attribute patch does not cause
- * one. Same reason `commitDataAttribute` carries `syncStoredAutomationFromPreview`.
+ * one. Same reason `commitDataAttribute` carries `syncStoredAutomationFromFrame`.
  */
 function syncStoredGroupAttribute(groupId: string, attr: string, value: string | null): void {
   const toPatch = GROUP_ATTR_TO_MIRROR[attr];
@@ -125,8 +175,7 @@ export function resolveGroupSourceFile(groupEl: Element | null): string | undefi
   while (node) {
     const owner: Element | null = node.closest("[data-composition-id]");
     if (!owner) return undefined;
-    const file =
-      owner.getAttribute("data-composition-file") ?? owner.getAttribute("data-composition-src");
+    const file = owner.getAttribute("data-composition-file");
     if (file) return file;
     node = owner.parentElement;
   }
@@ -135,15 +184,13 @@ export function resolveGroupSourceFile(groupEl: Element | null): string | undefi
 
 interface SetAudioGroupAttributeInput {
   projectId: string;
-  activeCompPath: string | null;
-  groupId: string;
-  attr: string;
+  source: LiveLaneSource;
   value: string | null;
   label: string;
-  previewIframe: HTMLIFrameElement | null;
+  patchLive: (value: string | null) => void;
+  onFileRead: (value: string | null) => void;
   writeProjectFile: (path: string, content: string) => Promise<void>;
   recordEdit: (input: RecordEditInput) => Promise<void>;
-  domEditSaveTimestampRef: MutableRef<number>;
   pendingTimelineEditPathRef: MutableRef<Set<string>>;
 }
 
@@ -153,19 +200,40 @@ interface SetAudioGroupAttributeInput {
  * `createAudioGroupAndAssignMembers`'s save shape but for a single element
  * and attribute rather than a member-assignment sweep.
  */
+function groupSaveTarget(groupEl: Element | null, groupId: string, activeCompPath: string | null) {
+  return {
+    targetPath: resolveGroupSourceFile(groupEl) || activeCompPath || "index.html",
+    patchTarget: buildPatchTarget({ domId: groupId }),
+  };
+}
+
+const sealedGroupCopy = (iframe: HTMLIFrameElement, groupId: string) =>
+  readPreviewDocumentCopy(iframe, (doc) => doc?.getElementById(groupId) ?? null);
+
+const liveGroupElement = (previewIframe: HTMLIFrameElement | null, groupId: string) =>
+  previewIframe?.contentDocument?.getElementById(groupId) ?? null;
+
+function groupLiveSource(
+  groupEl: Element | null,
+  groupId: string,
+  activeCompPath: string | null,
+  attr: string,
+): LiveLaneSource {
+  const { targetPath, patchTarget } = groupSaveTarget(groupEl, groupId, activeCompPath);
+  return { path: targetPath, target: patchTarget, attr };
+}
+
 async function setAudioGroupAttribute({
   projectId,
-  activeCompPath,
-  groupId,
-  attr,
+  source,
   value,
   label,
-  previewIframe,
+  patchLive,
+  onFileRead,
   writeProjectFile,
   recordEdit,
-  domEditSaveTimestampRef,
   pendingTimelineEditPathRef,
-}: SetAudioGroupAttributeInput): Promise<string[]> {
+}: SetAudioGroupAttributeInput): Promise<string[] | null> {
   // The file that actually CONTAINS the group element, not just the active
   // composition. A hand-authored sub-composition can declare both the members
   // and their `<hf-audio-group>`, and until sub-comp children inherited
@@ -174,10 +242,8 @@ async function setAudioGroupAttribute({
   // means `readTagSnippetByTarget` finds nothing and every mute, fader move and
   // FX preset throws "Unable to patch element in index.html". Every sibling
   // timeline writer already routes `element.sourceFile || activeCompPath`.
-  const groupEl = previewIframe?.contentDocument?.getElementById(groupId) ?? null;
-  const targetPath = resolveGroupSourceFile(groupEl) || activeCompPath || "index.html";
-  const patchTarget = buildPatchTarget({ domId: groupId });
-  if (!patchTarget) return [];
+  const { path: targetPath, target: patchTarget, attr } = source;
+  if (!patchTarget) return null;
 
   return persistElementAttribute({
     projectId,
@@ -188,9 +254,9 @@ async function setAudioGroupAttribute({
     label,
     writeProjectFile,
     recordEdit,
-    domEditSaveTimestampRef,
     pendingTimelineEditPathRef,
-    patchLive: (v) => patchLiveGroupAttribute(previewIframe, groupId, attr, v),
+    patchLive,
+    onFileRead,
   });
 }
 
@@ -207,74 +273,158 @@ export function useSetAudioGroupAttribute({
   showToast,
   writeProjectFile,
   recordEdit,
-  domEditSaveTimestampRef,
   previewIframeRef,
   pendingTimelineEditPathRef,
   isRecordingRef,
 }: UseTimelineElementVisibilityEditingInput): {
   setLive: (groupId: string, attr: string, value: string | null) => void;
-  setQuiet: (groupId: string, attr: string, value: string | null, label: string) => Promise<void>;
+  setQuiet: (
+    groupId: string,
+    attr: string,
+    value: string | null,
+    label: string,
+  ) => Promise<TimelineEditOutcome>;
+  revertLive: (groupId: string, attr: string) => void;
+  restoreLive: (restore: LiveLaneRestore) => void;
 } {
+  const liveLanes = useLiveLanes(projectIdRef, activeCompPath);
+  // A sealed preview's gesture reads the group once, off a copy of the frame, before its first write.
+  const [sealedReads] = useState(() => new Map<string, Promise<Element | null>>());
+  const openSealedLane = useCallback(
+    (iframe: HTMLIFrameElement, groupId: string, attr: string) => {
+      const key = audioGroupAttributeLiveKey(groupId, attr);
+      const open = sealedReads.get(key);
+      if (open) return open;
+      const read = sealedGroupCopy(iframe, groupId);
+      sealedReads.set(key, read);
+      void read.then((groupEl) => {
+        if (sealedReads.get(key) !== read) return;
+        liveLanes.preview(
+          key,
+          () => groupEl?.getAttribute(attr) ?? null,
+          groupLiveSource(groupEl, groupId, activeCompPath, attr),
+        );
+      });
+      return read;
+    },
+    [sealedReads, liveLanes, activeCompPath],
+  );
+  const sealedGroupElement = useCallback(
+    async (iframe: HTMLIFrameElement, groupId: string, attr: string) => {
+      const key = audioGroupAttributeLiveKey(groupId, attr);
+      const read = sealedReads.get(key) ?? sealedGroupCopy(iframe, groupId);
+      const groupEl = await read;
+      if (sealedReads.get(key) === read) sealedReads.delete(key);
+      return groupEl;
+    },
+    [sealedReads],
+  );
   const setLive = useCallback(
     (groupId: string, attr: string, value: string | null) => {
-      patchLiveGroupAttribute(previewIframeRef.current, groupId, attr, value);
+      const key = audioGroupAttributeLiveKey(groupId, attr);
+      const iframe = previewIframeRef.current;
+      if (iframe && previewFrameOpaque(iframe)) {
+        const read = openSealedLane(iframe, groupId, attr);
+        void read.then(() => {
+          if (sealedReads.get(key) === read) patchLiveGroupAttribute(iframe, groupId, attr, value);
+        });
+      } else {
+        const target = liveGroupElement(iframe, groupId);
+        liveLanes.preview(
+          key,
+          () => target?.getAttribute(attr) ?? null,
+          groupLiveSource(target, groupId, activeCompPath, attr),
+        );
+        patchLiveGroupAttribute(iframe, groupId, attr, value);
+      }
       // Live too, not just on commit: a fader drag is `setLive` per frame and
       // `setQuiet` once on release, so without this the strip's own readout
       // fights the drag.
       syncStoredGroupAttribute(groupId, attr, value);
     },
+    [liveLanes, previewIframeRef, activeCompPath, openSealedLane, sealedReads],
+  );
+  const laneApply = useCallback(
+    (groupId: string, attr: string) => ({
+      preview: (value: string | null) =>
+        patchLiveGroupAttribute(previewIframeRef.current, groupId, attr, value),
+      store: (value: string | null) => syncStoredGroupAttribute(groupId, attr, value),
+    }),
     [previewIframeRef],
   );
+  const claimLive = useCallback(
+    (groupId: string, attr: string, source: LiveLaneSource) =>
+      liveLanes.claim(audioGroupAttributeLiveKey(groupId, attr), laneApply(groupId, attr), source),
+    [liveLanes, laneApply],
+  );
+  const revertLive = useCallback(
+    (groupId: string, attr: string) => {
+      const key = audioGroupAttributeLiveKey(groupId, attr);
+      sealedReads.delete(key);
+      liveLanes.revert(key, laneApply(groupId, attr));
+    },
+    [liveLanes, laneApply, sealedReads],
+  );
   const setQuiet = useCallback(
-    async (groupId: string, attr: string, value: string | null, label: string) => {
-      if (isRecordingRef?.current) {
-        showToast("Cannot edit timeline while recording", "error");
-        return;
-      }
-      const pid = projectIdRef.current;
-      if (!pid) return;
+    async (
+      groupId: string,
+      attr: string,
+      value: string | null,
+      label: string,
+    ): Promise<TimelineEditOutcome> => {
+      const setAttribute = inCapturedStudioEdit(setAudioGroupAttribute);
+      const project = projectIdRef.current;
+      const pid = projectForTimelineSave(isRecordingRef?.current, project, showToast);
+      // Settles on what the file holds, so overlapping saves that fail cannot leave
+      // the preview or the store on a value that never landed.
+      const iframe = previewIframeRef.current;
+      const groupEl =
+        iframe && previewFrameOpaque(iframe)
+          ? await sealedGroupElement(iframe, groupId, attr)
+          : liveGroupElement(iframe, groupId);
+      const source = groupLiveSource(groupEl, groupId, activeCompPath, attr);
+      const live = claimLive(groupId, attr, source);
+      const unsaved = async (outcome: TimelineEditOutcome): Promise<TimelineEditOutcome> => {
+        live.settle(
+          await readSavedAttribute(project, source.path, source.target, attr, writeProjectFile),
+        );
+        return outcome;
+      };
+      if (typeof pid !== "string") return unsaved(pid);
       try {
-        await setAudioGroupAttribute({
+        const written = await setAttribute({
           projectId: pid,
-          activeCompPath,
-          groupId,
-          attr,
+          source,
           value,
           label,
-          previewIframe: previewIframeRef.current,
+          patchLive: live.preview,
+          onFileRead: live.read,
           writeProjectFile,
           recordEdit,
-          domEditSaveTimestampRef,
           pendingTimelineEditPathRef,
         });
-        syncStoredGroupAttribute(groupId, attr, value);
+        if (!written)
+          return unsaved(failedTimelineSave("This group has no id to save it by", showToast));
+        live.settle(value);
+        return { status: "saved" };
       } catch (error) {
-        // `persistElementAttribute` leaves the live DOM at the previous value
-        // however it failed — it unwinds a failed save, and an unresolvable
-        // target now throws before patching at all. But `setLive` mirrored the
-        // in-progress value into the store on every drag frame — so without
-        // this the fader reads 0.4 while
-        // the preview and the file are both back at 1.0, and nothing re-parses
-        // to correct it (a live patch causing no parse is this mirror's whole
-        // premise). Re-mirror from the DOM, which is now authoritative again.
-        const live = previewIframeRef.current?.contentDocument?.getElementById(groupId);
-        syncStoredGroupAttribute(groupId, attr, live?.getAttribute(attr) ?? null);
         console.error("[Timeline] Failed to set group attribute", error);
         const message = error instanceof Error ? error.message : "Failed to update group";
-        showToast(message);
+        return unsaved(failedTimelineSave(message, showToast));
       }
     },
     [
+      claimLive,
+      sealedGroupElement,
       activeCompPath,
       previewIframeRef,
       writeProjectFile,
       recordEdit,
-      domEditSaveTimestampRef,
       pendingTimelineEditPathRef,
       isRecordingRef,
       showToast,
       projectIdRef,
     ],
   );
-  return { setLive, setQuiet };
+  return { setLive, setQuiet, revertLive, restoreLive: liveLanes.restore };
 }

@@ -25,18 +25,11 @@
  */
 
 import { emitAnalyticsEvent } from "./analytics";
+import { isStylableElement, type StylableElement } from "./domRealm";
 
 export const EDIT_BASE_X_ATTR = "data-hf-edit-base-x";
 export const EDIT_BASE_Y_ATTR = "data-hf-edit-base-y";
 export const EDIT_ORIGINAL_TRANSLATE_ATTR = "data-hf-edit-original-translate";
-
-/**
- * Elements a position edit can apply to: HTML elements AND SVG graphics (authored `<text>` labels,
- * shapes, groups). Both expose `.style` and honor the CSS `translate` longhand in modern Chrome, so
- * the same delta→translate compose logic works for either. (SVG was previously excluded by an
- * `instanceof HTMLElement`-only guard, which silently dropped every move on an SVG element.)
- */
-type StylableElement = HTMLElement | SVGElement;
 
 const num = (value: string | null): number => {
   const n = parseFloat(value ?? "");
@@ -44,7 +37,7 @@ const num = (value: string | null): number => {
 };
 
 /** Split "10px 20px" / "calc(1px + 2px) 3px" on top-level whitespace only. */
-const splitTopLevelWhitespace = (value: string): string[] => {
+export const splitTopLevelWhitespace = (value: string): string[] => {
   const parts: string[] = [];
   let depth = 0;
   let current = "";
@@ -85,8 +78,8 @@ export const composeTranslate = (original: string, x: string, y: string): string
  * the edit translate is written. GSAP folds a CSS `translate` it sees at an
  * element's first parse into its cached transform (losing it per-axis on
  * absolute tweens); once the cache exists, later tweens and positioned set()s
- * reuse it and never read the translate again. gsap.getProperty parses
- * without mutating the element. Best-effort — absent or failing GSAP is fine.
+ * reuse it and never read the translate again. The parse also writes the
+ * folded transform onto the element. Best-effort — absent or failing GSAP is fine.
  */
 const primeGsapTransformCache = (el: StylableElement): void => {
   try {
@@ -121,6 +114,11 @@ export const readCurrentTranslate = (el: StylableElement): string => {
  * the non-forced path skips instead (degrading to the documented fold-loss).
  */
 const lastAppliedTranslate = new WeakMap<StylableElement, string>();
+
+/** For an element whose inline style was reset: its next application runs as the first did. */
+export function forgetPositionEdit(el: StylableElement): void {
+  lastAppliedTranslate.delete(el);
+}
 
 /**
  * Apply one element's position edit. Idempotent — the pre-edit translate is
@@ -176,30 +174,17 @@ export function applyPositionEditToElement(el: StylableElement, opts?: { force?:
  * longer matches and the non-forced path would silently skip the redo.
  */
 export function applyPositionEdits(doc: Document, opts?: { force?: boolean }): number {
-  // Not `instanceof HTMLElement`: `doc` is frequently an iframe's document (the
-  // SDK's edit preview, a host embedding a composition), and its elements are
-  // HTMLElement instances of THAT frame's realm — never this module's. A
-  // module-scope `instanceof HTMLElement` check silently no-ops on every element
-  // cross-realm. Use the document's own realm's constructor; duck-type on
-  // `.style` when defaultView is unavailable (a detached/synthetic document).
-  const RealmHTMLElement = doc.defaultView?.HTMLElement;
-  const RealmSVGElement = doc.defaultView?.SVGElement;
-  // Stylable = HTML OR SVG element (SVG `<text>`/shapes are positioned via the same CSS `translate`
-  // longhand). The old HTML-only check silently dropped every SVG move. Cross-realm safe (uses the
-  // document's own realm constructors — see the note above); duck-type on `.style` when defaultView
-  // is unavailable.
-  const isStylable = (el: Element): el is StylableElement =>
-    RealmHTMLElement || RealmSVGElement
-      ? (RealmHTMLElement !== undefined && el instanceof RealmHTMLElement) ||
-        (RealmSVGElement !== undefined && el instanceof RealmSVGElement)
-      : typeof (el as HTMLElement).style?.setProperty === "function";
-
+  // `isStylableElement` covers HTML **and** SVG (SVG `<text>`/shapes are positioned via the same
+  // CSS `translate` longhand; an HTML-only check silently dropped every SVG move), and it is
+  // realm-independent, which this needs to be twice over: `doc` is frequently an iframe's document
+  // (the SDK's edit preview, a host embedding a composition), AND its elements are not necessarily
+  // from that iframe's realm either — see domRealm.ts.
   const orphaned = doc.querySelectorAll(
     `[${EDIT_ORIGINAL_TRANSLATE_ATTR}]:not([${EDIT_BASE_X_ATTR}]):not([${EDIT_BASE_Y_ATTR}])`,
   );
   for (let i = 0; i < orphaned.length; i++) {
     const el = orphaned[i];
-    if (el === undefined || !isStylable(el)) continue;
+    if (el === undefined || !isStylableElement(el)) continue;
     const original = el.getAttribute(EDIT_ORIGINAL_TRANSLATE_ATTR) ?? "";
     if (original === "") {
       el.style.removeProperty("translate");
@@ -214,7 +199,7 @@ export function applyPositionEdits(doc: Document, opts?: { force?: boolean }): n
   let applied = 0;
   for (let i = 0; i < marked.length; i++) {
     const el = marked[i];
-    if (el === undefined || !isStylable(el)) continue;
+    if (el === undefined || !isStylableElement(el)) continue;
     applyPositionEditToElement(el, opts);
     applied += 1;
   }

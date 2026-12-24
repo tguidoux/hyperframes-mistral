@@ -10,8 +10,12 @@ import {
   resolveAllTrackGaps,
   resolveCloseGapShifts,
   resolveTrackGapAt,
+  round3,
+  TRACK_GAP_EPSILON_S,
   type TrackGapShift,
 } from "./timelineGaps";
+import { isMainTrackElement } from "./timelineZones";
+import { sharesLinkGroup } from "./audioClipLink";
 
 /**
  * Commit layer for the track-gap context menu ("Close gap" / "Close all gaps").
@@ -35,16 +39,29 @@ const keyOf = (e: TimelineElement) => e.key ?? e.id;
 // timelineClipDragCommit.ts.
 let gapCloseGestureSeq = 0;
 
-/** True when every clip named in `shifts` may be time-moved. */
+/** Resolve each shift to its named element, dropping any shift whose key
+ *  matches nothing — the type stays honest without a non-null assertion. */
+export function resolveShiftedElements(
+  elements: readonly TimelineElement[],
+  shifts: readonly TrackGapShift[],
+): Array<{ element: TimelineElement; start: number }> {
+  const byKey = new Map(elements.map((e) => [keyOf(e), e]));
+  return shifts.flatMap((s) => {
+    const element = byKey.get(s.key);
+    return element ? [{ element, start: s.newStart }] : [];
+  });
+}
+
+/** True when every shift names a real clip that may be time-moved. */
 export function canShiftTrackGapClips(
   laneElements: readonly TimelineElement[],
   shifts: readonly TrackGapShift[],
 ): boolean {
-  const byKey = new Map(laneElements.map((e) => [keyOf(e), e]));
-  return shifts.every((s) => {
-    const element = byKey.get(s.key);
-    return element != null && getTimelineEditCapabilities(element).canMove;
-  });
+  const resolved = resolveShiftedElements(laneElements, shifts);
+  return (
+    resolved.length === shifts.length &&
+    resolved.every((r) => getTimelineEditCapabilities(r.element).canMove)
+  );
 }
 
 function buildShiftEdits(
@@ -52,11 +69,10 @@ function buildShiftEdits(
   shifts: readonly TrackGapShift[],
 ): TimelineMoveEdit[] | null {
   if (shifts.length === 0 || !canShiftTrackGapClips(laneElements, shifts)) return null;
-  const byKey = new Map(laneElements.map((e) => [keyOf(e), e]));
-  return shifts.map((s) => {
-    const element = byKey.get(s.key)!;
-    return { element, updates: { start: s.newStart, track: element.track } };
-  });
+  return resolveShiftedElements(laneElements, shifts).map(({ element, start }) => ({
+    element,
+    updates: { start, track: element.track },
+  }));
 }
 
 function commitShifts(
@@ -100,4 +116,70 @@ export function commitCloseAllTrackGaps(
     resolveAllTrackGaps(laneElements, undefined, laneGapFloor(laneElements)),
     deps,
   );
+}
+
+/** What a ripple-edit delete must additionally shift on the main track. Pure
+ *  — no IO; the caller persists the shifts itself. Null means nothing to
+ *  ripple: off, nothing deleted was on the main track, already gapless, or a
+ *  shifting clip is locked (same whole-action refusal as the gap-close menu). */
+export function resolveMainTrackDeleteRippleShifts(
+  survivingElements: readonly TimelineElement[],
+  deletedElements: readonly TimelineElement[],
+  rippleEnabled: boolean,
+): TrackGapShift[] | null {
+  const deletedMainTrack = deletedElements.filter(isMainTrackElement);
+  if (!rippleEnabled || deletedMainTrack.length === 0) return null;
+  const survivors = survivingElements.filter(isMainTrackElement);
+  // Shift each survivor left by the duration of the deleted clips before it —
+  // the removed span itself, not a gap re-resolved on the survivors, which
+  // can't tell an untouched adjacent gap from the one just opened.
+  const shifts: TrackGapShift[] = [];
+  for (const survivor of survivors) {
+    const width = deletedMainTrack
+      .filter((d) => d.start < survivor.start)
+      .reduce((sum, d) => sum + d.duration, 0);
+    if (width <= 0) continue;
+    const newStart = round3(Math.max(laneGapFloor(survivors), survivor.start - width));
+    if (Math.abs(newStart - survivor.start) > TRACK_GAP_EPSILON_S) {
+      shifts.push({ key: keyOf(survivor), newStart });
+    }
+  }
+  if (shifts.length === 0 || !canShiftTrackGapClips(survivors, shifts)) return null;
+  return shifts;
+}
+
+/** What a ripple-edit trim must shift: the head or tail each trim cut off a
+ *  main-track clip ripples out like a deleted span, and a linked partner
+ *  trimmed with it follows its clip. Null means nothing to ripple. */
+export function resolveMainTrackTrimRipple(
+  elements: readonly TimelineElement[],
+  trims: ReadonlyArray<{ element: TimelineElement; start: number; duration: number }>,
+  rippleEnabled: boolean,
+): Array<{ element: TimelineElement; start: number }> | null {
+  const trimByKey = new Map(trims.map((t) => [keyOf(t.element), t]));
+  const trimmed = elements.map((e) => {
+    const t = trimByKey.get(keyOf(e));
+    return t ? { ...e, start: t.start, duration: t.duration } : e;
+  });
+  const cutSpans = trims.flatMap(({ element, start, duration }) => {
+    const head = start - element.start;
+    const tail = element.start + element.duration - (start + duration);
+    const tailSpan = { ...element, start: start + duration, duration: tail };
+    return [
+      ...(head > TRACK_GAP_EPSILON_S ? [{ ...element, duration: head }] : []),
+      ...(tail > TRACK_GAP_EPSILON_S ? [tailSpan] : []),
+    ];
+  });
+  const shifts = resolveMainTrackDeleteRippleShifts(trimmed, cutSpans, rippleEnabled);
+  if (!shifts) return null;
+  const moved = resolveShiftedElements(trimmed, shifts);
+  const partners = trimmed.flatMap((partner) => {
+    if (!trimByKey.has(keyOf(partner)) || isMainTrackElement(partner)) return [];
+    const lead = moved.find(
+      (m) => trimByKey.has(keyOf(m.element)) && sharesLinkGroup(m.element, partner),
+    );
+    if (!lead) return [];
+    return [{ element: partner, start: round3(partner.start + lead.start - lead.element.start) }];
+  });
+  return [...moved, ...partners];
 }

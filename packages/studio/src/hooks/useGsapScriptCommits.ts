@@ -1,32 +1,52 @@
 import { useCallback, useMemo, useRef } from "react";
 import { findUnsafeMutationValues } from "@hyperframes/core/studio-api/finite-mutation";
-import { readProjectFileContent as readSharedProjectFileContent } from "../utils/studioFileHistory";
+import {
+  editContextTarget,
+  readProjectFileContent as readSharedProjectFileContent,
+} from "../utils/studioFileHistory";
 import type { DomEditSelection } from "../components/editor/domEditingTypes";
 import { usePlayerStore } from "../player/store/playerStore";
-import { applySoftReload, extractGsapScriptText } from "../utils/gsapSoftReload";
+import {
+  applySoftReload,
+  extractGsapScriptText,
+  readNestedFiles,
+  settleNestedReads,
+} from "../utils/gsapSoftReload";
 import type { SoftReloadResult } from "../utils/gsapSoftReload";
 import { trackStudioEvent } from "../utils/studioTelemetry";
+import { trackKeyframeCommit } from "../utils/keyframeUsage";
 import { serializeStudioFileMutation } from "../utils/studioFileMutationCoordinator";
+import { trackedStudioEdit, openStudioEdit } from "../utils/studioPendingEdits";
 import {
   getStudioSaveErrorMessage,
   isStudioSaveErrorAlreadyToasted,
   markStudioSaveErrorAlreadyToasted,
 } from "../utils/studioSaveDiagnostics";
 import type { CutoverDeps } from "../utils/sdkCutover";
-import { updateKeyframeCacheFromParsed } from "./gsapKeyframeCacheHelpers";
+import { cacheCommittedKeyframes } from "./gsapKeyframeCacheHelpers";
 import { patchRuntimeTweenInPlace } from "./gsapRuntimePatch";
+import { lastTweenPatch } from "@hyperframes/core/runtime/patch-tween";
+import { previewFrameOpaque } from "../player/lib/previewChannel";
+import { patchSealedPreview } from "./sealedTweenPatch";
+import {
+  newestPreviewWrite,
+  takePreviewTicket,
+  ticketNeedsRecovery,
+  type PreviewWrite,
+} from "../utils/sealedPreviewLedger";
 import { createKeyedSerializer } from "./serializeByKey";
 import {
   GsapMutationHttpError,
   formatGsapMutationRejectionToast,
   readJsonResponseBody,
 } from "./gsapScriptCommitHelpers";
-import type {
-  CommitMutation,
-  CommitMutationCall,
-  CommitMutationOptions,
-  GsapScriptCommitsParams,
-  MutationResult,
+import {
+  gsapWriteFile,
+  type CommitMutation,
+  type CommitMutationCall,
+  type CommitMutationOptions,
+  type GsapScriptCommitsParams,
+  type MutationResult,
 } from "./gsapScriptCommitTypes";
 import { useGsapAnimationOps } from "./useGsapAnimationOps";
 import { useGsapArcPathOps } from "./useGsapArcPathOps";
@@ -36,44 +56,24 @@ import {
   useGsapSaveFailureTelemetry,
   useSafeGsapCommitMutation,
 } from "./useSafeGsapCommitMutation";
-import { studioWriteHeaders } from "../utils/studioFileVersion";
+import { requestGsapMutation } from "./gsapMutationClient";
+import { studioFileRevision } from "../utils/studioFileVersion";
+import { whileScriptWrites } from "../player/previewReloading";
+import type { StudioEditIds } from "../utils/studioPendingEdits";
 
 async function mutateGsapScript(
   projectId: string,
+  route: "gsap-mutations" | "gsap-mutations-batch",
   sourceFile: string,
-  mutation: Record<string, unknown>,
+  body: unknown,
 ): Promise<MutationResult> {
-  const res = await fetch(
-    `/api/projects/${encodeURIComponent(projectId)}/gsap-mutations/${encodeURIComponent(sourceFile)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...studioWriteHeaders() },
-      body: JSON.stringify(mutation),
-    },
-  );
+  const pending = requestGsapMutation(projectId, route, sourceFile, body);
+  const revision = studioFileRevision();
+  const res = await pending;
   if (!res.ok) throw new GsapMutationHttpError(res.status, await readJsonResponseBody(res));
   const result = (await res.json()) as MutationResult;
   if (!result.ok) throw new Error(`Failed to update GSAP in ${sourceFile}`);
-  return result;
-}
-
-async function mutateGsapScriptBatch(
-  projectId: string,
-  sourceFile: string,
-  mutations: Record<string, unknown>[],
-): Promise<MutationResult> {
-  const res = await fetch(
-    `/api/projects/${encodeURIComponent(projectId)}/gsap-mutations-batch/${encodeURIComponent(sourceFile)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...studioWriteHeaders() },
-      body: JSON.stringify({ mutations }),
-    },
-  );
-  if (!res.ok) throw new GsapMutationHttpError(res.status, await readJsonResponseBody(res));
-  const result = (await res.json()) as MutationResult;
-  if (!result.ok) throw new Error(`Failed to update GSAP in ${sourceFile}`);
-  return result;
+  return { ...result, revision };
 }
 
 type ShowToast = (message: string, tone?: "error" | "info") => void;
@@ -97,7 +97,7 @@ async function runMutationRequest(
 ): Promise<MutationResult | undefined> {
   const unsafeFields = mutations.flatMap((mutation) => findUnsafeMutationValues(mutation));
   if (unsafeFields.length > 0) {
-    showToast?.("Couldn't read element layout — try again at a different playhead time", "error");
+    showToast?.("Couldn't read element layout. Try again at a different playhead time", "error");
     if (options.skipReload) return;
     throw markStudioSaveErrorAlreadyToasted(
       new Error(
@@ -130,9 +130,16 @@ function finishUnchangedMutation(
     !options.skipReload &&
     (instantPatchesFor(options).length > 0 || options.previewFallbackLatch?.pending)
   ) {
-    applyPreviewSync(iframe, result, options, reloadPreview);
+    redrawUnlessPaintedBack(options, () =>
+      applyPreviewSync(iframe, result, options, reloadPreview),
+    );
   }
   return true;
+}
+
+function redrawUnlessPaintedBack(options: CommitMutationOptions, redraw: () => void): void {
+  if (options.pendingEdit) options.pendingEdit.drawUnlessUndone(redraw);
+  else redraw();
 }
 
 function refreshMutationPreview(
@@ -141,9 +148,12 @@ function refreshMutationPreview(
   options: CommitMutationOptions,
   reloadPreview: () => void,
   onCacheInvalidate: () => void,
+  nestedFiles?: Map<string, string> | null,
 ): void {
-  options.beforeReload?.();
-  applyPreviewSync(iframe, result, options, reloadPreview);
+  redrawUnlessPaintedBack(options, () => {
+    options.beforeReload?.();
+    applyPreviewSync(iframe, result, options, reloadPreview, nestedFiles);
+  });
   onCacheInvalidate();
 }
 
@@ -167,6 +177,7 @@ function syncCommittedGsapMutation({
   forceReloadSdkSession,
   reloadPreview,
   onCacheInvalidate,
+  nestedFiles,
 }: {
   iframe: HTMLIFrameElement | null;
   selection: DomEditSelection;
@@ -178,6 +189,7 @@ function syncCommittedGsapMutation({
   forceReloadSdkSession?: () => void;
   reloadPreview: () => void;
   onCacheInvalidate: () => void;
+  nestedFiles?: Map<string, string> | null;
 }): void {
   if (result.after != null) onFileContentChanged?.(targetPath, result.after);
   // Server wrote the file; the in-memory SDK doc is now stale. Resync it so a
@@ -185,17 +197,15 @@ function syncCommittedGsapMutation({
   forceReloadSdkSession?.();
   if (options.skipReload) return;
   if (result.parsed?.animations) {
-    updateKeyframeCacheFromParsed(
+    void cacheCommittedKeyframes(
+      iframe,
       result.parsed.animations,
       targetPath,
       selection.id ?? undefined,
       mutation,
-      // The live preview document is what resolves a class / descendant tween to
-      // the elements it really animates; without it only whole-id selectors do.
-      iframe?.contentDocument,
     );
   }
-  refreshMutationPreview(iframe, result, options, reloadPreview, onCacheInvalidate);
+  refreshMutationPreview(iframe, result, options, reloadPreview, onCacheInvalidate, nestedFiles);
 }
 
 /**
@@ -212,12 +222,13 @@ function syncCommittedGsapMutation({
  * - `"applied"` → success (or deferred to async plugin load; `onAsyncFailure`
  *   covers the CDN-error escalation).
  */
+type ShownFiles = Pick<PreviewWrite, "scriptText"> & Partial<PreviewWrite>;
+
 function softReloadOrEscalate(
   iframe: HTMLIFrameElement | null,
-  scriptText: string,
+  { scriptText, authoredHtml, previousHtml, nestedFiles, timingEdit, version }: ShownFiles,
   reloadPreview: () => void,
   origin: "preview_sync" | "sdk_refresh",
-  authoredHtml?: string,
 ): void {
   // Seek the rebuilt timeline to the studio's own authoritative scrub position,
   // not the iframe's raw `__player.getTime()` — see the comment in
@@ -227,6 +238,10 @@ function softReloadOrEscalate(
     onAsyncFailure: reloadPreview,
     currentTimeOverride: currentTime,
     authoredHtml,
+    previousHtml,
+    nestedFiles,
+    timingEdit,
+    version,
   });
   if (result === "applied") return;
   trackStudioEvent("gsap_soft_reload_outcome", {
@@ -251,29 +266,26 @@ export function applyPreviewSync(
   result: MutationResult,
   options: CommitMutationOptions,
   reloadPreview: () => void,
+  nestedFiles?: Map<string, string> | null,
 ): void {
   const patches = instantPatchesFor(options);
-  let needsFallback = options.previewFallbackLatch?.pending === true;
+  const writtenWithoutPatch = patches.length === 0;
+  let needsFallback = options.previewFallbackLatch?.pending === true || writtenWithoutPatch;
+  const write: ShownFiles = {
+    scriptText: result.scriptText ?? "",
+    authoredHtml: result.after ?? undefined,
+    previousHtml: result.before,
+    nestedFiles,
+    version: result.revision,
+  };
+  const show = (shown: ShownFiles | null) => {
+    if (!options.softReload || !shown?.scriptText) return reloadPreview();
+    softReloadOrEscalate(iframe, shown, reloadPreview, "preview_sync");
+  };
+  const fallback = () => show(write);
   if (patches.length > 0) {
-    const deferSeek = options.deferPreviewSync === true;
-    const missed = patches.find(
-      (patch, index) =>
-        !patchRuntimeTweenInPlace(
-          iframe,
-          patch.selector,
-          patch.change,
-          undefined,
-          deferSeek || index < patches.length - 1,
-        ),
-    );
-    if (missed) {
-      // The instant path couldn't patch in place — record the fallback so we can
-      // track how often the fast path misses before the soft/full reload below.
-      trackStudioEvent("gsap_instant_patch_fallback", { selector: missed.selector });
-      needsFallback = true;
-    }
-    // Patched in place — elements are already correct on screen; no reload needed
-    // unless an earlier deferred batch left one member unpatched.
+    if (!patchInstantly(iframe, patches, options, write, show)) needsFallback = true;
+    // Patched in place: no reload unless an earlier deferred batch left one member unpatched.
     if (!needsFallback) return;
   }
   // Written, but the caller has more writes to make and will render after the last.
@@ -283,23 +295,58 @@ export function applyPreviewSync(
   }
   if (options.deferPreviewSync && !needsFallback) return;
   if (options.previewFallbackLatch) options.previewFallbackLatch.pending = false;
-  if (options.softReload && result.scriptText) {
-    // A soft-reloadable edit escalates to a full iframe remount ONLY on the
-    // PERMANENT "cannot-soft-reload" result (the preview is genuinely stale/
-    // broken). The TRANSIENT "verify-failed" does NOT escalate — the value is
-    // already correct on screen, and a remount re-flashes the WebGL context AND
-    // re-inlines subcomps (reverting their keyframes). The async MotionPath-plugin
-    // load failure escalates separately via `onAsyncFailure`.
-    softReloadOrEscalate(
-      iframe,
-      result.scriptText,
-      reloadPreview,
-      "preview_sync",
-      result.after ?? undefined,
-    );
-  } else {
-    reloadPreview();
-  }
+  // A soft-reloadable edit escalates to a full remount only on "cannot-soft-reload"; "verify-failed" is
+  // transient (the value is already on screen), and a remount re-flashes WebGL and reverts subcomp keyframes.
+  fallback();
+}
+
+/** A sealed preview patches itself; its late refusal re-runs the newest saved script unless a re-run covers it. */
+function patchInstantly(
+  iframe: HTMLIFrameElement | null,
+  patches: NonNullable<CommitMutationOptions["instantPatches"]>,
+  options: CommitMutationOptions,
+  write: ShownFiles,
+  show: (shown: ShownFiles | null) => void,
+): boolean {
+  if (!iframe || !previewFrameOpaque(iframe))
+    return patchReachablePreview(iframe, patches, options.deferPreviewSync === true);
+  const { authoredHtml, previousHtml } = write;
+  const snapshot =
+    authoredHtml !== undefined && previousHtml !== undefined
+      ? { ...write, authoredHtml, previousHtml }
+      : null;
+  const ticket = takePreviewTicket(iframe, {
+    scriptText: write.scriptText,
+    snapshot,
+    attributes: false,
+    timing: false,
+    version: write.version,
+  });
+  patchSealedPreview(ticket, patches, !options.deferPreviewSync, () => {
+    if (ticketNeedsRecovery(ticket)) show(newestPreviewWrite(ticket));
+  });
+  return true;
+}
+
+/** Patches a reachable preview's tweens in place, rendering once; `false` when one could not land. */
+function patchReachablePreview(
+  iframe: HTMLIFrameElement | null,
+  patches: NonNullable<CommitMutationOptions["instantPatches"]>,
+  deferSeek: boolean,
+): boolean {
+  const renderAt = lastTweenPatch(patches);
+  const missed = patches.find(
+    (patch, index) =>
+      !patchRuntimeTweenInPlace(
+        iframe,
+        patch.selector,
+        patch.change,
+        undefined,
+        deferSeek || index !== renderAt,
+      ),
+  );
+  if (missed) trackStudioEvent("gsap_instant_patch_fallback", { selector: missed.selector });
+  return missed === undefined;
 }
 
 function instantPatchesFor(
@@ -311,29 +358,29 @@ function instantPatchesFor(
   ];
 }
 
+type RecordedCommitOptions = CommitMutationOptions & { editIds: StudioEditIds };
+
 // oxfmt-ignore
 // fallow-ignore-next-line complexity
-export function useGsapScriptCommits({ projectIdRef, activeCompPath, previewIframeRef, editHistory, domEditSaveTimestampRef, reloadPreview, onCacheInvalidate, onFileContentChanged, showToast, sdkSession, publishSdkSession, writeProjectFile, forceReloadSdkSession }: GsapScriptCommitsParams) {
+export function useGsapScriptCommits({ projectIdRef, activeCompPath, previewIframeRef, editHistory, reloadPreview, onCacheInvalidate, onFileContentChanged, showToast, sdkSession, publishSdkSession, writeProjectFile, forceReloadSdkSession }: GsapScriptCommitsParams) {
   const activeProjectId = projectIdRef.current;
   const activeCompPathRef = useRef(activeCompPath);
   activeCompPathRef.current = activeCompPath;
-  // Serializer for per-key commits (options.serializeKey). Keyed by
-  // `gsap:${animationId}:meta`, it chains a meta commit onto the prior one for
-  // the same animationId so their POSTs can't interleave. Held in a ref so the
-  // chain survives re-renders.
+  // Chains commits sharing options.serializeKey (e.g. one animation's meta) across re-renders.
   const serializerRef = useRef(createKeyedSerializer());
-  const recordMutationEdit = useCallback(async (targetPath: string, result: MutationResult, options: CommitMutationOptions) => {
+  const recordMutationEdit = useCallback(async (targetPath: string, selection: DomEditSelection, result: MutationResult, options: RecordedCommitOptions) => {
     if (result.before == null || result.after == null) return;
     await editHistory.recordEdit({
       label: options.label,
-      kind: "manual",
       coalesceKey: options.coalesceKey,
       coalesceMs: options.coalesceMs,
+      targets: [editContextTarget(targetPath, selection)],
       files: { [targetPath]: { before: result.before, after: result.after } },
+      editIds: options.editIds,
     });
   }, [editHistory]);
 
-  const finalizeSuccessfulMutation = useCallback(async (projectId: string, compositionPath: string | null, selection: DomEditSelection, mutation: Record<string, unknown>, targetPath: string, result: MutationResult, options: CommitMutationOptions) => {
+  const finalizeSuccessfulMutation = useCallback(async (projectId: string, compositionPath: string | null, selection: DomEditSelection, mutation: Record<string, unknown>, targetPath: string, result: MutationResult, options: RecordedCommitOptions) => {
     if (projectIdRef.current !== projectId) return;
     const previewIsActive = isActiveCommitTarget(
       projectIdRef,
@@ -348,8 +395,14 @@ export function useGsapScriptCommits({ projectIdRef, activeCompPath, previewIfra
       }
       return;
     }
-    if (previewIsActive) domEditSaveTimestampRef.current = Date.now();
-    await recordMutationEdit(targetPath, result, options);
+    await recordMutationEdit(targetPath, selection, result, options);
+    const nestedFiles = await settleNestedReads(
+      result.scriptText
+        ? readNestedFiles(previewIframeRef.current, result.scriptText, (path) =>
+            readSharedProjectFileContent(projectId, path),
+          )
+        : null,
+    );
     // The durable mutation belongs to the project captured when it was queued.
     // A later project must never receive its file state or preview refresh.
     if (!isActiveCommitTarget(projectIdRef, activeCompPathRef, projectId, compositionPath)) return;
@@ -364,41 +417,42 @@ export function useGsapScriptCommits({ projectIdRef, activeCompPath, previewIfra
       forceReloadSdkSession,
       reloadPreview,
       onCacheInvalidate,
+      nestedFiles,
     });
-  }, [projectIdRef, previewIframeRef, domEditSaveTimestampRef, reloadPreview, onCacheInvalidate, onFileContentChanged, forceReloadSdkSession, recordMutationEdit]);
+  }, [projectIdRef, previewIframeRef, reloadPreview, onCacheInvalidate, onFileContentChanged, forceReloadSdkSession, recordMutationEdit]);
 
-  const runCommit = useCallback(async (pid: string, compositionPath: string | null, targetPath: string, selection: DomEditSelection, mutation: Record<string, unknown>, options: CommitMutationOptions) => {
+  const runCommit = useCallback((pid: string, compositionPath: string | null, targetPath: string, selection: DomEditSelection, mutation: Record<string, unknown>, options: RecordedCommitOptions) => whileScriptWrites(async () => {
     const result = await runMutationRequest([mutation], options, showToast, () =>
-      mutateGsapScript(pid, targetPath, mutation),
+      mutateGsapScript(pid, "gsap-mutations", targetPath, mutation),
     );
     if (!result) return;
+    trackKeyframeCommit([mutation], result, options);
     options.onResult?.(result);
     await finalizeSuccessfulMutation(pid, compositionPath, selection, mutation, targetPath, result, options);
-  }, [showToast, finalizeSuccessfulMutation]);
+  }), [showToast, finalizeSuccessfulMutation]);
 
-  const runBatchCommit = useCallback(async (pid: string, compositionPath: string | null, targetPath: string, calls: CommitMutationCall[], options: CommitMutationOptions) => {
+  const runBatchCommit = useCallback((pid: string, compositionPath: string | null, targetPath: string, calls: CommitMutationCall[], options: RecordedCommitOptions) => whileScriptWrites(async () => {
     const first = calls[0];
     const last = calls.at(-1);
     if (!first || !last) return;
     const mutations = calls.map(({ mutation }) => mutation);
     const result = await runMutationRequest(mutations, options, showToast, () =>
-      mutateGsapScriptBatch(pid, targetPath, mutations),
+      mutateGsapScript(pid, "gsap-mutations-batch", targetPath, { mutations }),
     );
     if (!result) return;
+    trackKeyframeCommit(mutations, result, options, calls.map((call) => call.options));
     options.onResult?.(result);
-    // Each call brings its own fast-path patch; the batch wrote them all, so the
-    // preview sync applies them all rather than just the last call's.
-    const instantPatches = calls
-      .map(({ options: callOptions }) => callOptions.instantPatch)
-      .filter((patch) => patch !== undefined);
+    // The batch wrote every call, so patch in place only when every call brought a patch; one
+    // without (a resize's size write) needs the reload, or the preview keeps the old value.
+    const instantPatches = calls.flatMap(({ options: callOptions }) =>
+      callOptions.instantPatch ? [callOptions.instantPatch] : [],
+    );
     const { instantPatch: _instantPatch, ...batchOptions } = options;
-    await finalizeSuccessfulMutation(pid, compositionPath, last.selection, last.mutation, targetPath, result, instantPatches.length > 0 ? { ...batchOptions, instantPatches } : batchOptions);
-  }, [showToast, finalizeSuccessfulMutation]);
+    const allPatched = instantPatches.length === calls.length;
+    await finalizeSuccessfulMutation(pid, compositionPath, last.selection, last.mutation, targetPath, result, allPatched ? { ...batchOptions, instantPatches } : batchOptions);
+  }), [showToast, finalizeSuccessfulMutation]);
 
-  // Every GSAP-script commit is a read-modify-write of one file. Overlapping
-  // commits to the SAME file (any op type, any animation) interleave server-side,
-  // so every legacy request takes the same project/file lock as SDK writes. An
-  // explicit key adds ordering for related calls but never replaces the file lock.
+  // Each commit rewrites one file under the same file lock as SDK writes; a serializeKey only adds ordering.
   const commitMutation = useMemo<CommitMutation>(() => {
     const serializeFile = <T,>(file: string, task: () => Promise<T>): Promise<T> => {
       if (writeProjectFile) {
@@ -418,20 +472,16 @@ export function useGsapScriptCommits({ projectIdRef, activeCompPath, previewIfra
       }
       return run();
     };
-    const commit: CommitMutation = (selection, mutation, options) => {
+    const commit: CommitMutation = trackedStudioEdit((selection, mutation, options) => {
       if (!activeProjectId) return Promise.resolve();
-      const file = selection.sourceFile || activeCompPath || "index.html";
-      return serializeCommit(file, options.serializeKey, () =>
-        runCommit(activeProjectId, activeCompPath, file, selection, mutation, options),
-      );
-    };
-    commit.batch = (calls, options) => {
+      const file = gsapWriteFile(selection, activeCompPath);
+      return openStudioEdit((editIds) => serializeCommit(file, options.serializeKey, () => runCommit(activeProjectId, activeCompPath, file, selection, mutation, { ...options, editIds })));
+    }) as CommitMutation;
+    commit.batch = trackedStudioEdit((calls: CommitMutationCall[], options: CommitMutationOptions) => {
       if (!activeProjectId) return Promise.resolve();
-      const file = calls[0]?.selection.sourceFile || activeCompPath || "index.html";
-      return serializeCommit(file, options.serializeKey, () =>
-        runBatchCommit(activeProjectId, activeCompPath, file, calls, options),
-      );
-    };
+      const file = calls[0] ? gsapWriteFile(calls[0].selection, activeCompPath) : "index.html";
+      return openStudioEdit((editIds) => serializeCommit(file, options.serializeKey, () => runBatchCommit(activeProjectId, activeCompPath, file, calls, { ...options, editIds })));
+    });
     return commit;
   }, [runCommit, runBatchCommit, activeCompPath, activeProjectId, writeProjectFile]);
   const trackGsapSaveFailure = useGsapSaveFailureTelemetry(activeCompPath);
@@ -469,7 +519,8 @@ export function useGsapScriptCommits({ projectIdRef, activeCompPath, previewIfra
         // plugin-CDN load error genuinely breaks the iframe → full reload. Per U4, a
         // synchronous "verify-failed" (transient empty __timelines) does NOT escalate,
         // but a "cannot-soft-reload" (structural failure) does.
-        softReloadOrEscalate(previewIframeRef.current, script, reloadPreview, "sdk_refresh", after);
+        const shown = { scriptText: script, authoredHtml: after };
+        softReloadOrEscalate(previewIframeRef.current, shown, reloadPreview, "sdk_refresh");
       } else {
         reloadPreview();
       }
@@ -494,7 +545,6 @@ export function useGsapScriptCommits({ projectIdRef, activeCompPath, previewIfra
             editHistory: { recordEdit: editHistory.recordEdit },
             writeProjectFile,
             reloadPreview,
-            domEditSaveTimestampRef,
             refresh: sdkRefresh,
             compositionPath: activeCompPath,
             readProjectFile: readProjectFileContent,
@@ -505,7 +555,6 @@ export function useGsapScriptCommits({ projectIdRef, activeCompPath, previewIfra
       editHistory.recordEdit,
       writeProjectFile,
       reloadPreview,
-      domEditSaveTimestampRef,
       sdkRefresh,
       activeCompPath,
       readProjectFileContent,
@@ -517,6 +566,7 @@ export function useGsapScriptCommits({ projectIdRef, activeCompPath, previewIfra
     sdkSession,
     sdkDeps,
     activeCompPath,
+    commitMutation,
     onFlushError: handleGsapSaveFailure,
   });
   const animationOps = useGsapAnimationOps({
@@ -527,6 +577,7 @@ export function useGsapScriptCommits({ projectIdRef, activeCompPath, previewIfra
     showToast,
     sdkSession,
     sdkDeps,
+    writeProjectFile,
   });
   const keyframeOps = useGsapKeyframeOps({
     activeCompPath,

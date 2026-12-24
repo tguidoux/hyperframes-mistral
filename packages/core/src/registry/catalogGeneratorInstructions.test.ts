@@ -86,6 +86,23 @@ describe("carriedSectionsFrom preserves hand-written sections", () => {
     expect(joined).not.toContain("## Install");
   });
 
+  it("does not carry the generated Texture masks section into the next run", () => {
+    const page = write(
+      "texture-masks.mdx",
+      [
+        "## Texture masks",
+        "",
+        '<div className="hf-texture-preview-panel">',
+        '  <div className="hf-texture-preview-label">Brick</div>',
+        "</div>",
+        "",
+        "{/* hf:generated-footer */}",
+        "",
+      ].join("\n"),
+    );
+    expect(carriedSectionsFrom(page).sections).toEqual([]);
+  });
+
   it("keeps a hand-written section appended below the generated footer", () => {
     const page = write(
       "below-footer.mdx",
@@ -113,5 +130,39 @@ describe("carriedSectionsFrom preserves hand-written sections", () => {
     expect(joined).toContain("A section a human added after the generated tail.");
     // The generator's own Related topics is not carried (it re-emits it).
     expect(joined).not.toContain("## Related topics");
+  });
+});
+
+// docs/custom.css shows the hand-written sections under the preview by what sits between
+// two markers, so each page that has them must bracket them exactly once, before the
+// generated footer, and the parser must never carry a marker forward as prose.
+describe("hand-written sections are bracketed for the preview", () => {
+  const START = "<div data-written-start />";
+  const END = "<div data-written-end />";
+  const catalogDir = join(repoRoot, "docs/catalog");
+  const marked = (["blocks", "components"] as const)
+    .flatMap((sub) =>
+      readdirSync(join(catalogDir, sub))
+        .filter((f) => f.endsWith(".mdx"))
+        .map((f) => ({ sub, file: f, path: join(catalogDir, sub, f) })),
+    )
+    .filter(({ path }) => carriedSectionsFrom(path).sections.length > 0);
+
+  it("finds at least one page with hand-written sections", () => {
+    expect(marked.length).toBeGreaterThan(0);
+  });
+
+  it.each(marked)("$sub/$file brackets its hand-written sections once", ({ path }) => {
+    const lines = readFileSync(path, "utf-8")
+      .split("\n")
+      .map((l) => l.trim());
+    const start = lines.indexOf(START);
+    const end = lines.indexOf(END);
+    const footer = lines.indexOf("{/* hf:generated-footer */}");
+    expect(lines.filter((l) => l === START)).toHaveLength(1);
+    expect(lines.filter((l) => l === END)).toHaveLength(1);
+    expect(start).toBeLessThan(end);
+    expect(end).toBeLessThan(footer);
+    expect(carriedSectionsFrom(path).sections.join("\n")).not.toContain("data-written-");
   });
 });

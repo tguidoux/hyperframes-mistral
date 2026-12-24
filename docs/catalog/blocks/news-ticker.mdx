@@ -1,28 +1,36 @@
 ---
 title: "News Ticker"
 description: "Premium broadcast-style lower-third ticker with live label, headline ribbon, and scrolling news crawl."
+mode: "frame"
 ---
 
+import { CatalogDetail, CatalogSlot } from "/snippets/catalog-detail.jsx";
 import { InstallCommand } from "/snippets/install-command.jsx";
 
-<iframe
-  className="w-full aspect-video rounded-xl border-0 bg-zinc-100 dark:bg-zinc-800"
-  title="news-ticker preview"
-  loading="lazy"
-  srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;overflow:hidden;background:transparent}hyperframes-player{display:block;width:100%;height:100%}</style><script src="https://cdn.jsdelivr.net/npm/@hyperframes/player@latest/dist/hyperframes-player.global.js"><\/script></head><body><script>fetch("/public/catalog/blocks/news-ticker.json").then(function(r){return r.json()}).then(function(d){var p=document.createElement("hyperframes-player");p.setAttribute("srcdoc",d.html);p.setAttribute("controls","");p.setAttribute("autoplay","");p.setAttribute("loop","");p.setAttribute("muted","");p.setAttribute("poster","https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/news-ticker.png");document.body.appendChild(p)});<\/script></body></html>`}
-/>
+<div className="hf-ve-static-head not-prose">
+  <h1>News Ticker</h1>
+  <p>Premium broadcast-style lower-third ticker with live label, headline ribbon, and scrolling news crawl.</p>
+  <div className="mt-4 flex flex-wrap items-center gap-3">
+    <a href="https://hyperframes.studio/agent?send=1&amp;src=docs-block-news-ticker&amp;prompt=Make%20a%20video%20with%20the%20News%20Ticker%20block" className="inline-flex items-center rounded-full bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-500 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200">Use this in Studio, free →</a>
+    <span className="text-sm text-zinc-600 dark:text-zinc-400">Opens Studio with this block in the prompt · no credit card</span>
+  </div>
+</div>
 
-## Install
+<CatalogDetail
+  previewSrc="/public/catalog/blocks/news-ticker.json"
+  compositionId="news-ticker"
+  compositionSrc="compositions/news-ticker.html"
+  title="News Ticker"
+  variables={[]}
+  meta={{"duration":7,"width":1920,"height":1080,"category":"Lower Thirds","badge":"Stable","codeLines":408}}
+  attribution={{"path":"registry/blocks/news-ticker","tags":["lower-third","overlay","news","ticker"]}}
+  hasCode
+  rawUrl="https://raw.githubusercontent.com/heygen-com/hyperframes/main/registry/blocks/news-ticker/news-ticker.html"
+>
 
-<InstallCommand command="npx hyperframes add news-ticker" item="news-ticker" />
+<CatalogSlot slot="code">
 
-That writes one file: `compositions/news-ticker.html`.
-
-## Source
-
-<Accordion title={`news-ticker.html`}>
-
-```html
+```html news-ticker.html
 <!doctype html>
 <html lang="en">
   <head>
@@ -433,15 +441,38 @@ That writes one file: `compositions/news-ticker.html`.
 </html>
 ```
 
-</Accordion>
+</CatalogSlot>
 
-## Usage
+<CatalogSlot slot="install">
 
-After installing, add the block to your host composition:
+<InstallCommand command="npx hyperframes add news-ticker" item="news-ticker" />
 
-```html
-<div data-composition-id="news-ticker" data-composition-src="compositions/news-ticker.html" data-start="0" data-duration="7" data-track-index="1" data-width="1920" data-height="1080"></div>
+That writes one file: `compositions/news-ticker.html`.
+
+</CatalogSlot>
+
+</CatalogDetail>
+
+<div data-static-slot="docs" className="prose prose-gray dark:prose-invert">
+
+## Add it to your video
+
+It runs for 7 seconds at 1920×1080. Paste this into your composition:
+
+```html index.html
+<div
+  data-composition-id="news-ticker"
+  data-composition-src="compositions/news-ticker.html"
+  data-start="0"
+  data-duration="7"
+  data-track-index="1"
+  data-width="1920"
+  data-height="1080"
+></div>
 ```
+
+Move it in time with `data-start`. Put it on a different timeline row with
+`data-track-index`. See [data attributes](/concepts/data-attributes) for the rest.
 
 {/* hf:generated-footer */}
 
@@ -450,5 +481,7 @@ Tagged `lower-third` `overlay` `news` `ticker`.
 ## Related topics
 
 - [Browse the complete Catalog](/catalog)
-- [Add assets and Catalog items in Studio](/studio/assets-and-blocks)
-- [Build a richer composition](/go-further)
+- [Add assets and Catalog items in the browser editor](/studio/assets-and-blocks)
+- [Put blocks together into one video](/concepts/compositions)
+
+</div>

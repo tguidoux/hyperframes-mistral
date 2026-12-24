@@ -7,6 +7,8 @@
  */
 
 import { describe, it, expect } from "vitest";
+import { parseHTML } from "linkedom";
+import type { EditOp } from "../types.js";
 import { parseMutable, getElementStyles, setElementStyles } from "./model.js";
 import { applyOp, validateOp } from "./mutate.js";
 import { applyPatchesToDocument, applyOverrideSet } from "./apply-patches.js";
@@ -259,6 +261,58 @@ describe("setText", () => {
     expect(html).toContain("Old</text></svg>New</div>");
   });
 
+  // A text edit never rewrites code or CSS: on a <script>/<style>, or an element whose lone child is one, it is
+  // declined with no write and no patch, so Studio leaves the edit to the server's element patch.
+  const RAW = { script: "window.raw = 1;", style: ".raw { color: red; }" } as const;
+
+  it.each(["script", "style"] as const)("declines a text edit on a lone <%s> child", (tag) => {
+    const parsed = parseMutable(`<div data-hf-id="hf-target"><${tag}>${RAW[tag]}</${tag}></div>`);
+    const result = applyOp(parsed, { type: "setText", target: "hf-target", value: "New" });
+    expect(serializeDocument(parsed)).toContain(
+      `<div data-hf-id="hf-target"><${tag}>${RAW[tag]}</${tag}></div>`,
+    );
+    expect(result.forward).toEqual([]);
+  });
+
+  it.each(["script", "style"] as const)("declines a text edit aimed at a <%s> itself", (tag) => {
+    const parsed = parseMutable(
+      `<div data-hf-id="hf-wrap"><${tag} data-hf-id="hf-raw">${RAW[tag]}</${tag}></div>`,
+    );
+    const result = applyOp(parsed, { type: "setText", target: "hf-raw", value: "New" });
+    expect(serializeDocument(parsed)).toContain(`>${RAW[tag]}</${tag}>`);
+    expect(result.forward).toEqual([]);
+  });
+
+  it.each([
+    [
+      "script",
+      { type: "setAttribute", target: "hf-raw", name: "src", value: "https://x.test/a.js" },
+    ],
+    ["script", { type: "setStyle", target: "hf-raw", styles: { color: "red" } }],
+    ["style", { type: "setStyle", target: "hf-raw", styles: { color: "red" } }],
+    ["style", { type: "setAttribute", target: "hf-raw", name: "media", value: "print" }],
+    ["style", { type: "moveElement", target: "hf-raw", x: 10, y: 20 }],
+    ["script", { type: "addElement", parent: "hf-raw", index: 0, html: "<p>alert(1)</p>" }],
+  ] as const)("writes nothing into a <%s> through %o", (tag, op) => {
+    const raw = `<${tag} data-hf-id="hf-raw">${RAW[tag]}</${tag}>`;
+    const parsed = parseMutable(`<div data-hf-id="hf-wrap">${raw}</div>`);
+    const result = applyOp(parsed, op as EditOp);
+    expect(serializeDocument(parsed)).toContain(raw);
+    expect(result.forward).toEqual([]);
+  });
+
+  it("a text edit of a lone <textarea> child can't close the textarea", () => {
+    const parsed = parseMutable(`<div data-hf-id="hf-target"><textarea>old</textarea></div>`);
+    applyOp(parsed, {
+      type: "setText",
+      target: "hf-target",
+      value: "</textarea><script>window.pwned=1</script>",
+    });
+    const saved = parseHTML(serializeDocument(parsed)).document;
+    expect(saved.querySelectorAll("script").length).toBe(0);
+    expect(saved.querySelector("textarea")?.textContent).toContain("window.pwned=1");
+  });
+
   it("override-set key maps correctly", () => {
     expect(pathToKey("/elements/hf-title/text")).toBe("hf-title.text");
   });
@@ -323,6 +377,109 @@ describe("setText", () => {
 // ─── setAttribute ─────────────────────────────────────────────────────────────
 
 describe("setAttribute", () => {
+  it("keeps an authored media id", () => {
+    const parsed = parseMutable(
+      '<video data-hf-id="hf-media" id="hero-shot" src="harbor.mp4"></video>',
+    );
+    applyOp(parsed, {
+      type: "setAttribute",
+      target: "hf-media",
+      name: "src",
+      value: "library.mp4",
+    });
+    expect(parsed.document.querySelector("video")?.id).toBe("hero-shot");
+  });
+
+  it("re-mints a generated media id across two replacements and restores it on undo", () => {
+    const parsed = parseMutable(
+      '<video data-hf-id="hf-media" id="harbor_2" src="harbor.mp4"></video><img id="library" src="other.png">',
+    );
+    const before = serializeDocument(parsed);
+    const first = applyOp(parsed, {
+      type: "setAttribute",
+      target: "hf-media",
+      name: "src",
+      value: "library.mp4",
+    });
+    expect(parsed.document.querySelector("video")?.id).toBe("library_2");
+    const second = applyOp(parsed, {
+      type: "setAttribute",
+      target: "hf-media",
+      name: "src",
+      value: "sunset.mp4",
+    });
+    expect(parsed.document.querySelector("video")?.id).toBe("sunset");
+    applyPatchesToDocument(parsed, second.inverse);
+    applyPatchesToDocument(parsed, first.inverse);
+    expect(serializeDocument(parsed)).toBe(before);
+  });
+
+  it.each(["data-timeline-label", "data-label", "aria-label"])(
+    "keeps an explicitly labeled generated id: %s",
+    (name) => {
+      const parsed = parseMutable(
+        `<video data-hf-id="hf-media" id="harbor" src="harbor.mp4" ${name}="Opening Shot"></video>`,
+      );
+      applyOp(parsed, {
+        type: "setAttribute",
+        target: "hf-media",
+        name: "src",
+        value: "library.mp4",
+      });
+      expect(parsed.document.querySelector("video")?.id).toBe("harbor");
+      expect(parsed.document.querySelector("video")?.getAttribute(name)).toBe("Opening Shot");
+    },
+  );
+
+  it("does not treat another clip source as an id reference", () => {
+    const parsed = parseMutable(
+      '<video data-hf-id="hf-media" id="harbor" src="harbor.mp4"></video><video data-hf-id="hf-other" id="harbor_2" src="harbor.mp4"></video>',
+    );
+    applyOp(parsed, {
+      type: "setAttribute",
+      target: "hf-media",
+      name: "src",
+      value: "library.mp4",
+    });
+    expect(parsed.document.querySelector("video")?.id).toBe("library");
+  });
+
+  it("allows replacement with unrelated invalid escapes in authored code", () => {
+    const parsed = parseMutable(
+      String.raw`<video data-hf-id="hf-media" id="harbor" src="harbor.mp4"></video><style>.other { content: "\ffffff" }</style><script>const unrelated = "\u{110000}";</script>`,
+    );
+    applyOp(parsed, {
+      type: "setAttribute",
+      target: "hf-media",
+      name: "src",
+      value: "library.mp4",
+    });
+    expect(parsed.document.querySelector("video")?.id).toBe("library");
+  });
+
+  it.each([
+    '<script>gsap.to("#harbor", {x: 10})</script>',
+    "<style>#harbor {opacity: .5}</style>",
+    '<img src="asset.svg#harbor">',
+    '<img src="asset.svg#%68arbor">',
+    '<img src="#harbor">',
+    String.raw`<style>#\68 arbor {opacity: .5}</style>`,
+    String.raw`<script>document.getElementById("\x68arbor")</script>`,
+    '<div aria-labelledby="harbor"></div>',
+    '<template><div data-start="harbor + 2"></div></template>',
+  ])("keeps a referenced generated id: %s", (reference) => {
+    const parsed = parseMutable(
+      '<video data-hf-id="hf-media" id="harbor" src="harbor.mp4"></video>' + reference,
+    );
+    applyOp(parsed, {
+      type: "setAttribute",
+      target: "hf-media",
+      name: "src",
+      value: "library.mp4",
+    });
+    expect(parsed.document.querySelector("video")?.id).toBe("harbor");
+  });
+
   it("sets a new attribute and emits add patch", () => {
     const parsed = fresh();
     const result = applyOp(parsed, {
@@ -452,6 +609,65 @@ describe("removeElement", () => {
     expect(restored?.parentElement?.getAttribute("data-hf-id")).toBe("hf-sub");
     expect(restored?.getAttribute("style")).toBe("opacity: 0.5");
     expect(restored?.textContent).toBe("sub text");
+  });
+
+  // fails without the fix: removeElement let callers strip a composition's [data-composition-id] root.
+  it("refuses to remove the composition root after the last clip is deleted", () => {
+    const sub = parseMutable(`<!doctype html><html><body>
+      <div data-hf-id="hf-root" data-composition-id="scene-1" data-width="1920" data-height="1080">
+        <div data-hf-id="hf-only" data-start="0" data-duration="4">Only</div>
+      </div>
+    </body></html>`);
+    applyOp(sub, { type: "removeElement", target: "hf-only" });
+    expect(sub.document.querySelector('[data-hf-id="hf-only"]')).toBeNull();
+    expect(sub.document.querySelector('[data-composition-id="scene-1"]')).not.toBeNull();
+
+    for (const target of ["hf-root", "scene-1"]) {
+      const check = validateOp(sub, { type: "removeElement", target });
+      expect(check.ok).toBe(false);
+      if (!check.ok) expect(check.code).toBe("E_INVALID_ARGS");
+      const res = applyOp(sub, { type: "removeElement", target });
+      expect(res.forward).toEqual([]);
+      expect(sub.document.querySelector('[data-composition-id="scene-1"]')).not.toBeNull();
+    }
+  });
+
+  it("refuses to remove the root inside a template carrying data-composition-id", () => {
+    const sub = parseMutable(`<!doctype html><html><body>
+      <template data-composition-id="scene-1">
+        <div data-hf-id="hf-root" data-composition-id="scene-1" data-width="1920" data-height="1080">
+          <div data-hf-id="hf-only" data-start="0" data-duration="4">Only</div>
+        </div>
+      </template>
+    </body></html>`);
+    applyOp(sub, { type: "removeElement", target: "hf-only" });
+    const check = validateOp(sub, { type: "removeElement", target: "hf-root" });
+    expect(check.ok).toBe(false);
+    if (!check.ok) expect(check.code).toBe("E_INVALID_ARGS");
+    const res = applyOp(sub, { type: "removeElement", target: "hf-root" });
+    expect(res.forward).toEqual([]);
+    expect(serializeDocument(sub)).toContain('data-hf-id="hf-root"');
+    expect(serializeDocument(sub)).toContain('data-composition-id="scene-1"');
+  });
+
+  // fails without the fix: SDK deleted the template root under a composition-marked shell.
+  it("refuses to remove a referenced template root under a composition-marked shell", () => {
+    const sub = parseMutable(`<!doctype html><html><body>
+      <div data-hf-id="hf-shell" data-composition-id="shell">
+        <template id="scene-template">
+          <div data-hf-id="hf-root" data-composition-id="scene-1" data-width="1920" data-height="1080">
+            <div data-hf-id="hf-only" data-start="0" data-duration="4">Only</div>
+          </div>
+        </template>
+      </div>
+    </body></html>`);
+    applyOp(sub, { type: "removeElement", target: "hf-only" });
+    const check = validateOp(sub, { type: "removeElement", target: "hf-root" });
+    expect(check.ok).toBe(false);
+    if (!check.ok) expect(check.code).toBe("E_INVALID_ARGS");
+    const res = applyOp(sub, { type: "removeElement", target: "hf-root" });
+    expect(res.forward).toEqual([]);
+    expect(serializeDocument(sub)).toContain('data-hf-id="hf-root"');
   });
 });
 
@@ -808,6 +1024,52 @@ describe("setElementStyles key normalization", () => {
     setElementStyles(el, { color: "blue" });
     expect(getElementStyles(el).content).toBe('"a\\";b"');
     expect(getElementStyles(el).color).toBe("blue");
+  });
+});
+
+describe("setElementStyles unquoted CSS escapes", () => {
+  it.each([
+    [
+      "semicolon",
+      String.raw`--label: alpha\;beta; width: 120px; color: red`,
+      String.raw`alpha\;beta`,
+    ],
+    [
+      "opening parenthesis",
+      String.raw`--label: alpha\(beta; width: 120px; color: red`,
+      String.raw`alpha\(beta`,
+    ],
+    [
+      "double quote",
+      String.raw`--label: alpha\"beta; width: 120px; color: red`,
+      String.raw`alpha\"beta`,
+    ],
+    [
+      "single quote",
+      String.raw`--label: alpha\'beta; width: 120px; color: red`,
+      String.raw`alpha\'beta`,
+    ],
+  ])("preserves an escaped %s and the following declarations", (_name, style, label) => {
+    const parsed = parseMutable('<div data-hf-id="hf-x" data-hf-root></div>');
+    const el = parsed.document.querySelector('[data-hf-id="hf-x"]');
+    if (!el) throw new Error("missing fixture element");
+    el.setAttribute("style", style);
+    expect(getElementStyles(el)).toMatchObject({ "--label": label, width: "120px", color: "red" });
+    setElementStyles(el, { color: "blue" });
+    expect(getElementStyles(el)).toMatchObject({ "--label": label, width: "120px", color: "blue" });
+  });
+
+  it("treats the semicolon after an escaped backslash as a declaration boundary", () => {
+    const parsed = parseMutable('<div data-hf-id="hf-x" data-hf-root></div>');
+    const el = parsed.document.querySelector('[data-hf-id="hf-x"]');
+    if (!el) throw new Error("missing fixture element");
+    el.setAttribute("style", String.raw`--label: alpha\\; width: 120px; color: red`);
+    setElementStyles(el, { color: "blue" });
+    expect(getElementStyles(el)).toMatchObject({
+      "--label": String.raw`alpha\\`,
+      width: "120px",
+      color: "blue",
+    });
   });
 });
 

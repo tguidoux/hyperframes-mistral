@@ -1,7 +1,13 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { unlinkSync, writeFileSync } from "node:fs";
+import { Agent, request } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { POSTHOG_API_KEY } from "./posthogKey.js";
 import { readConfig } from "./config.js";
+import { fetchGoesThroughEnvProxy } from "@hyperframes/core/env-proxy";
+import { hostAnswers } from "../utils/hostAnswers.js";
 
 // This is a public project API key — safe to embed in client-side code.
 // It only allows writing events, not reading data.
@@ -34,7 +40,8 @@ export type EventPropertyValue =
   | null
   | undefined
   | readonly string[]
-  | Readonly<Record<string, number>>;
+  | Readonly<Record<string, number>>
+  | Readonly<Record<string, string>>;
 
 export interface EventProperties {
   [key: string]: EventPropertyValue;
@@ -69,6 +76,7 @@ export function enqueue(event: string, properties: EventProperties, distinctId?:
     properties,
     timestamp: new Date().toISOString(),
   });
+  sendSoon?.();
 }
 
 /**
@@ -94,11 +102,12 @@ function buildPayload(events: readonly QueuedEvent[]): string | null {
   return JSON.stringify({ api_key: POSTHOG_API_KEY, batch });
 }
 
+let inFlight: Promise<boolean> | undefined;
+
 /**
  * Flush all queued events to PostHog via async HTTP POST.
- * Call sites: the `beforeExit` hook in cli.ts (normal exit), eager sends right
- * after high-value events (trackRenderComplete / trackRenderError), and the
- * `events` beacon command, which awaits delivery before its process exits.
+ * Call sites: eager sends right after high-value events (trackRenderComplete /
+ * trackRenderError), which also serve long-lived preview processes.
  *
  * Events are only removed from the queue once the request has completed.
  * The old drain-first version silently lost the whole batch whenever the
@@ -110,56 +119,155 @@ function buildPayload(events: readonly QueuedEvent[]): string | null {
  * re-send anything unconfirmed; event uuids make that re-send idempotent.
  */
 export async function flush(): Promise<void> {
+  // On Windows enqueue() has sent it already, and an unanswered `fetch` would hold the end of the command.
+  if (sendSoon && !fetchGoesThroughEnvProxy()) return;
+  // One request at a time; one queued behind a failed send leaves the batch to flushSync().
+  const run = inFlight
+    ? inFlight.then((sent) => (sent ? sendQueued() : false), sendQueued)
+    : sendQueued();
+  const current = run.finally(() => {
+    if (inFlight === current) inFlight = undefined;
+  });
+  inFlight = current;
+  await current;
+}
+
+/** Whether nothing is left undelivered from what was queued when it started. */
+async function sendQueued(): Promise<boolean> {
   // Copy, not alias — events queued while the request is in flight must not
   // be swept into the "delivered" set below.
   const snapshot = eventQueue.slice();
   const payload = buildPayload(snapshot);
-  if (payload == null) return;
+  if (payload == null) return true;
+  // Left queued: the exit-time flushSync() sends it from a detached child.
+  if (!(await hostAnswers(new URL(POSTHOG_HOST).hostname))) return false;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
 
   try {
-    await fetch(`${POSTHOG_HOST}/batch/`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Connection: "close" },
-      body: payload,
-      signal: controller.signal,
-    });
+    await postWithFetch(payload, controller.signal);
     // Delivered — forget exactly what was sent (events queued while the
     // request was in flight stay for the next flush).
-    const sent = new Set(snapshot);
-    eventQueue = eventQueue.filter((e) => !sent.has(e));
+    forget(snapshot);
+    return true;
   } catch {
     // Silently ignore — telemetry must never break the CLI. The events stay
     // queued so the exit-time flushSync() fallback can still deliver them.
+    return false;
   } finally {
     clearTimeout(timeout);
   }
 }
 
+function forget(delivered: readonly QueuedEvent[]): void {
+  const sent = new Set(delivered);
+  eventQueue = eventQueue.filter((event) => !sent.has(event));
+}
+
+async function postWithFetch(body: string, signal: AbortSignal): Promise<void> {
+  const res = await fetch(`${POSTHOG_HOST}/batch/`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Connection: "close" },
+    body,
+    signal,
+  });
+  // Nothing reads the reply; drop it so a stalled body cannot hold the socket open.
+  await res.body?.cancel();
+}
+
 /**
  * Fire-and-forget flush for use in the `exit` event handler.
  * Spawns a detached child process that sends the HTTP request independently,
- * so the parent process exits immediately without waiting.
+ * so the parent process exits immediately without waiting. On Windows no
+ * child is started, and what sendWhileRunning() could not send in time is lost.
  */
 export function flushSync(): void {
   const payload = buildPayload(eventQueue);
   if (payload == null) return;
   eventQueue = [];
+  if (process.platform === "win32") return;
 
+  // The batch rides in a file, not the command line: Windows caps a command line at 32,767 chars
+  // and a render's batch is larger, so the spawn threw and every event was lost.
+  const file = join(tmpdir(), `hyperframes-telemetry-${randomUUID()}.json`);
   try {
+    writeFileSync(file, payload, { mode: 0o600 });
     const child = spawn(
       process.execPath,
       [
         "-e",
-        `fetch(${JSON.stringify(`${POSTHOG_HOST}/batch/`)},{method:"POST",headers:{"Content-Type":"application/json"},body:${JSON.stringify(payload)},signal:AbortSignal.timeout(${FLUSH_TIMEOUT_MS})}).catch(()=>{})`,
+        `const f=require("node:fs"),b=f.readFileSync(process.argv[1],"utf8");f.unlinkSync(process.argv[1]);fetch(${JSON.stringify(`${POSTHOG_HOST}/batch/`)},{method:"POST",headers:{"Content-Type":"application/json"},body:b,signal:AbortSignal.timeout(${FLUSH_TIMEOUT_MS})}).catch(()=>{})`,
+        file,
       ],
-      { detached: true, stdio: "ignore" },
+      { detached: true, stdio: "ignore", windowsHide: true },
     );
     // Let the parent exit without waiting for the child
     child.unref();
   } catch {
-    // Silently ignore
+    try {
+      unlinkSync(file);
+    } catch {}
   }
+}
+
+const END_WAIT_MS = 300;
+let sendSoon: (() => void) | undefined;
+
+/**
+ * On Windows no process outlives the command, so its events go out while it runs. The answer ends that:
+ * it gives the last request END_WAIT_MS, then drops it.
+ */
+export function sendWhileRunning(): () => Promise<void> {
+  if (process.platform !== "win32") return async () => {};
+  const stop = new AbortController();
+  const connection = new Agent({ keepAlive: true, maxSockets: 1 });
+  let sending: Promise<void> | undefined;
+  sendSoon = () => {
+    sending ??= sendAll(stop.signal, connection).finally(() => (sending = undefined));
+  };
+  sendSoon();
+  return async () => {
+    sendSoon = undefined;
+    const late = setTimeout(() => stop.abort(), END_WAIT_MS);
+    await sending;
+    clearTimeout(late);
+    connection.destroy();
+  };
+}
+
+/** For a command that does nothing but send: on Windows it waits for that, a second at most. */
+export async function sendThenExit(): Promise<void> {
+  if (process.platform === "win32") await sendAll(AbortSignal.timeout(1_000));
+  flushSync();
+}
+
+async function sendAll(signal: AbortSignal, agent: Agent | false = false): Promise<void> {
+  // Only `fetch` takes the proxy, and an aborted one would hold the end of the command.
+  if (fetchGoesThroughEnvProxy()) return;
+  if (!(await hostAnswers(new URL(POSTHOG_HOST).hostname, signal))) return;
+  try {
+    for (let batch = eventQueue.slice(); batch.length > 0; batch = eventQueue.slice()) {
+      await post(buildPayload(batch)!, signal, agent);
+      forget(batch);
+    }
+  } catch {
+    // expected: stopped at the end of the command, or no answer; the next event tries again
+  }
+}
+
+/** Not `fetch`: an aborted one holds the process until its connection attempt times out, 10 s later. */
+function post(body: string, signal: AbortSignal, agent: Agent | false): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const headers = {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(body),
+    };
+    const options = { method: "POST", headers, agent, signal, timeout: FLUSH_TIMEOUT_MS };
+    const sending = request(`${POSTHOG_HOST}/batch/`, options, (response) => {
+      response.resume().once("end", resolve).once("error", reject);
+    });
+    sending.once("timeout", () => sending.destroy(new Error("no answer")));
+    sending.once("error", reject).end(body);
+  });
 }

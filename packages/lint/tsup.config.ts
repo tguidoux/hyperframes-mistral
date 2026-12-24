@@ -9,9 +9,8 @@ export default defineConfig([
     platform: "node",
     bundle: true,
     splitting: false,
-    sourcemap: true,
     clean: true,
-    dts: true,
+    dts: process.env.HF_SKIP_DTS !== "1",
   },
   {
     // Browser-safe subset. platform: "browser" makes the build FAIL if any
@@ -24,8 +23,7 @@ export default defineConfig([
     platform: "browser",
     bundle: true,
     splitting: false,
-    sourcemap: true,
     clean: false,
-    dts: true,
+    dts: process.env.HF_SKIP_DTS !== "1",
   },
 ]);

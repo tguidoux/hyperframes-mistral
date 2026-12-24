@@ -2,7 +2,11 @@ export interface TimelineEditCapabilities {
   canMove: boolean;
   canTrimStart: boolean;
   canTrimEnd: boolean;
+  canWrite: boolean;
+  readOnly?: boolean;
 }
+
+export const UNADDRESSABLE_CLIP = "Ask the agent to change this clip.";
 
 function isDeterministicTimelineWindow(input: {
   tag: string;
@@ -23,8 +27,12 @@ function isDeterministicTimelineWindow(input: {
   return ["video", "audio", "img"].includes(input.tag.toLowerCase());
 }
 
-export function hasPatchableTimelineTarget(input: { domId?: string; selector?: string }): boolean {
-  return Boolean(input.domId || input.selector);
+export function hasPatchableTimelineTarget(input: {
+  domId?: string;
+  hfId?: string;
+  selector?: string;
+}): boolean {
+  return Boolean(input.domId || input.hfId || input.selector);
 }
 
 export function getTimelineEditCapabilities(input: {
@@ -32,24 +40,25 @@ export function getTimelineEditCapabilities(input: {
   kind?: "video" | "audio" | "image" | "element" | "composition";
   duration: number;
   domId?: string;
+  hfId?: string;
   selector?: string;
   compositionSrc?: string;
   playbackStart?: number;
   playbackStartAttr?: "media-start" | "playback-start";
   sourceDuration?: number;
-  timingSource?: "authored" | "implicit";
   timelineLocked?: boolean;
 }): TimelineEditCapabilities {
-  if (input.timingSource === "implicit" || input.timelineLocked) {
-    return { canMove: false, canTrimStart: false, canTrimEnd: false };
+  const canPatch = hasPatchableTimelineTarget(input);
+  if (input.timelineLocked) {
+    return { canMove: false, canTrimStart: false, canTrimEnd: false, canWrite: canPatch };
   }
 
-  const canPatch = hasPatchableTimelineTarget(input);
   const hasFiniteDuration = Number.isFinite(input.duration) && input.duration > 0;
   const hasDeterministicWindow = isDeterministicTimelineWindow(input);
   return {
     canMove: canPatch && (hasDeterministicWindow || hasFiniteDuration),
     canTrimEnd: canPatch && hasFiniteDuration,
     canTrimStart: canPatch && hasFiniteDuration,
+    canWrite: canPatch,
   };
 }

@@ -2,9 +2,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join, resolve } from "node:path";
+import { readSfntFaces } from "./sfntNames.js";
 
 export const SYSTEM_FONT_SIZE_LIMIT = 5 * 1024 * 1024;
-const PROFILER_TIMEOUT_MS = 5000;
 const FC_MATCH_TIMEOUT_MS = 3000;
 
 export type FontFileFormat = "ttf" | "otf" | "woff2" | "woff" | "ttc";
@@ -24,31 +24,43 @@ const FORMAT_PRIORITY: Record<FontFileFormat, number> = {
   ttc: 4,
 };
 
+const WEIGHT_TOKENS: Record<string, string> = {
+  thin: "100",
+  hairline: "100",
+  ultralight: "200",
+  extralight: "200",
+  light: "300",
+  semilight: "300",
+  regular: "400",
+  normal: "400",
+  book: "400",
+  roman: "400",
+  medium: "500",
+  demibold: "600",
+  semibold: "600",
+  bold: "700",
+  extrabold: "800",
+  ultrabold: "800",
+  heavy: "800",
+  black: "900",
+  ultrablack: "950",
+};
+
+const WEIGHT_TOKENS_REGULAR_LAST_THEN_LONGEST = Object.entries(WEIGHT_TOKENS).sort(
+  ([a, aWeight], [b, bWeight]) =>
+    Number(aWeight === "400") - Number(bWeight === "400") || b.length - a.length,
+);
+
 const STYLE_SUFFIXES = new Set([
-  "black",
-  "bold",
-  "book",
+  ...Object.keys(WEIGHT_TOKENS),
   "condensed",
   "demi",
-  "demibold",
   "display",
   "extra",
-  "extrabold",
-  "hairline",
-  "heavy",
   "italic",
-  "light",
-  "medium",
-  "normal",
-  "regular",
-  "roman",
-  "semibold",
-  "thin",
+  "oblique",
   "ultra",
-  "ultralight",
 ]);
-
-const REGULAR_TOKENS = new Set(["regular", "roman", "normal", "book"]);
 
 const cache = new Map<string, LocatedFont | null>();
 
@@ -106,27 +118,44 @@ function extensionToFormat(ext: string): FontFileFormat {
   return "ttf";
 }
 
-export function toFamilyName(fileName: string): string | null {
-  const withoutExt = fileName.replace(FONT_EXT_RE, "");
-  if (!withoutExt || withoutExt.startsWith(".")) return null;
-  const spaced = withoutExt
+function isStyleWord(word: string, next: string | undefined): boolean {
+  if (word === "semi") return next !== undefined && next in WEIGHT_TOKENS;
+  return STYLE_SUFFIXES.has(word);
+}
+
+function familyAndStyleWords(withoutExt: string): { family: string[]; style: string[] } {
+  const family = withoutExt
     .replace(/[_-]+/g, " ")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-    .replace(/\s+/g, " ")
-    .trim();
-  const words = spaced.split(" ").filter(Boolean);
-  while (words.length > 1 && STYLE_SUFFIXES.has((words.at(-1) ?? "").toLowerCase())) {
-    words.pop();
+    .split(/\s+/)
+    .filter(Boolean);
+  const style: string[] = [];
+  while (family.length > 1 && isStyleWord((family.at(-1) ?? "").toLowerCase(), style[0])) {
+    style.unshift(family.pop()!.toLowerCase());
   }
-  const family = words.join(" ").trim();
+  return { family, style };
+}
+
+export function toFamilyName(fileName: string): string | null {
+  const withoutExt = fileName.replace(FONT_EXT_RE, "");
+  if (!withoutExt || withoutExt.startsWith(".")) return null;
+  const family = familyAndStyleWords(withoutExt).family.join(" ").trim();
   return family.length >= 2 ? family : null;
 }
 
-function isRegularWeight(fileName: string): boolean {
-  const lower = fileName.toLowerCase();
-  if (REGULAR_TOKENS.has(lower.replace(FONT_EXT_RE, "").split(/[-_ ]/).pop() ?? "")) return true;
-  return !lower.includes("bold") && !lower.includes("italic") && !lower.includes("light");
+const isCollectionOfFaces = (fileName: string) => /\.ttc$/i.test(fileName);
+
+function familyAndLongerNamesOf(fileName: string): { family: string; longer: string[] } {
+  const { family, style } = familyAndStyleWords(fileName.replace(FONT_EXT_RE, ""));
+  const named = normalizeName(family.join(" "));
+  if (isCollectionOfFaces(fileName)) return { family: named, longer: [] };
+  const lastWidthWord = Math.max(style.lastIndexOf("condensed"), style.lastIndexOf("display"), 0);
+  const longer = style
+    .map((_, at) => style.slice(0, at + 1))
+    .slice(lastWidthWord)
+    .map((words) => words.join(""));
+  return { family: named, longer };
 }
 
 export function fontDirectories(): string[] {
@@ -137,6 +166,7 @@ export function fontDirectories(): string[] {
       "/Library/Fonts",
       "/System/Library/Fonts",
       "/System/Library/Fonts/Supplemental",
+      "/System/Library/AssetsV2",
     ];
   }
   if (platform() === "win32") {
@@ -169,15 +199,15 @@ export interface FontFileEntry {
  * path, filename, and derived family name. Shared by the font listing route
  * and the per-family locator to avoid duplicating the directory scan loop.
  */
-export function collectFontFileEntries(dir: string, depth = 0): FontFileEntry[] {
-  if (!existsSync(dir) || depth > 2) return [];
+export function collectFontFileEntries(dir: string, depth = 0, maxDepth = 2): FontFileEntry[] {
+  if (!existsSync(dir) || depth > maxDepth) return [];
   const entries: FontFileEntry[] = [];
 
   try {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
-        entries.push(...collectFontFileEntries(fullPath, depth + 1));
+        entries.push(...collectFontFileEntries(fullPath, depth + 1, maxDepth));
         continue;
       }
       if (!FONT_EXT_RE.test(entry.name)) continue;
@@ -195,94 +225,49 @@ export function collectFontFileEntries(dir: string, depth = 0): FontFileEntry[] 
 interface FontCandidate {
   path: string;
   format: FontFileFormat;
-  isRegular: boolean;
+  weight: string;
+  style: "normal" | "italic";
+  namedByFamily: boolean;
 }
 
-function collectCandidatesFromDir(dir: string, targetFamily: string, depth = 0): FontCandidate[] {
-  return collectFontFileEntries(dir, depth)
-    .filter((e) => normalizeName(e.family) === targetFamily)
-    .map((e) => {
-      const ext = e.fileName.match(FONT_EXT_RE)?.[1] ?? "ttf";
-      return {
-        path: e.path,
-        format: extensionToFormat(ext),
-        isRegular: isRegularWeight(e.fileName),
-      };
-    });
+function cssMatchRankFor400(weight: number): number {
+  if (weight >= 400 && weight <= 500) return weight - 400;
+  return weight < 400 ? 1000 + (400 - weight) : 2000 + weight;
+}
+
+function candidatesFor(targetFamily: string): FontCandidate[] {
+  const entries = fontDirectories().flatMap((dir) => collectFontFileEntries(dir));
+  const matches = entries.flatMap(({ path, fileName }) => {
+    const { family, longer } = familyAndLongerNamesOf(fileName);
+    const namedByFamily = family === targetFamily;
+    const suffix = targetFamily.slice(family.length + 1).replace(/\s+/g, "");
+    if (!namedByFamily && !(targetFamily.startsWith(`${family} `) && longer.includes(suffix)))
+      return [];
+    const format = extensionToFormat(fileName.match(FONT_EXT_RE)?.[1] ?? "ttf");
+    return [
+      {
+        path,
+        format,
+        ...inferWeightAndStyle(fileName, namedByFamily ? "" : suffix),
+        namedByFamily,
+      },
+    ];
+  });
+  const familyHasWeights = matches.some((c) => !c.namedByFamily && c.explicitWeight);
+  return matches.map(({ explicitWeight, ...face }) =>
+    familyHasWeights && !face.namedByFamily && !explicitWeight ? { ...face, weight: "400" } : face,
+  );
 }
 
 function pickBestCandidate(candidates: FontCandidate[]): LocatedFont | null {
   if (candidates.length === 0) return null;
   candidates.sort((a, b) => {
-    if (a.isRegular !== b.isRegular) return a.isRegular ? -1 : 1;
-    return (FORMAT_PRIORITY[a.format] ?? 9) - (FORMAT_PRIORITY[b.format] ?? 9);
+    if (a.style !== b.style) return a.style === "italic" ? 1 : -1;
+    const byWeight = cssMatchRankFor400(Number(a.weight)) - cssMatchRankFor400(Number(b.weight));
+    return byWeight || (FORMAT_PRIORITY[a.format] ?? 9) - (FORMAT_PRIORITY[b.format] ?? 9);
   });
   const best = candidates[0]!;
   return { path: best.path, format: best.format };
-}
-
-type SystemProfilerEntry = {
-  family: string;
-  path: string;
-  format: FontFileFormat;
-  isRegular: boolean;
-};
-
-let profilerCache: Map<string, SystemProfilerEntry[]> | null = null;
-
-// fallow-ignore-next-line complexity
-function getSystemProfilerIndex(): Map<string, SystemProfilerEntry[]> {
-  if (profilerCache) return profilerCache;
-  profilerCache = new Map();
-  if (platform() !== "darwin") return profilerCache;
-
-  try {
-    const raw = execFileSync("system_profiler", ["SPFontsDataType", "-json"], {
-      encoding: "utf8",
-      maxBuffer: 12 * 1024 * 1024,
-      timeout: PROFILER_TIMEOUT_MS,
-    });
-    const parsed = JSON.parse(raw);
-    if (!parsed?.SPFontsDataType || !Array.isArray(parsed.SPFontsDataType)) return profilerCache;
-
-    for (const fontEntry of parsed.SPFontsDataType) {
-      if (!fontEntry?.typefaces || !Array.isArray(fontEntry.typefaces)) continue;
-      for (const typeface of fontEntry.typefaces) {
-        if (!typeface) continue;
-        const family = typeface.family ?? typeface.fullname ?? typeface._name;
-        if (typeof family !== "string") continue;
-        const filePath = typeface.path;
-        if (typeof filePath !== "string" || !FONT_EXT_RE.test(filePath)) continue;
-        const normalized = normalizeName(family);
-        const ext = filePath.match(FONT_EXT_RE)?.[1] ?? "ttf";
-        const entry: SystemProfilerEntry = {
-          family: normalized,
-          path: filePath,
-          format: extensionToFormat(ext),
-          isRegular: isRegularWeight(filePath),
-        };
-        const list = profilerCache.get(normalized) ?? [];
-        list.push(entry);
-        profilerCache.set(normalized, list);
-      }
-    }
-  } catch {
-    // system_profiler unavailable
-  }
-
-  return profilerCache;
-}
-
-function locateViaSystemProfiler(targetFamily: string): LocatedFont | null {
-  const index = getSystemProfilerIndex();
-  const entries = index.get(targetFamily);
-  if (!entries || entries.length === 0) return null;
-
-  const candidates: FontCandidate[] = entries
-    .filter((e) => isRegularFile(e.path) && isPathBounded(e.path))
-    .map((e) => ({ path: e.path, format: e.format, isRegular: e.isRegular }));
-
-  return pickBestCandidate(candidates);
 }
 
 // fallow-ignore-next-line complexity
@@ -311,20 +296,10 @@ export function locateSystemFont(family: string): LocatedFont | null {
   const cached = cache.get(normalized);
   if (cached !== undefined) return cached;
 
-  let result: LocatedFont | null = null;
-
-  result = locateViaSystemProfiler(normalized);
+  let result = locateViaFcMatch(normalized);
 
   if (!result) {
-    result = locateViaFcMatch(normalized);
-  }
-
-  if (!result) {
-    const allCandidates: FontCandidate[] = [];
-    for (const dir of fontDirectories()) {
-      allCandidates.push(...collectCandidatesFromDir(dir, normalized));
-    }
-    result = pickBestCandidate(allCandidates);
+    result = pickBestCandidate(candidatesFor(normalized));
   }
 
   cache.set(normalized, result);
@@ -334,66 +309,109 @@ export function locateSystemFont(family: string): LocatedFont | null {
 export interface LocatedFontVariant extends LocatedFont {
   weight: string;
   style: "normal" | "italic";
+  face?: number;
 }
 
-const WEIGHT_TOKENS: Record<string, string> = {
-  thin: "100",
-  hairline: "100",
-  ultralight: "200",
-  extralight: "200",
-  light: "300",
-  regular: "400",
-  normal: "400",
-  book: "400",
-  roman: "400",
-  medium: "500",
-  demibold: "600",
-  semibold: "600",
-  bold: "700",
-  extrabold: "800",
-  ultrabold: "800",
-  heavy: "800",
-  black: "900",
-  ultrablack: "950",
-};
-
-const WEIGHT_TOKENS_SORTED = Object.entries(WEIGHT_TOKENS).sort(([a], [b]) => b.length - a.length);
-
-function inferWeightAndStyle(fileName: string): { weight: string; style: "normal" | "italic" } {
-  const lower = fileName.toLowerCase().replace(FONT_EXT_RE, "");
-  const style = lower.includes("italic") || lower.includes("oblique") ? "italic" : "normal";
-  for (const [token, weight] of WEIGHT_TOKENS_SORTED) {
-    if (lower.includes(token)) return { weight, style };
+function inferWeightAndStyle(
+  fileName: string,
+  matchedSuffix: string,
+): { weight: string; style: "normal" | "italic"; explicitWeight: boolean } {
+  const styleWords = familyAndStyleWords(fileName.replace(FONT_EXT_RE, "")).style.join("");
+  const style =
+    styleWords.includes("italic") || styleWords.includes("oblique") ? "italic" : "normal";
+  const trailing = styleWords.slice(matchedSuffix.length);
+  for (const words of [trailing, matchedSuffix]) {
+    for (const [token, weight] of WEIGHT_TOKENS_REGULAR_LAST_THEN_LONGEST) {
+      if (words.includes(token)) return { weight, style, explicitWeight: words === trailing };
+    }
   }
-  return { weight: "400", style };
+  return { weight: "400", style, explicitWeight: false };
 }
 
-export function locateSystemFontVariants(family: string): LocatedFontVariant[] {
+export function locateSystemFontVariants(
+  family: string,
+  options: { byInnerName?: boolean } = {},
+): LocatedFontVariant[] {
   const normalized = normalizeName(family);
   if (!normalized) return [];
 
-  const variants: LocatedFontVariant[] = [];
+  const candidates = candidatesFor(normalized);
+  const files = candidates.map(({ path, format, weight, style }) => ({
+    path,
+    format,
+    weight,
+    style,
+  }));
+  if (!options.byInnerName) return dedupeVariants(files);
 
-  const profilerIndex = getSystemProfilerIndex();
-  const profilerEntries = profilerIndex.get(normalized);
-  if (profilerEntries && profilerEntries.length > 0) {
-    for (const e of profilerEntries) {
-      if (!isRegularFile(e.path) || !isPathBounded(e.path)) continue;
-      const { weight, style } = inferWeightAndStyle(e.path);
-      variants.push({ path: e.path, format: e.format, weight, style });
-    }
-    if (variants.length > 0) return dedupeVariants(variants);
+  const singles = files.filter((v) => v.format !== "ttc");
+  const namedByFamily = candidates.some((c) => c.namedByFamily && c.format !== "ttc");
+  const hasUpright = (weight: string) =>
+    singles.some((v) => v.style === "normal" && v.weight === weight);
+  if (namedByFamily && hasUpright("400") && hasUpright("700")) return dedupeVariants(singles);
+  const indexed = variantsByInnerName(normalized);
+  const inner = regularAndBold(dedupeVariants(indexed));
+  if (!inner.length) return dedupeVariants(files);
+  if (namedByFamily) {
+    const paths = new Set(singles.map((v) => v.path));
+    return dedupeVariants([...singles, ...inner.filter((v) => !paths.has(v.path))]);
   }
+  const byPath = new Map(indexed.map((v) => [v.path, v]));
+  const matching = singles.flatMap((v) => {
+    if (v.format === "woff" || v.format === "woff2") return [v];
+    const face = byPath.get(v.path);
+    return face ? [face] : [];
+  });
+  return dedupeVariants([...matching, ...inner]);
+}
 
-  const allCandidates: FontCandidate[] = [];
-  for (const dir of fontDirectories()) {
-    allCandidates.push(...collectCandidatesFromDir(dir, normalized));
+const INNER_NAME_MAX_DEPTH = 4;
+let innerNameIndex: Map<string, LocatedFontVariant[]> | null = null;
+
+function innerNameVariants(entry: FontFileEntry): [string, LocatedFontVariant][] {
+  const ext = entry.fileName.match(FONT_EXT_RE)?.[1]?.toLowerCase() ?? "";
+  if (ext !== "ttf" && ext !== "otf" && ext !== "ttc") return [];
+  const collection = ext === "ttc";
+  return readSfntFaces(entry.path).flatMap((face) =>
+    face.families.map((family): [string, LocatedFontVariant] => [
+      normalizeName(family),
+      {
+        path: entry.path,
+        format: collection ? "ttc" : extensionToFormat(ext),
+        weight: face.weight,
+        style: face.style,
+        ...(collection && { face: face.offset }),
+      },
+    ]),
+  );
+}
+
+function buildInnerNameIndex(): Map<string, LocatedFontVariant[]> {
+  const index = new Map<string, LocatedFontVariant[]>();
+  const entries = fontDirectories().flatMap((dir) =>
+    collectFontFileEntries(dir, 0, INNER_NAME_MAX_DEPTH),
+  );
+  for (const [family, variant] of entries.flatMap(innerNameVariants)) {
+    index.set(family, [...(index.get(family) ?? []), variant]);
   }
-  for (const c of allCandidates) {
-    const { weight, style } = inferWeightAndStyle(c.path);
-    variants.push({ path: c.path, format: c.format, weight, style });
-  }
-  return dedupeVariants(variants);
+  return index;
+}
+
+function regularAndBold(variants: LocatedFontVariant[]): LocatedFontVariant[] {
+  const nearest = (target: number) => {
+    const rank = (v: LocatedFontVariant) =>
+      2 * Math.abs(Number(v.weight) - target) + Number(v.style === "italic");
+    return variants.reduce<LocatedFontVariant | undefined>(
+      (best, v) => (!best || rank(v) < rank(best) ? v : best),
+      undefined,
+    );
+  };
+  return [...new Set([nearest(400), nearest(700)])].filter((v): v is LocatedFontVariant => !!v);
+}
+
+function variantsByInnerName(normalized: string): LocatedFontVariant[] {
+  innerNameIndex ??= buildInnerNameIndex();
+  return innerNameIndex.get(normalized) ?? [];
 }
 
 function dedupeVariants(variants: LocatedFontVariant[]): LocatedFontVariant[] {
@@ -405,13 +423,8 @@ function dedupeVariants(variants: LocatedFontVariant[]): LocatedFontVariant[] {
   return Array.from(seen.values());
 }
 
-export function getSystemProfilerFamilies(): string[] {
-  const index = getSystemProfilerIndex();
-  return Array.from(index.keys());
-}
-
 export function clearSystemFontCache(): void {
   cache.clear();
-  profilerCache = null;
+  innerNameIndex = null;
   allowedDirsCache = null;
 }

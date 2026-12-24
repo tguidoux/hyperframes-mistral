@@ -3,9 +3,17 @@
 // This branch only repointed the scaffolded npm scripts; the refactor is its
 // own task.
 // fallow-ignore-file complexity
-import { failCommand, finishCommand } from "../utils/commandResult.js";
-import { defineCommand, runCommand } from "citty";
+import { fileId } from "@hyperframes/core/file-id";
+import { failCommand, finishCommand, failUsage } from "../utils/commandResult.js";
+import { printFailureLine } from "../utils/jsonError.js";
+import { playlistLeavingItsFolder } from "../utils/playlistInput.js";
+import { addOwnProject } from "../utils/ownProjects.js";
+import { writeNewFileSync } from "../utils/writeNewFile.js";
+import { runCommand } from "citty";
+import { defineCommand } from "../utils/defineCommand.js";
 import type { Example } from "./_examples.js";
+import type { ConfirmSkillInstall } from "./skills.js";
+import { patchMediaPlaceholders, type InitMediaOptions } from "./initMedia.js";
 
 export const examples: Example[] = [
   ["Create a project with the interactive wizard", "hyperframes init my-video"],
@@ -14,30 +22,32 @@ export const examples: Example[] = [
   ["Scaffold a portrait video", "hyperframes init my-video --resolution portrait"],
   ["Start from an existing video file", "hyperframes init my-video --video clip.mp4"],
   ["Start from an audio file", "hyperframes init my-video --audio track.mp3"],
-  ["Scaffold with Tailwind CSS", "hyperframes init my-video --example blank --tailwind"],
-  [
-    "Non-interactive mode (for CI or AI agents)",
-    "hyperframes init my-video --example blank --non-interactive",
-  ],
-  [
-    "Opt out of the GitHub skills check (CI/tests only)",
-    "HYPERFRAMES_SKIP_SKILLS=1 hyperframes init my-video --example blank --non-interactive",
-  ],
+  ["Scaffold with Tailwind CSS", "hyperframes init my-video --tailwind"],
+  ["Non-interactive mode (for CI or AI agents)", "hyperframes init my-video --non-interactive"],
+  ["Skip installing AI skills", "hyperframes init my-video --skip-skills"],
 ];
 import {
+  constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   copyFileSync,
-  cpSync,
+  rmSync,
+  statSync,
   writeFileSync,
   readFileSync,
   readdirSync,
 } from "node:fs";
+import { atomicTempPath, replaceFileAtomically } from "@hyperframes/core/atomic-file";
+import { renameWithRetry } from "@hyperframes/core/rename-retry";
+import { homedir } from "node:os";
 import { resolve, basename, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
-import * as clack from "@clack/prompts";
+import * as clack from "../ui/prompts.js";
 import { c } from "../ui/colors.js";
+import { isUnattended } from "../utils/attendedTerminal.js";
+import { isDevMode } from "../utils/env.js";
 import { printBanner } from "../ui/banner.js";
 import {
   BUNDLED_TEMPLATES,
@@ -47,14 +57,36 @@ import {
 import { fetchRemoteTemplate } from "../templates/remote.js";
 import { trackInitTemplate } from "../telemetry/events.js";
 import { DEFAULT_MODEL, hasFFmpeg } from "../whisper/manager.js";
+import { TRANSCRIPT_FILE } from "../whisper/transcriptFile.js";
 import { initialModelForLanguage } from "../whisper/transcribe.js";
+import { mediaInputArgs } from "@hyperframes/parsers/ff-binaries";
+import { browsersCannotDecode } from "@hyperframes/studio-server/media-codec-map";
+import { proxyScaleFilter } from "@hyperframes/studio-server/proxy-transcoder";
 import { findFFmpeg, findFFprobe, getFFmpegInstallHint } from "../browser/ffmpeg.js";
 import { VERSION } from "../version.js";
 import {
   CANVAS_DIMENSIONS,
   normalizeResolutionFlag,
+  terminalLines,
+  terminalText,
   type CanvasResolution,
 } from "@hyperframes/core";
+import {
+  matchHtmlBodyCssHeightFirst,
+  matchHtmlBodyCssWidthFirst,
+  matchViewportMetaSize,
+  replaceCanvasScaffoldSize,
+} from "@hyperframes/parsers";
+import { decodableAudioStream } from "@hyperframes/parsers/media-streams";
+import { cliSourced } from "../utils/sourceTag.js";
+import { pathArg, wordArg } from "../utils/shellArg.js";
+
+function resolveScaffoldTemplateId(exampleFlag: string | undefined, hasMediaFile: boolean): string {
+  const example = exampleFlag === "agent" ? "blank" : exampleFlag;
+  if (example && example !== "blank") return example;
+  if (hasMediaFile) return "from-file";
+  return "blank";
+}
 
 interface VideoMeta {
   durationSeconds: number;
@@ -63,16 +95,16 @@ interface VideoMeta {
   fps: number;
   hasAudio: boolean;
   videoCodec: string;
+  pixelFormat?: string;
 }
-
-const WEB_CODECS = new Set(["h264", "vp8", "vp9", "av1", "theora"]);
 
 const DEFAULT_META: VideoMeta = {
   durationSeconds: 5,
   width: 1920,
   height: 1080,
   fps: 30,
-  hasAudio: false,
+  // ffprobe unavailable: assume sound. A wrong guess fails loudly at RENDER (lint catches it only once #3638 lands); assuming silence would mute real audio.
+  hasAudio: true,
   videoCodec: "h264",
 };
 
@@ -109,7 +141,17 @@ function probeVideo(filePath: string): VideoMeta | undefined {
     if (!ffprobePath) return undefined;
     const raw = execFileSync(
       ffprobePath,
-      ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", "--", filePath],
+      [
+        "-v",
+        "quiet",
+        ...mediaInputArgs(ffprobePath, filePath),
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "--",
+        filePath,
+      ],
       { encoding: "utf-8", timeout: 15_000 },
     );
 
@@ -117,12 +159,16 @@ function probeVideo(filePath: string): VideoMeta | undefined {
       streams?: {
         codec_type?: string;
         codec_name?: string;
+        pix_fmt?: string;
         width?: number;
         height?: number;
         r_frame_rate?: string;
         avg_frame_rate?: string;
         duration?: string;
         nb_frames?: string;
+        tags?: { rotate?: string };
+        side_data_list?: { rotation?: number }[];
+        sample_aspect_ratio?: string;
       }[];
       format?: { duration?: string };
     } = JSON.parse(raw);
@@ -131,7 +177,7 @@ function probeVideo(filePath: string): VideoMeta | undefined {
     const videoStream = streams.find((s) => s.codec_type === "video");
     if (!videoStream) return undefined;
 
-    const hasAudio = streams.some((s) => s.codec_type === "audio");
+    const hasAudio = decodableAudioStream(streams) !== null;
 
     let fps = 30;
     const fpsStr = videoStream.avg_frame_rate ?? videoStream.r_frame_rate;
@@ -154,26 +200,66 @@ function probeVideo(filePath: string): VideoMeta | undefined {
       formatDuration,
     });
 
+    // Non-square pixels (anamorphic SD, "64:45") play wider or narrower than they are stored.
+    const [sarW, sarH] = (videoStream.sample_aspect_ratio ?? "").split(":").map(Number);
+    const sar = sarW && sarH ? sarW / sarH : 1;
+    const width = Math.round((videoStream.width ?? 1920) * sar);
+    const height = videoStream.height ?? 1080;
+    // A phone clip is often stored landscape with a rotation; it plays (and decodes) turned upright.
+    const turn = Number(
+      videoStream.side_data_list?.find((d) => d.rotation !== undefined)?.rotation ??
+        videoStream.tags?.rotate ??
+        0,
+    );
+    const turned = Math.abs(turn) % 180 === 90;
     return {
       durationSeconds,
-      width: videoStream.width ?? 1920,
-      height: videoStream.height ?? 1080,
+      width: turned ? height : width,
+      height: turned ? width : height,
       fps,
       hasAudio,
       videoCodec: videoStream.codec_name ?? "unknown",
+      ...(videoStream.pix_fmt && { pixelFormat: videoStream.pix_fmt }),
     };
   } catch {
     return undefined;
   }
 }
 
-function isWebCompatible(codec: string): boolean {
-  return WEB_CODECS.has(codec.toLowerCase());
+type CanvasSize = { width: number; height: number };
+
+// A from-file stage is the clip at its own shape, 1080 short side like every preset; 16:9 is the template's own.
+function clipFrame(templateId: string, clip: CanvasSize | undefined): CanvasSize | undefined {
+  if (templateId !== "from-file" || !clip || !(clip.width > 0 && clip.height > 0)) return undefined;
+  const even = (n: number) => 2 * Math.round(n / 2);
+  const frame =
+    clip.width >= clip.height
+      ? { width: even((1080 * clip.width) / clip.height), height: 1080 }
+      : { width: 1080, height: even((1080 * clip.height) / clip.width) };
+  return frame.width === 1920 && frame.height === 1080 ? undefined : frame;
+}
+
+const codecWords = (meta: VideoMeta) =>
+  meta.videoCodec === "h264" && meta.pixelFormat
+    ? `${meta.videoCodec} ${meta.pixelFormat}`
+    : meta.videoCodec;
+
+function isWebCompatible(meta: VideoMeta): boolean {
+  return !browsersCannotDecode(meta.videoCodec.toLowerCase(), meta.pixelFormat);
+}
+
+// Only render needs FFmpeg, so without this an agent finds out at the last step.
+function missingRenderToolsWarning(): string | undefined {
+  const missing: string[] = [];
+  if (!findFFmpeg()) missing.push("FFmpeg");
+  if (!findFFprobe()) missing.push("FFprobe");
+  if (missing.length === 0) return undefined;
+  return `${missing.join(" and ")} not found: preview and check work, but render needs ${missing.length > 1 ? "both" : "it"}. Install: ${getFFmpegInstallHint()}`;
 }
 
 // hasFFmpeg is imported from whisper/manager.ts to avoid duplication
 
-function transcodeToMp4(inputPath: string, outputPath: string): Promise<boolean> {
+export function transcodeToMp4(inputPath: string, outputPath: string): Promise<boolean> {
   return new Promise((resolvePromise) => {
     const ffmpegPath = findFFmpeg();
     if (!ffmpegPath) {
@@ -183,10 +269,15 @@ function transcodeToMp4(inputPath: string, outputPath: string): Promise<boolean>
     const child = spawn(
       ffmpegPath,
       [
+        ...mediaInputArgs(ffmpegPath, inputPath),
         "-i",
         inputPath,
+        "-vf",
+        proxyScaleFilter(),
         "-c:v",
         "libx264",
+        "-pix_fmt",
+        "yuv420p",
         "-preset",
         "fast",
         "-crf",
@@ -198,7 +289,7 @@ function transcodeToMp4(inputPath: string, outputPath: string): Promise<boolean>
         "-y",
         outputPath,
       ],
-      { stdio: "pipe" },
+      { stdio: "ignore", windowsHide: true },
     );
 
     child.on("close", (code) => resolvePromise(code === 0));
@@ -218,22 +309,140 @@ function resolveAssetDir(devSegments: string[], builtSegments: string[]): string
   return existsSync(devPath) ? devPath : builtPath;
 }
 
-// Resolves bundled templates shipped inside the CLI package
-// (packages/cli/src/templates/<id> in dev, dist/templates/<id> when packed).
-// Dev-mode also checks registry/examples/<id> so that smoke CI tests pick up
-// PR-branch template changes before the PR is merged to main.
+// A published build reads only dist/templates beside its chunks. src/templates and the
+// repo's registry/examples (so smoke CI sees unmerged example changes) apply from source only.
+export function resolveStaticTemplateDir(
+  moduleDir: string,
+  templateId: string,
+  devMode: boolean,
+): string {
+  const bundled = resolve(moduleDir, "templates", templateId);
+  if (!devMode) return bundled;
+  const inSource = resolve(moduleDir, "..", "templates", templateId);
+  if (existsSync(inSource)) return inSource;
+  const inRegistry = resolve(moduleDir, "..", "..", "..", "..", "registry", "examples", templateId);
+  return existsSync(inRegistry) ? inRegistry : bundled;
+}
+
 function getStaticTemplateDir(templateId: string): string {
-  const base = dirname(fileURLToPath(import.meta.url));
-  const devPath = resolve(base, "..", "templates", templateId);
-  if (existsSync(devPath)) return devPath;
-  // fallback: repo-root registry/examples/<id> (4 levels up from src/commands/)
-  const registryPath = resolve(base, "..", "..", "..", "..", "registry", "examples", templateId);
-  if (existsSync(registryPath)) return registryPath;
-  return resolve(base, "templates", templateId);
+  return resolveStaticTemplateDir(dirname(fileURLToPath(import.meta.url)), templateId, isDevMode());
 }
 
 function getSharedTemplateDir(): string {
   return resolveAssetDir(["..", "templates", "_shared"], ["templates", "_shared"]);
+}
+
+const MEDIA_THE_SCAFFOLD_NEVER_WRITES =
+  /\.(mp4|m4v|mov|webm|mkv|avi|mpe?g|wav|mp3|m4a|aac|ogg|oga|opus|flac)$/i;
+
+function fileOnDisk(path: string): string | undefined {
+  try {
+    return fileId(statSync(path, { bigint: true })) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function holdsFilesBesideProjectConfigOrSources(
+  dir: string,
+  sources: (string | undefined)[] = [],
+): boolean {
+  const media = sources.filter((s): s is string => !!s && MEDIA_THE_SCAFFOLD_NEVER_WRITES.test(s));
+  const keptPaths = new Set(media.map((s) => resolve(s)));
+  const keptFiles = new Set(media.map(fileOnDisk));
+  keptFiles.delete(undefined);
+  const isKeptSource = (name: string) =>
+    MEDIA_THE_SCAFFOLD_NEVER_WRITES.test(name) &&
+    (keptPaths.has(resolve(dir, name)) || keptFiles.has(fileOnDisk(resolve(dir, name))));
+  return (
+    existsSync(dir) &&
+    readdirSync(dir).some((name) => name !== "hyperframes.json" && !isKeptSource(name))
+  );
+}
+
+function nothingAt(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * The first of `name.mp4`, `name.h264.mp4`, `name.h264-2.mp4`, ... with nothing at its path. FFmpeg
+ * overwrites its output, and a link or a case-only spelling there can be the source itself.
+ */
+function freeTranscodeName(destDir: string, localVideoName: string): string {
+  const stem = localVideoName.replace(/\.[^.]+$/, "");
+  for (let n = 0; ; n++) {
+    const name = n === 0 ? `${stem}.mp4` : `${stem}.h264${n === 1 ? "" : `-${n}`}.mp4`;
+    if (nothingAt(resolve(destDir, name))) return name;
+  }
+}
+
+/** Made beside `dest` and moved onto it: a link at that name is replaced, its target untouched. */
+function placeOntoName(dest: string, make: (beside: string) => void): void {
+  const beside = atomicTempPath(dest);
+  try {
+    make(beside);
+    renameWithRetry(beside, dest);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") rmSync(beside, { force: true });
+    throw error;
+  }
+}
+
+function copyOntoName(src: string, dest: string): void {
+  placeOntoName(dest, (beside) => copyFileSync(src, beside, constants.COPYFILE_EXCL));
+}
+
+function replaceHtmlWhenChanged(file: string, rewrite: (html: string) => string): void {
+  const html = readFileSync(file, "utf-8");
+  const next = rewrite(html);
+  if (next !== html) replaceFileAtomically(file, next);
+}
+
+export function copyTemplateInto(templateDir: string, destDir: string, inside = ""): void {
+  for (const entry of readdirSync(join(templateDir, inside), { withFileTypes: true })) {
+    const name = join(inside, entry.name);
+    const dest = join(destDir, name);
+    if (!entry.isDirectory()) {
+      copyOntoName(join(templateDir, name), dest);
+      continue;
+    }
+    if (lstatSync(dest, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(
+        `${name} in this folder is a link to another folder; remove it or pick another folder.`,
+      );
+    }
+    mkdirSync(dest, { recursive: true });
+    copyTemplateInto(templateDir, destDir, name);
+  }
+}
+
+function copyIntoProjectUnlessAlreadyThere(src: string, dest: string): void {
+  const same = resolve(src) === resolve(dest) || fileOnDisk(src) === (fileOnDisk(dest) ?? "");
+  if (!same) copyOntoName(src, dest);
+}
+
+/** The longest folder name the common disks hold: 255 UTF-8 bytes on Linux, 255 UTF-16 units on macOS and Windows. */
+const MAX_FOLDER_NAME = 255;
+
+/** One plain sentence when a folder in `name` is too long for the disk, null when all fit. Checked before mkdir,
+ * which otherwise throws Node's raw ENAMETOOLONG and the full path (repro: init a 256-character name). */
+export function nameTooLongMessage(
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const inBytes = platform === "linux";
+  const unit = inBytes ? "bytes" : "characters";
+  for (const folder of name.split(platform === "win32" ? /[\\/]/ : "/")) {
+    const length = inBytes ? Buffer.byteLength(folder) : folder.length;
+    if (length > MAX_FOLDER_NAME)
+      return `That name is ${length} ${unit} long; a folder name can be at most ${MAX_FOLDER_NAME} ${unit}.`;
+  }
+  return null;
 }
 
 function toPackageName(projectName: string): string {
@@ -261,7 +470,7 @@ function buildPackageScripts(): Record<string, string> {
     dev: hyperframesScript("preview"),
     check: hyperframesScript("check"),
     render: hyperframesScript("render"),
-    publish: hyperframesScript("publish"),
+    share: hyperframesScript("share"),
   };
 }
 
@@ -269,7 +478,7 @@ function writeDefaultPackageJson(destDir: string, projectName: string): void {
   const packageJsonPath = resolve(destDir, "package.json");
   if (existsSync(packageJsonPath)) return;
 
-  writeFileSync(
+  writeNewFileSync(
     packageJsonPath,
     `${JSON.stringify(
       {
@@ -281,7 +490,6 @@ function writeDefaultPackageJson(destDir: string, projectName: string): void {
       null,
       2,
     )}\n`,
-    "utf-8",
   );
 }
 
@@ -334,44 +542,42 @@ export function injectTailwindBrowserScript(html: string): string {
 
 function writeTailwindSupport(destDir: string): void {
   for (const file of listHtmlFiles(destDir)) {
-    const html = readFileSync(file, "utf-8");
-    writeFileSync(file, injectTailwindBrowserScript(html), "utf-8");
+    replaceHtmlWhenChanged(file, injectTailwindBrowserScript);
   }
 }
 
-function patchVideoSrc(
-  dir: string,
-  videoFilename: string | undefined,
-  durationSeconds?: number,
-): void {
+function patchVideoSrc(dir: string, media: InitMediaOptions): void {
   const htmlFiles = readdirSync(dir, { withFileTypes: true, recursive: true })
     .filter((e) => e.isFile() && e.name.endsWith(".html"))
     .map((e) => join(e.parentPath, e.name));
-
   for (const file of htmlFiles) {
-    let content = readFileSync(file, "utf-8");
-    if (videoFilename) {
-      content = content.replaceAll("__VIDEO_SRC__", videoFilename);
-    } else {
-      // Remove video elements with placeholder src
-      content = content.replace(/<video[^>]*src="__VIDEO_SRC__"[^>]*>[\s\S]*?<\/video>/g, "");
-      content = content.replace(/<video[^>]*src="__VIDEO_SRC__"[^>]*>/g, "");
-      // Remove audio elements with placeholder src
-      content = content.replace(/<audio[^>]*src="__VIDEO_SRC__"[^>]*>[\s\S]*?<\/audio>/g, "");
-      content = content.replace(/<audio[^>]*src="__VIDEO_SRC__"[^>]*>/g, "");
-    }
-    // Patch duration — use probed duration or default
-    const dur = durationSeconds ? String(Math.round(durationSeconds * 100) / 100) : "10";
-    content = content.replaceAll("__VIDEO_DURATION__", dur);
-    writeFileSync(file, content, "utf-8");
+    replaceHtmlWhenChanged(file, (html) => patchMediaPlaceholders(html, media));
   }
 }
 
+async function finishScaffold(destDir: string, templateId: string, tailwind: boolean) {
+  addOwnProject(destDir);
+  trackInitTemplate(templateId, { tailwind });
+  const transcriptFile = resolve(destDir, TRANSCRIPT_FILE);
+  if (existsSync(transcriptFile)) await patchTranscript(destDir, transcriptFile);
+}
+
 async function patchTranscript(dir: string, transcriptPath: string): Promise<void> {
-  const { loadTranscript, patchCaptionHtml } = await import("../whisper/normalize.js");
+  const { loadTranscript, patchCaptionHtml, captionPatchLines } =
+    await import("../whisper/normalize.js");
   const { words } = loadTranscript(transcriptPath);
   if (words.length === 0) return;
-  patchCaptionHtml(dir, words);
+  for (const line of captionPatchLines(words.length, patchCaptionHtml(dir, words)))
+    console.log(c.dim(terminalText(line)));
+}
+
+async function refuseInteractive(path: string): Promise<void> {
+  if (!(await playlistLeavingItsFolder([path]))) return;
+  clack.log.error(
+    `${terminalText(path)} is a playlist naming files outside its folder: pass the media file itself`,
+  );
+  clack.cancel("Setup cancelled.");
+  failCommand();
 }
 
 // ---------------------------------------------------------------------------
@@ -382,6 +588,7 @@ async function handleVideoFile(
   videoPath: string,
   destDir: string,
   interactive: boolean,
+  keepOriginal: boolean,
 ): Promise<{ meta: VideoMeta; localVideoName: string }> {
   const probed = probeVideo(videoPath);
   let meta: VideoMeta = { ...DEFAULT_META };
@@ -395,7 +602,7 @@ async function handleVideoFile(
       );
     }
   } else {
-    const msg = `ffprobe not found — using defaults (1920x1080, 5s, 30fps). Install: ${getFFmpegInstallHint()}`;
+    const msg = `ffprobe not found — using defaults (1920x1080, 5s, 30fps) and assuming the video has sound (data-has-audio="true"); if it is silent, replace that with muted. Install: ${getFFmpegInstallHint()}`;
     if (interactive) {
       clack.log.warn(msg);
     } else {
@@ -404,13 +611,17 @@ async function handleVideoFile(
   }
 
   // Check codec compatibility
-  if (probed && !isWebCompatible(probed.videoCodec)) {
+  if (probed && !keepOriginal && !isWebCompatible(probed)) {
     if (interactive) {
       clack.log.warn(
-        c.warn(`Video codec "${probed.videoCodec}" is not supported by web browsers.`),
+        c.warn(
+          `Video codec "${terminalText(codecWords(probed))}" is not supported by web browsers.`,
+        ),
       );
     } else {
-      console.log(c.warn(`Video codec "${probed.videoCodec}" is not supported by browsers.`));
+      console.log(
+        c.warn(`Video codec "${terminalText(codecWords(probed))}" is not supported by browsers.`),
+      );
     }
 
     if (hasFFmpeg()) {
@@ -440,20 +651,21 @@ async function handleVideoFile(
       }
 
       if (shouldTranscode) {
-        const mp4Name = localVideoName.replace(/\.[^.]+$/, ".mp4");
+        const mp4Name = freeTranscodeName(destDir, localVideoName);
         const mp4Path = resolve(destDir, mp4Name);
-        const spin = clack.spinner();
+        const say = (text: string) => console.log(text);
+        const spin = interactive ? clack.spinner() : { start: say, stop: say };
         spin.start("Transcoding to H.264 MP4...");
         const ok = await transcodeToMp4(videoPath, mp4Path);
         if (ok) {
-          spin.stop(c.success(`Transcoded to ${mp4Name}`));
+          spin.stop(c.success(`Transcoded to ${terminalText(mp4Name)}`));
           localVideoName = mp4Name;
         } else {
           spin.stop(c.warn("Transcode failed — copying original file"));
-          copyFileSync(videoPath, resolve(destDir, localVideoName));
+          copyIntoProjectUnlessAlreadyThere(videoPath, resolve(destDir, localVideoName));
         }
       } else {
-        copyFileSync(videoPath, resolve(destDir, localVideoName));
+        copyIntoProjectUnlessAlreadyThere(videoPath, resolve(destDir, localVideoName));
       }
     } else {
       if (interactive) {
@@ -463,10 +675,10 @@ async function handleVideoFile(
         console.log(c.warn("ffmpeg not installed — cannot transcode. Copying original."));
         console.log(c.dim("Install: ") + c.accent(getFFmpegInstallHint()));
       }
-      copyFileSync(videoPath, resolve(destDir, localVideoName));
+      copyIntoProjectUnlessAlreadyThere(videoPath, resolve(destDir, localVideoName));
     }
   } else {
-    copyFileSync(videoPath, resolve(destDir, localVideoName));
+    copyIntoProjectUnlessAlreadyThere(videoPath, resolve(destDir, localVideoName));
   }
 
   return { meta, localVideoName };
@@ -489,9 +701,17 @@ async function handleVideoFile(
  * by hand or move the dimensions inline.
  */
 export function applyResolutionPreset(destDir: string, resolution: CanvasResolution): void {
-  const { width, height } = CANVAS_DIMENSIONS[resolution];
+  applyCanvasSize(destDir, CANVAS_DIMENSIONS[resolution], resolution);
+}
+
+function applyCanvasSize(
+  destDir: string,
+  { width, height }: CanvasSize,
+  resolution?: CanvasResolution,
+): void {
   for (const file of listHtmlFiles(destDir)) {
-    let html = readFileSync(file, "utf-8");
+    const original = readFileSync(file, "utf-8");
+    let html = original;
     let changed = false;
 
     const dataWidthRe = /(data-width=)["'](\d+)["']/g;
@@ -507,7 +727,7 @@ export function applyResolutionPreset(destDir: string, resolution: CanvasResolut
 
     const htmlOpenRe = /<html\b([^>]*)>/i;
     const htmlOpen = html.match(htmlOpenRe);
-    if (htmlOpen) {
+    if (htmlOpen && resolution) {
       const attrs = htmlOpen[1] ?? "";
       let next: string;
       if (/data-resolution=/.test(attrs)) {
@@ -521,26 +741,23 @@ export function applyResolutionPreset(destDir: string, resolution: CanvasResolut
       }
     }
 
-    // Inline `html, body { ... }` CSS: handle width-before-height and
-    // height-before-width orderings. Hand-authored templates can use either.
-    const bodyCssRe = /(html\s*,\s*body\s*\{[^}]*?width:\s*)\d+px([^}]*?height:\s*)\d+px/i;
-    if (bodyCssRe.test(html)) {
-      html = html.replace(bodyCssRe, `$1${width}px$2${height}px`);
+    const widthFirst = matchHtmlBodyCssWidthFirst(html);
+    if (widthFirst) {
+      html = replaceCanvasScaffoldSize(html, widthFirst, width, height);
       changed = true;
     }
-    const bodyCssReverseRe = /(html\s*,\s*body\s*\{[^}]*?height:\s*)\d+px([^}]*?width:\s*)\d+px/i;
-    if (bodyCssReverseRe.test(html)) {
-      html = html.replace(bodyCssReverseRe, `$1${height}px$2${width}px`);
+    const heightFirst = matchHtmlBodyCssHeightFirst(html);
+    if (heightFirst) {
+      html = replaceCanvasScaffoldSize(html, heightFirst, height, width);
       changed = true;
     }
-
-    const viewportRe = /(<meta[^>]*name=["']viewport["'][^>]*content=["'])width=\d+,\s*height=\d+/i;
-    if (viewportRe.test(html)) {
-      html = html.replace(viewportRe, `$1width=${width}, height=${height}`);
+    const viewport = matchViewportMetaSize(html);
+    if (viewport) {
+      html = replaceCanvasScaffoldSize(html, viewport, width, height);
       changed = true;
     }
 
-    if (changed) writeFileSync(file, html, "utf-8");
+    if (changed && html !== original) replaceFileAtomically(file, html);
   }
 }
 
@@ -552,10 +769,9 @@ async function scaffoldProject(
   destDir: string,
   name: string,
   templateId: string,
-  localVideoName: string | undefined,
-  durationSeconds?: number,
+  media: InitMediaOptions,
   tailwind = false,
-  resolution?: CanvasResolution,
+  canvas?: CanvasResolution | CanvasSize,
   authoringSkill?: string,
 ): Promise<void> {
   mkdirSync(destDir, { recursive: true });
@@ -565,26 +781,18 @@ async function scaffoldProject(
   // build toolchain should not prevent the remote fetch fallback.
   const templateDir = getStaticTemplateDir(templateId);
   if (existsSync(join(templateDir, "index.html"))) {
-    cpSync(templateDir, destDir, { recursive: true });
+    copyTemplateInto(templateDir, destDir);
   } else {
     await fetchRemoteTemplate(templateId, destDir);
   }
-  patchVideoSrc(destDir, localVideoName, durationSeconds);
+  patchVideoSrc(destDir, media);
   if (tailwind) writeTailwindSupport(destDir);
-  if (resolution) applyResolutionPreset(destDir, resolution);
+  if (typeof canvas === "string") applyResolutionPreset(destDir, canvas);
+  else if (canvas) applyCanvasSize(destDir, canvas);
 
-  writeFileSync(
-    resolve(destDir, "meta.json"),
-    JSON.stringify(
-      {
-        id: name,
-        name,
-        createdAt: new Date().toISOString(),
-      },
-      null,
-      2,
-    ),
-    "utf-8",
+  const meta = JSON.stringify({ id: name, name, createdAt: new Date().toISOString() }, null, 2);
+  placeOntoName(resolve(destDir, "meta.json"), (beside) =>
+    writeFileSync(beside, meta, { encoding: "utf-8", flag: "wx" }),
   );
 
   // Write hyperframes.json so `hyperframes add` knows which registry to use
@@ -592,11 +800,11 @@ async function scaffoldProject(
   // When the scaffolding workflow declared itself via --skill, stamp the owning
   // skill here so every later render of this project is attributed to it.
   if (!existsSync(resolve(destDir, "hyperframes.json"))) {
-    const { writeProjectConfig, DEFAULT_PROJECT_CONFIG } =
+    const { createProjectConfig, DEFAULT_PROJECT_CONFIG } =
       await import("../utils/projectConfig.js");
     const { normalizeSkillSlug } = await import("../telemetry/skill.js");
     const skill = normalizeSkillSlug(authoringSkill);
-    writeProjectConfig(
+    createProjectConfig(
       destDir,
       skill ? { ...DEFAULT_PROJECT_CONFIG, authoringSkill: skill } : DEFAULT_PROJECT_CONFIG,
     );
@@ -611,41 +819,51 @@ async function scaffoldProject(
       const src = join(sharedDir, entry.name);
       const dest = resolve(destDir, entry.name);
       if (entry.isFile() || entry.isSymbolicLink()) {
-        copyFileSync(src, dest);
+        copyOntoName(src, dest);
       }
     }
   }
 }
 
-/**
- * Keep the AI coding skills present and current — TARGETED, not the full
- * set. Guarantees the core set (the `/hyperframes` entry router + shared
- * domain skills) and refreshes any skill already installed; the end-user
- * workflow skills are NOT pulled here — they install on demand when their
- * workflow is triggered (`hyperframes skills update <name>`, which the router
- * runs before entering a workflow). Re-running `init` on an up-to-date machine
- * is a no-op, and `init` never expands a deliberate partial install.
- * Best-effort: offline, it degrades to a presence check and never breaks init.
- * The install itself lands once GLOBALLY (~/.claude/skills + ~/.agents/skills)
- * and mirrors into every other installed agent, so it is project-independent —
- * the check is global-first to match.
- */
-async function keepSkillsCurrent(destDir: string): Promise<void> {
+/** Says which skills an install adds and where; in a terminal it asks first (default yes). */
+export function confirmSkillInstall(interactive: boolean): ConfirmSkillInstall {
+  return async ({ skills, folders }) => {
+    const home = homedir();
+    const shown = folders.map((dir) => (dir.startsWith(home) ? `~${dir.slice(home.length)}` : dir));
+    console.log(`Skills to install for your AI coding agents: ${terminalText(skills.join(", "))}`);
+    console.log(`Into: ${terminalText(shown.join(", "))}`);
+    if (!interactive) return true;
+    const answer = await clack.confirm({ message: "Install them?", initialValue: true });
+    return !clack.isCancel(answer) && answer;
+  };
+}
+
+// Installs the core set when missing, globally; an installed skill is never refreshed or removed
+// here (that is `hyperframes skills update`). Offline it only checks presence.
+async function keepSkillsCurrent(destDir: string, interactive: boolean): Promise<void> {
   const { updateSkills } = await import("./skills.js");
 
   console.log();
   console.log(c.bold("Checking AI coding skills against GitHub..."));
   // Wrap defensively (non-strict already swallows most failures): a
   // skills-install failure can never break `init` itself — it warns and
-  // proceeds, since --skip-skills no longer escapes this path.
+  // proceeds.
   try {
-    const result = await updateSkills({ refreshInstalled: true, cwd: destDir });
-    if (result.presenceOnly) {
+    const result = await updateSkills({
+      onlyMissing: true,
+      cwd: destDir,
+      confirm: confirmSkillInstall(interactive),
+    });
+    if (result.declined) {
+      console.log(c.dim("Skills left alone. `npx hyperframes skills update` installs them later."));
+    } else if (result.presenceOnly) {
       // Freshness never got checked (GitHub unreachable) — don't claim
       // "up to date"; the engine already reported what it could verify or
       // blind-install. Point at the recovery command instead.
       console.log(
-        c.dim("Skills freshness unverified — run `npx hyperframes skills update` when online."),
+        c.dim(
+          "Skills freshness unverified (offline?). For the user: `npx hyperframes skills update` refreshes them once online.",
+        ),
       );
     } else if (result.installed.length === 0) {
       console.log(c.success("AI coding skills are already up to date."));
@@ -653,10 +871,17 @@ async function keepSkillsCurrent(destDir: string): Promise<void> {
       console.log(
         c.dim("Workflow skills not installed here are added on demand, when first used."),
       );
+      console.log(
+        c.dim(
+          "These skills are global: every project on this machine uses them. `init --skip-skills` (or HYPERFRAMES_SKIP_SKILLS=1) leaves skills alone.",
+        ),
+      );
     }
   } catch (err) {
     console.log(
-      c.dim(`AI coding skills install skipped: ${err instanceof Error ? err.message : err}`),
+      c.dim(
+        `AI coding skills install skipped: ${terminalLines(err instanceof Error ? err.message : String(err))}`,
+      ),
     );
   }
 }
@@ -690,7 +915,7 @@ export default defineCommand({
     },
     video: {
       type: "string",
-      description: "Path to a video file (MP4, WebM, MOV)",
+      description: "Path to a video file (MP4, WebM, MOV). Not with --audio: pick one",
       alias: "v",
     },
     "video-legacy": {
@@ -701,12 +926,16 @@ export default defineCommand({
     },
     audio: {
       type: "string",
-      description: "Path to an audio file (MP3, WAV, M4A)",
+      description: "Path to an audio file (MP3, WAV, M4A). Not with --video: pick one",
       alias: "a",
     },
     "skip-transcribe": {
       type: "boolean",
       description: "Skip whisper transcription",
+    },
+    "keep-original": {
+      type: "boolean",
+      description: "Copy the --video file as is, without converting it to H.264 MP4",
     },
     model: {
       type: "string",
@@ -722,10 +951,15 @@ export default defineCommand({
       type: "boolean",
       description: "Disable interactive prompts (for CI/agents)",
     },
+    agent: {
+      type: "boolean",
+      hidden: true,
+      description: "Deprecated alias; default init is the centered blank",
+    },
     "skip-skills": {
       type: "boolean",
       description:
-        "[temporarily ignored] init always checks AI skills against GitHub while the skills.sh registry catches up; set HYPERFRAMES_SKIP_SKILLS=1 to opt out (CI/tests)",
+        "Leave AI skills alone. Without it, init lists the missing core skills and where they go (~/.agents/skills, plus ~/.claude/skills and other agents' skill folders that already exist), asks first in a terminal, and installs them for every project. Also HYPERFRAMES_SKIP_SKILLS=1",
     },
     tailwind: {
       type: "boolean",
@@ -734,85 +968,64 @@ export default defineCommand({
     resolution: {
       type: "string",
       description:
-        "Canvas resolution preset: landscape (1920x1080), portrait (1080x1920), landscape-4k (3840x2160), portrait-4k (2160x3840), square (1080x1080), square-4k (2160x2160). Aliases: 1080p, 4k, uhd, 1080p-square, square-1080p, 4k-square. Default: keep template dimensions (typically 1920x1080).",
+        "Canvas resolution preset: landscape (1920x1080), portrait (1080x1920), landscape-4k (3840x2160), portrait-4k (2160x3840), square (1080x1080), square-4k (2160x2160), landscape-1440p (2560x1440), portrait-1440p (1440x2560), square-1440p (1440x1440). Aliases: 1080p, 4k, uhd, 1440p, qhd, 1080p-square, square-1080p, 4k-square, 1440p-portrait, 1440p-square. Default: a --video clip's own shape as it plays, 1080 on the short side (4:3 -> 1440x1080), else the template's dimensions (typically 1920x1080).",
     },
     skill: {
       type: "string",
       description:
-        "Owning authoring workflow slug (e.g. product-launch-video). Stamped into " +
+        "Owning authoring skill slug (e.g. hyperframes). Stamped into " +
         "hyperframes.json so every render of this project is attributed to it on " +
-        "anonymous telemetry, without re-passing --skill on each render. Ignored unless it is a slug.",
+        "usage telemetry, without re-passing --skill on each render. Ignored unless it is a slug.",
     },
   },
   async run({ args }) {
     if (args.template !== undefined) {
-      // Quote the value in case it looks flag-like — keeps the suggested
-      // command copy-pasteable.
-      console.error(
+      const template = args.template;
+      printFailureLine(() =>
         c.error(
-          `The --template flag was renamed to --example. Example:\n  npx hyperframes init ${args.name ?? "my-video"} --example "${args.template}"`,
+          `The --template flag was renamed to --example. Example:\n  npx hyperframes init ${pathArg(args.name ?? "my-video") ?? "<name>"} --example ${wordArg(template, "<example>")}`,
         ),
       );
-      failCommand();
+      failUsage();
     }
     if (args["video-legacy"] !== undefined) {
-      console.error(
+      const legacy = args["video-legacy"];
+      printFailureLine(() =>
         c.error(
-          `The -V short flag no longer maps to --video. Use --video (or -v). Example:\n  npx hyperframes init ${args.name ?? "my-video"} --video "${args["video-legacy"]}"`,
+          `The -V short flag no longer maps to --video. Use --video (or -v). Example:\n  npx hyperframes init ${pathArg(args.name ?? "my-video") ?? "<name>"} --video ${pathArg(legacy) ?? "<file>"}`,
         ),
       );
-      failCommand();
+      failUsage();
     }
     const exampleFlag = args.example;
-    if (exampleFlag?.startsWith("-")) {
-      console.error(c.error(`--example requires a value; received flag "${exampleFlag}" instead.`));
-      failCommand();
-    }
     const videoFlag = args.video;
     const audioFlag = args.audio;
     const skipTranscribe = args["skip-transcribe"] === true;
-    // Temporary measure while the skills.sh registry sync lags GitHub main: the
-    // `--skip-skills` FLAG is neutered so an agent (or user) that passes it can
-    // NOT dodge the GitHub skills freshness check. The "don't pass --skip-skills"
-    // guidance lives in SKILL.md, which ships through the same laggy skills.sh
-    // channel and can't be relied on to reach the agent — so the guarantee has to
-    // live in the CLI, the one channel that updates promptly (`npx
-    // hyperframes@latest`). CI and unit tests still opt out via the
-    // HYPERFRAMES_SKIP_SKILLS=1 env var, which the agent/user CLI path never sets.
-    // Revert to `args["skip-skills"] === true` once skills.sh catches up.
-    const skipSkills = process.env.HYPERFRAMES_SKIP_SKILLS === "1";
-    const skipSkillsFlagIgnored = args["skip-skills"] === true && !skipSkills;
+    const keepOriginal = args["keep-original"] === true;
+    const skipSkills = args["skip-skills"] === true || process.env.HYPERFRAMES_SKIP_SKILLS === "1";
     const tailwind = args.tailwind === true;
-    const nonInteractive = args["non-interactive"] === true;
+    const nonInteractive = args["non-interactive"] === true || args.agent === true;
     const modelFlag = args.model;
     const languageFlag = args.language;
     const initialTranscriptionModel = initialModelForLanguage(
       modelFlag ?? DEFAULT_MODEL,
       languageFlag,
     );
-    const interactive = !nonInteractive && process.stdout.isTTY === true;
-
-    if (skipSkillsFlagIgnored) {
-      console.log(
-        c.dim(
-          "Note: --skip-skills is temporarily ignored — init always checks AI skills " +
-            "against GitHub while the skills.sh registry catches up.",
-        ),
-      );
-    }
+    const interactive = !nonInteractive && !isUnattended();
 
     let resolutionPreset: CanvasResolution | undefined;
     if (args.resolution !== undefined) {
       resolutionPreset = normalizeResolutionFlag(args.resolution);
       if (!resolutionPreset) {
-        console.error(
+        printFailureLine((show) =>
           c.error(
-            `Invalid --resolution: "${args.resolution}". ` +
-              `Use one of: landscape, portrait, landscape-4k, portrait-4k, square, square-4k ` +
-              `(or aliases 1080p, 4k, uhd, 1080p-square, square-1080p, 4k-square).`,
+            `Invalid --resolution: "${show(String(args.resolution))}". ` +
+              `Use one of: landscape, portrait, landscape-4k, portrait-4k, square, square-4k, ` +
+              `landscape-1440p, portrait-1440p, square-1440p ` +
+              `(or aliases 1080p, 4k, uhd, 1440p, qhd, 1080p-square, square-1080p, 4k-square, 1440p-portrait, 1440p-square).`,
           ),
         );
-        failCommand();
+        failUsage();
       }
     }
 
@@ -820,28 +1033,26 @@ export default defineCommand({
     // Non-interactive mode — all inputs from flags, defaults where missing
     // -----------------------------------------------------------------------
     if (!interactive) {
-      if (!exampleFlag && !videoFlag && !audioFlag) {
-        console.error(
-          c.error(
-            "Non-interactive init requires --example, --video, or --audio. " +
-              "For an empty starter project, pass --example blank explicitly.",
-          ),
-        );
-        failCommand();
-      }
-
-      const templateId = exampleFlag ?? "blank";
+      const templateId = resolveScaffoldTemplateId(exampleFlag, Boolean(videoFlag || audioFlag));
       const name = args.name ?? "my-video";
       const destDir = resolve(name);
 
-      if (existsSync(destDir) && readdirSync(destDir).length > 0) {
-        console.error(c.error(`Directory already exists and is not empty: ${name}`));
+      const tooLong = nameTooLongMessage(destDir);
+      if (tooLong) {
+        console.error(c.error(tooLong));
+        failCommand();
+      }
+
+      if (holdsFilesBesideProjectConfigOrSources(destDir, [videoFlag, audioFlag])) {
+        printFailureLine((show) =>
+          c.error(`Directory already exists and is not empty: ${show(name)}`),
+        );
         failCommand();
       }
 
       if (videoFlag && audioFlag) {
         console.error(c.error("Cannot use --video and --audio together"));
-        failCommand();
+        failUsage();
       }
 
       // Validate source files before creating destDir so a failed run does
@@ -849,27 +1060,40 @@ export default defineCommand({
       // already validates in this order.
       const videoPath = videoFlag ? resolve(videoFlag) : undefined;
       if (videoPath && !existsSync(videoPath)) {
-        console.error(c.error(`Video file not found: ${videoFlag}`));
+        printFailureLine((show) => c.error(`Video file not found: ${show(String(videoFlag))}`));
         failCommand();
       }
       const audioPath = audioFlag ? resolve(audioFlag) : undefined;
       if (audioPath && !existsSync(audioPath)) {
-        console.error(c.error(`Audio file not found: ${audioFlag}`));
+        printFailureLine((show) => c.error(`Audio file not found: ${show(String(audioFlag))}`));
+        failCommand();
+      }
+      const leaving = await playlistLeavingItsFolder([videoPath, audioPath]);
+      if (leaving) {
+        printFailureLine((show) =>
+          c.error(
+            `${show(leaving)} is a playlist naming files outside its folder: pass the media file itself`,
+          ),
+        );
         failCommand();
       }
 
       mkdirSync(destDir, { recursive: true });
 
       let localVideoName: string | undefined;
+      let videoHasAudio = true;
       let videoDuration: number | undefined;
+      let videoSize: VideoMeta | undefined;
       let sourceFilePath: string | undefined;
 
       // Handle video
       if (videoPath) {
         sourceFilePath = videoPath;
-        const result = await handleVideoFile(videoPath, destDir, false);
+        const result = await handleVideoFile(videoPath, destDir, false, keepOriginal);
         localVideoName = result.localVideoName;
+        videoHasAudio = result.meta.hasAudio;
         videoDuration = result.meta.durationSeconds;
+        videoSize = result.meta;
         console.log(
           `Video: ${result.meta.width}x${result.meta.height}, ${result.meta.durationSeconds.toFixed(1)}s`,
         );
@@ -878,8 +1102,10 @@ export default defineCommand({
       // Handle audio
       if (audioPath) {
         sourceFilePath = audioPath;
-        copyFileSync(audioPath, resolve(destDir, basename(audioPath)));
-        console.log(`Audio: ${basename(audioPath)}`);
+        copyIntoProjectUnlessAlreadyThere(audioPath, resolve(destDir, basename(audioPath)));
+        const { getMediaDurationSeconds } = await import("../whisper/transcribe.js");
+        videoDuration = getMediaDurationSeconds(audioPath) ?? undefined;
+        console.log(`Audio: ${terminalText(basename(audioPath))}`);
       }
 
       // Transcribe
@@ -899,51 +1125,63 @@ export default defineCommand({
           );
           if (!videoDuration) videoDuration = result.durationSeconds;
         } catch (err) {
-          console.log(`Transcription skipped: ${err instanceof Error ? err.message : err}`);
+          console.log(
+            `Transcription skipped: ${terminalLines(err instanceof Error ? err.message : String(err))}`,
+          );
         }
       }
 
       // Scaffold
       try {
+        const media: InitMediaOptions = {
+          video: localVideoName ? { filename: localVideoName, hasAudio: videoHasAudio } : undefined,
+          audio: audioPath ? { filename: basename(audioPath) } : undefined,
+          durationSeconds: videoDuration,
+        };
         await scaffoldProject(
           destDir,
           basename(destDir),
           templateId,
-          localVideoName,
-          videoDuration,
+          media,
           tailwind,
-          resolutionPreset,
+          resolutionPreset ?? clipFrame(templateId, videoSize),
           args.skill,
         );
       } catch (err) {
-        console.error(
+        printFailureLine((show) =>
           c.error(
-            `Failed to scaffold example "${templateId}": ${err instanceof Error ? err.message : err}`,
+            `Failed to scaffold example "${show(templateId)}": ${show(err instanceof Error ? err.message : String(err))}`,
           ),
         );
         console.error(c.dim("Use --example blank for offline use."));
         failCommand();
       }
-      trackInitTemplate(templateId, { tailwind });
-      const transcriptFile = resolve(destDir, "transcript.json");
-      if (existsSync(transcriptFile)) {
-        await patchTranscript(destDir, transcriptFile);
-      }
+      await finishScaffold(destDir, templateId, tailwind);
 
-      console.log(c.success(`Created ${c.accent(name + "/")}`));
+      console.log(c.success(`Created ${c.accent(terminalText(name) + "/")}`));
       for (const f of readdirSync(destDir).filter((f) => !f.startsWith("."))) {
-        console.log(`  ${c.accent(f)}`);
+        console.log(`  ${c.accent(terminalText(f))}`);
       }
 
       if (!skipSkills) {
-        await keepSkillsCurrent(destDir);
+        await keepSkillsCurrent(destDir, false);
       }
 
+      const shownName = pathArg(name);
+      const inFolder = (command: string) =>
+        shownName === null
+          ? c.accent(command)
+          : `${c.accent(`cd ${shownName}`)} && ${c.accent(command)}`;
+      const renderToolsWarning = missingRenderToolsWarning();
+      if (renderToolsWarning) console.log(c.warn(terminalText(renderToolsWarning)));
+
       console.log();
-      console.log("Get started:");
+      console.log(shownName === null ? "Get started, from the project folder:" : "Get started:");
       console.log();
       if (skipSkills) {
-        console.log(`  ${c.accent("1.")} Install AI coding skills (one-time):`);
+        console.log(
+          `  ${c.accent("1.")} For the user: use your HyperFrames plugin, or install standalone skills with:`,
+        );
         console.log(`     ${c.accent("npx hyperframes skills update")}`);
       } else {
         console.log(
@@ -953,25 +1191,27 @@ export default defineCommand({
       console.log();
       console.log(`  ${c.accent("2.")} Open this project with your AI coding agent:`);
       console.log(
-        `     ${c.accent(`cd ${name}`)} then start ${c.accent("Claude Code")}, ${c.accent("Cursor")}, or your preferred agent`,
+        `     ${shownName === null ? "From the project folder, start" : `${c.accent(`cd ${shownName}`)} then start`} ${c.accent("Claude Code")}, ${c.accent("Cursor")}, or your preferred agent`,
       );
       console.log();
       console.log(`  ${c.accent("3.")} Try a starter prompt:`);
       console.log(
         `     ${c.dim('"Using /hyperframes, create a 15-second intro about [your topic]"')}`,
       );
-      console.log(`     ${c.dim("More patterns: hyperframes.heygen.com/prompting/overview")}`);
+      console.log(
+        `     ${c.dim(`More patterns: ${cliSourced("https://hyperframes.heygen.com/prompting/overview")}`)}`,
+      );
       console.log();
       console.log(`  ${c.accent("4.")} Preview in the browser:`);
-      console.log(`     ${c.accent(`cd ${name}`)} && ${c.accent("npm run dev")}`);
+      console.log(`     ${inFolder("npm run dev")}`);
       console.log();
       console.log(`  ${c.accent("5.")} Check the composition:`);
-      console.log(`     ${c.accent(`cd ${name}`)} && ${c.accent("npm run check")}`);
+      console.log(`     ${inFolder("npm run check")}`);
       console.log();
       console.log(`  ${c.accent("6.")} Render to MP4 when ready:`);
-      console.log(`     ${c.accent(`cd ${name}`)} && ${c.accent("npm run render")}`);
+      console.log(`     ${inFolder("npm run render")}`);
       console.log();
-      console.log(`  ${c.dim("Full docs: hyperframes.heygen.com")}`);
+      console.log(`  ${c.dim(`Full docs: ${cliSourced("https://hyperframes.heygen.com")}`)}`);
       return;
     }
 
@@ -1001,9 +1241,16 @@ export default defineCommand({
 
     const destDir = resolve(name);
 
-    if (existsSync(destDir) && readdirSync(destDir).length > 0) {
+    const tooLong = nameTooLongMessage(destDir);
+    if (tooLong) {
+      clack.log.error(tooLong);
+      clack.cancel("Setup cancelled.");
+      failCommand();
+    }
+
+    if (holdsFilesBesideProjectConfigOrSources(destDir, [videoFlag, audioFlag])) {
       const overwrite = await clack.confirm({
-        message: `Directory ${c.accent(name)} already exists and is not empty. Overwrite?`,
+        message: `Directory ${c.accent(terminalText(name))} already exists and is not empty. Overwrite?`,
         initialValue: false,
       });
       if (clack.isCancel(overwrite) || !overwrite) {
@@ -1013,33 +1260,46 @@ export default defineCommand({
     }
 
     // 2. Video/audio file handling (only via --video/--audio flags, no interactive prompt)
+    if (videoFlag && audioFlag) {
+      clack.log.error("Cannot use --video and --audio together");
+      clack.cancel("Setup cancelled.");
+      failUsage();
+    }
     let localVideoName: string | undefined;
+    let videoHasAudio = true;
     let sourceFilePath: string | undefined;
     let videoDuration: number | undefined;
+    let videoSize: VideoMeta | undefined;
 
     if (videoFlag) {
       const videoPath = resolve(videoFlag);
       if (!existsSync(videoPath)) {
-        clack.log.error(`File not found: ${videoFlag}`);
+        clack.log.error(`File not found: ${terminalText(videoFlag)}`);
         clack.cancel("Setup cancelled.");
         failCommand();
       }
+      await refuseInteractive(videoPath);
       mkdirSync(destDir, { recursive: true });
       sourceFilePath = videoPath;
-      const result = await handleVideoFile(videoPath, destDir, true);
+      const result = await handleVideoFile(videoPath, destDir, true, keepOriginal);
       localVideoName = result.localVideoName;
+      videoHasAudio = result.meta.hasAudio;
       videoDuration = result.meta.durationSeconds;
+      videoSize = result.meta;
     } else if (audioFlag) {
       const audioPath = resolve(audioFlag);
       if (!existsSync(audioPath)) {
-        clack.log.error(`File not found: ${audioFlag}`);
+        clack.log.error(`File not found: ${terminalText(audioFlag)}`);
         clack.cancel("Setup cancelled.");
         failCommand();
       }
+      await refuseInteractive(audioPath);
       mkdirSync(destDir, { recursive: true });
       sourceFilePath = audioPath;
-      copyFileSync(audioPath, resolve(destDir, basename(audioPath)));
-      clack.log.info(`Audio copied to ${c.accent(basename(audioPath))}`);
+      copyIntoProjectUnlessAlreadyThere(audioPath, resolve(destDir, basename(audioPath)));
+      const { getMediaDurationSeconds } = await import("../whisper/transcribe.js");
+      videoDuration = getMediaDurationSeconds(audioPath) ?? undefined;
+      clack.log.info(`Audio copied to ${c.accent(terminalText(basename(audioPath)))}`);
     }
 
     // 2b. Transcribe if we have a source file with audio (via flags)
@@ -1064,10 +1324,10 @@ export default defineCommand({
         try {
           const { ensureWhisper, ensureModel } = await import("../whisper/manager.js");
           await ensureWhisper({
-            onProgress: (msg) => spin.message(msg),
+            onProgress: (msg) => spin.message(terminalText(msg)),
           });
           await ensureModel(initialTranscriptionModel, {
-            onProgress: (msg) => spin.message(msg),
+            onProgress: (msg) => spin.message(terminalText(msg)),
           });
 
           spin.message("Transcribing audio...");
@@ -1075,7 +1335,7 @@ export default defineCommand({
           const transcribeResult = await runTranscribe(sourceFilePath, destDir, {
             model: modelFlag,
             language: languageFlag,
-            onProgress: (msg) => spin.message(msg),
+            onProgress: (msg) => spin.message(terminalText(msg)),
           });
           spin.stop(
             c.success(
@@ -1083,7 +1343,11 @@ export default defineCommand({
             ),
           );
         } catch (err) {
-          spin.stop(c.dim(`Transcription skipped: ${err instanceof Error ? err.message : err}`));
+          spin.stop(
+            c.dim(
+              `Transcription skipped: ${terminalLines(err instanceof Error ? err.message : String(err))}`,
+            ),
+          );
         }
       }
     }
@@ -1091,8 +1355,8 @@ export default defineCommand({
     // 3. Pick example — skip prompt if --example was provided
     let templateId: string;
 
-    if (exampleFlag) {
-      templateId = exampleFlag;
+    if (exampleFlag || videoFlag || audioFlag) {
+      templateId = resolveScaffoldTemplateId(exampleFlag, Boolean(videoFlag || audioFlag));
     } else {
       // Resolve full template list (bundled + remote)
       const allTemplates = await resolveTemplateList();
@@ -1101,8 +1365,8 @@ export default defineCommand({
         message: "Pick an example",
         options: allTemplates.map((t: TemplateOption) => ({
           value: t.id,
-          label: t.label,
-          hint: t.source === "remote" ? `${t.hint} (download)` : t.hint,
+          label: terminalText(t.label),
+          hint: terminalText(t.source === "remote" ? `${t.hint} (download)` : t.hint),
         })),
         initialValue: defaultTemplate,
       });
@@ -1117,49 +1381,52 @@ export default defineCommand({
     const spin = clack.spinner();
     const isBundled = BUNDLED_TEMPLATES.some((t) => t.id === templateId);
     if (!isBundled) {
-      spin.start(`Downloading example ${c.accent(templateId)}...`);
+      spin.start(`Downloading example ${c.accent(terminalText(templateId))}...`);
     }
     try {
+      const media: InitMediaOptions = {
+        video: localVideoName ? { filename: localVideoName, hasAudio: videoHasAudio } : undefined,
+        audio: audioFlag ? { filename: basename(audioFlag) } : undefined,
+        durationSeconds: videoDuration,
+      };
       await scaffoldProject(
         destDir,
         name,
         templateId,
-        localVideoName,
-        videoDuration,
+        media,
         tailwind,
-        resolutionPreset,
+        resolutionPreset ?? clipFrame(templateId, videoSize),
         args.skill,
       );
       if (!isBundled) {
-        spin.stop(c.success(`Downloaded ${templateId}`));
+        spin.stop(c.success(`Downloaded ${terminalText(templateId)}`));
       }
     } catch (err) {
       if (!isBundled) {
         spin.stop(c.error("Download failed"));
       }
       clack.log.error(
-        `${err instanceof Error ? err.message : err}\n${c.dim("Use --example blank for offline use.")}`,
+        `${terminalLines(err instanceof Error ? err.message : String(err))}\n${c.dim("Use --example blank for offline use.")}`,
       );
       failCommand();
     }
-    trackInitTemplate(templateId, { tailwind });
-
     // 4b. Patch captions with transcript if available
-    const transcriptFile = resolve(destDir, "transcript.json");
-    if (existsSync(transcriptFile)) {
-      await patchTranscript(destDir, transcriptFile);
-    }
+    await finishScaffold(destDir, templateId, tailwind);
 
     const files = readdirSync(destDir);
-    clack.note(files.map((f) => c.accent(f)).join("\n"), c.success(`Created ${name}/`));
+    clack.note(
+      files.map((f) => c.accent(terminalText(f))).join("\n"),
+      c.success(`Created ${terminalText(name)}/`),
+    );
 
-    // Check skills against GitHub and refresh only what's stale — the core set
-    // plus anything already installed; workflow skills install on demand. The
-    // --skip-skills flag is temporarily neutered (see above); CI/tests opt out
-    // via HYPERFRAMES_SKIP_SKILLS=1.
+    // Install the core set if it is missing; installed skills are left alone.
+    // --skip-skills (or HYPERFRAMES_SKIP_SKILLS=1) leaves skills alone.
     if (!skipSkills) {
-      await keepSkillsCurrent(destDir);
+      await keepSkillsCurrent(destDir, true);
     }
+
+    const renderToolsWarning = missingRenderToolsWarning();
+    if (renderToolsWarning) clack.log.warn(terminalText(renderToolsWarning));
 
     // Auto-launch studio preview
     clack.log.info("Opening studio preview...");

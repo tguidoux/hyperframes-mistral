@@ -1,47 +1,36 @@
 ---
 title: "Text Along a Path"
 description: "Handwriting flowing along any SVG path with a per-character reveal; the path is the only geometry input"
+mode: "frame"
 ---
 
+import { CatalogDetail, CatalogSlot } from "/snippets/catalog-detail.jsx";
 import { InstallCommand } from "/snippets/install-command.jsx";
 
-<iframe
-  className="w-full aspect-video rounded-xl border-0 bg-zinc-100 dark:bg-zinc-800"
-  title="hw-path-text preview"
-  loading="lazy"
-  srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;overflow:hidden;background:transparent}hyperframes-player{display:block;width:100%;height:100%}</style><script src="https://cdn.jsdelivr.net/npm/@hyperframes/player@latest/dist/hyperframes-player.global.js"><\/script></head><body><script>fetch("/public/catalog/blocks/hw-path-text.json").then(function(r){return r.json()}).then(function(d){var p=document.createElement("hyperframes-player");p.setAttribute("srcdoc",d.html);p.setAttribute("controls","");p.setAttribute("autoplay","");p.setAttribute("loop","");p.setAttribute("muted","");p.setAttribute("poster","https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/hw-path-text.png");document.body.appendChild(p)});<\/script></body></html>`}
-/>
+<div className="hf-ve-static-head not-prose">
+  <h1>Text Along a Path</h1>
+  <p>Handwriting flowing along any SVG path with a per-character reveal; the path is the only geometry input</p>
+  <div className="mt-4 flex flex-wrap items-center gap-3">
+    <a href="https://hyperframes.studio/agent?send=1&amp;src=docs-block-hw-path-text&amp;prompt=Make%20a%20video%20with%20the%20Text%20Along%20a%20Path%20block" className="inline-flex items-center rounded-full bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-500 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200">Use this in Studio, free →</a>
+    <span className="text-sm text-zinc-600 dark:text-zinc-400">Opens Studio with this block in the prompt · no credit card</span>
+  </div>
+</div>
 
-## Install
+<CatalogDetail
+  previewSrc="/public/catalog/blocks/hw-path-text.json"
+  compositionId="hw-path-text"
+  compositionSrc="compositions/hw-path-text.html"
+  title="Text Along a Path"
+  variables={[]}
+  meta={{"duration":6,"width":1920,"height":1080,"category":"Typography & Text","badge":"Stable","codeLines":194}}
+  attribution={{"path":"registry/blocks/hw-path-text","tags":["handwritten","typography","path","overlay"]}}
+  hasCode
+  rawUrl="https://raw.githubusercontent.com/heygen-com/hyperframes/main/registry/blocks/hw-path-text/hw-path-text.html"
+>
 
-<InstallCommand command="npx hyperframes add hw-path-text" item="hw-path-text" />
+<CatalogSlot slot="code">
 
-That writes `compositions/hw-path-text.html`, plus 1 supporting file under `assets/fonts/`.
-
-## Add it to your video
-
-It runs for 6 seconds at 1920×1080. Paste this into your composition:
-
-```html index.html
-<div
-  data-composition-id="hw-path-text"
-  data-composition-src="compositions/hw-path-text.html"
-  data-start="0"
-  data-duration="6"
-  data-track-index="1"
-  data-width="1920"
-  data-height="1080"
-></div>
-```
-
-Move it in time with `data-start`. Put it on a different timeline row with
-`data-track-index`. See [data attributes](/concepts/data-attributes) for the rest.
-
-## Source
-
-<Accordion title={`hw-path-text.html`}>
-
-```html
+```html hw-path-text.html
 <!doctype html>
 <html lang="en">
   <head>
@@ -190,8 +179,10 @@ Move it in time with `data-start`. Put it on a different timeline row with
           });
         };
 
-        document.getElementById("hw-pt-path").setAttribute("d", CONFIG.d);
-        if (CONFIG.showGuide) document.getElementById("hw-pt-guide").setAttribute("d", CONFIG.d);
+        var pathEl = document.getElementById("hw-pt-path");
+        var guide = document.getElementById("hw-pt-guide");
+        pathEl.setAttribute("d", CONFIG.d);
+        if (CONFIG.showGuide) guide.setAttribute("d", CONFIG.d);
         document.getElementById("hw-pt-text").setAttribute("font-size", CONFIG.fontSize);
 
         /* per-char tspans along the path */
@@ -206,7 +197,6 @@ Move it in time with `data-start`. Put it on a different timeline row with
         var tl = gsap.timeline({ paused: true });
 
         /* guide draws first, then the handwriting types along it */
-        var guide = document.getElementById("hw-pt-guide");
         if (CONFIG.showGuide) {
           var glen = guide.getTotalLength();
           gsap.set(guide, { strokeDasharray: "2 14", strokeDashoffset: glen });
@@ -237,7 +227,38 @@ Move it in time with `data-start`. Put it on a different timeline row with
 </html>
 ```
 
-</Accordion>
+</CatalogSlot>
+
+<CatalogSlot slot="install">
+
+<InstallCommand command="npx hyperframes add hw-path-text" item="hw-path-text" />
+
+That writes `compositions/hw-path-text.html`, plus 1 supporting file under `assets/fonts/`.
+
+</CatalogSlot>
+
+</CatalogDetail>
+
+<div data-static-slot="docs" className="prose prose-gray dark:prose-invert">
+
+## Add it to your video
+
+It runs for 6 seconds at 1920×1080. Paste this into your composition:
+
+```html index.html
+<div
+  data-composition-id="hw-path-text"
+  data-composition-src="compositions/hw-path-text.html"
+  data-start="0"
+  data-duration="6"
+  data-track-index="1"
+  data-width="1920"
+  data-height="1080"
+></div>
+```
+
+Move it in time with `data-start`. Put it on a different timeline row with
+`data-track-index`. See [data attributes](/concepts/data-attributes) for the rest.
 
 {/* hf:generated-footer */}
 
@@ -246,5 +267,7 @@ Tagged `handwritten` `typography` `path` `overlay`.
 ## Related topics
 
 - [Browse the complete Catalog](/catalog)
-- [Add assets and Catalog items in Studio](/studio/assets-and-blocks)
-- [Build a richer composition](/go-further)
+- [Add assets and Catalog items in the browser editor](/studio/assets-and-blocks)
+- [Put blocks together into one video](/concepts/compositions)
+
+</div>

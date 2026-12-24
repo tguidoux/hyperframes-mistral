@@ -8,32 +8,50 @@
  *  - onIframeLoad             — orchestrates initializeAdapter with a message-based fallback
  */
 
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
+import { rootLevelClips } from "@hyperframes/core/timeline-lanes";
 import { liveTime, usePlayerStore } from "../store/playerStore";
 import type { TimelineElement } from "../store/playerStore";
 import type { PlaybackAdapter, IframeWindow } from "../lib/playbackTypes";
-import { readTimelineDurationFromDocument } from "../lib/timelineDOM";
-import { buildMissingCompositionElements } from "../lib/timelineIframeHelpers";
+import { readRootDeclaredDuration, readTimelineDurationFromDocument } from "../lib/timelineDOM";
+import { buildMissingCompositionElements, manifestTimelines } from "../lib/timelineIframeHelpers";
 import { acceptedRuntimeMessageFps } from "../lib/runtimeProtocol";
 import {
+  previewClipManifest,
+  previewClipParents,
+  previewFrameOpaque,
+  readPreviewDocumentCopy,
+  samePreviewLoad,
+} from "../lib/previewChannel";
+import { inOrder, writesWaiting } from "../../hooks/sealedTimingQueue";
+import { useLinkedClipPreferences } from "../../utils/linkedClipPreferences";
+import {
   buildTimelineElementsFromClips,
+  fallbackTimelineFromDom,
+  syncManifestTimeline,
   clipTreeParentMap,
   collectSubCompositionDomChildren,
   collectSubCompositionHostState,
   hydrateTimelineFromPreview,
   isPreviewReadinessMessage,
   safeContentDocument,
+  declaredDurationSeconds,
   sanitizeDurationSeconds,
   seekAdapterToRestorePoint,
   syncAdapterDuration,
-  withImplicitDomLayers,
   type RuntimeTimelineMessage,
+  type SealedTimelineRead,
 } from "./timelineSyncHydration";
+import {
+  landTimelineRevision,
+  nextTimelineRevision,
+  supersedeTimelineReads,
+} from "../lib/timelineRevision";
 
 // Re-exported for the tests and callers that have always imported it from here.
 export { resolveReloadSeekTime } from "./timelineSyncHydration";
 
-interface UseTimelineSyncCallbacksParams {
+export interface UseTimelineSyncCallbacksParams {
   iframeRef: React.RefObject<HTMLIFrameElement | null>;
   probeIntervalRef: React.MutableRefObject<ReturnType<typeof setInterval> | undefined>;
   pendingSeekRef: React.MutableRefObject<number | null>;
@@ -42,10 +60,26 @@ interface UseTimelineSyncCallbacksParams {
   syncTimelineElements: (elements: TimelineElement[], nextDuration?: number) => void;
   setDuration: (v: number) => void;
   setCurrentTime: (v: number) => void;
-  setTimelineReady: (v: boolean) => void;
+  requestTimelineReady: (doc: Document | null) => void;
   setIsPlaying: (v: boolean) => void;
   attachIframeShortcutListeners: () => void;
   applyPreviewAudioState: () => void;
+  /**
+   * Fires once the restore-seek is issued and owns when `commit` (the store hydration) runs.
+   * The default reveals the iframe and commits at once; a shadow reload defers it to promotion.
+   */
+  onAdapterReady?: (
+    iframe: HTMLIFrameElement | null,
+    context: number | undefined,
+    commit: () => void,
+  ) => void;
+  /** False when the load for `context` was superseded: it must then cause no side effects. */
+  isCurrent?: (context?: number) => boolean;
+  /** Fires when no adapter appeared within the wait window. */
+  onLoadGiveUp?: (context?: number) => void;
+  hostOwnsDeadline?: boolean;
+  /** The frame on screen, when it is not this hook's own (a shadow, hidden until promoted). */
+  liveFrame?: () => HTMLIFrameElement | null;
 }
 
 /**
@@ -62,16 +96,56 @@ interface UseTimelineSyncCallbacksParams {
  * resets currentTime on project switch. Invariant: an edit NEVER moves the
  * playhead (the clamp below is the one sanctioned move — content shrank past it).
  */
-/**
- * Undo the `visibility: hidden` that refreshPlayer sets across a full reload.
- * Safe to call when the iframe was never hidden (idempotent no-op). Every reload
- * completion + failure path funnels through here so the preview can never get
- * stuck invisible.
- */
+/** Undo a hidden `visibility` on an iframe; idempotent no-op otherwise. */
 export function revealIframe(iframe: HTMLIFrameElement | null): void {
   if (iframe && iframe.style.visibility === "hidden") {
     iframe.style.visibility = "";
   }
+}
+
+function revealAndCommit(
+  iframe: HTMLIFrameElement | null,
+  _context: number | undefined,
+  commit: () => void,
+): void {
+  revealIframe(iframe);
+  commit();
+}
+
+export type PreviewIframeRole = "live" | "shadow";
+
+export interface PreviewIframeSlot {
+  gen: number;
+  role: PreviewIframeRole;
+  url?: string;
+}
+
+/** Queue a hidden shadow slot for the reload URL, replacing any earlier unpromoted shadow. */
+export function planShadowReload(
+  slots: PreviewIframeSlot[],
+  nextGen: number,
+  url: string,
+): PreviewIframeSlot[] {
+  const live = slots.find((slot) => slot.role === "live");
+  return live ? [live, { gen: nextGen, role: "shadow", url }] : [{ gen: nextGen, role: "live" }];
+}
+
+export function planShadowAlone(nextGen: number, url: string): PreviewIframeSlot[] {
+  return [{ gen: nextGen, role: "shadow", url }];
+}
+
+/** Drop any pending shadow; the live slot (and its key) is untouched. */
+export function planShadowDiscard(slots: PreviewIframeSlot[]): PreviewIframeSlot[] {
+  return slots.filter((slot) => slot.role === "live");
+}
+
+/** Atomically make the ready shadow the only (live) slot; a stale readyGen is a no-op. */
+export function planShadowPromotion(
+  slots: PreviewIframeSlot[],
+  readyGen: number,
+): PreviewIframeSlot[] {
+  const ready = slots.find((slot) => slot.gen === readyGen && slot.role === "shadow");
+  return ready ? [{ ...ready, role: "live" }] : slots;
 }
 
 /**
@@ -90,11 +164,30 @@ export function revealIframe(iframe: HTMLIFrameElement | null): void {
 export function resolveTimelineTotalDuration(input: {
   manifestDurationSeconds: number;
   authoredRootDurationSeconds: number;
+  declaredRootSeconds?: number;
 }): number {
   return Math.max(
     sanitizeDurationSeconds(input.manifestDurationSeconds),
     sanitizeDurationSeconds(input.authoredRootDurationSeconds),
+    declaredDurationSeconds(input.declaredRootSeconds ?? 0),
   );
+}
+
+function compositionRowDuration(doc: Document | null, previewDuration: number): number {
+  return (
+    declaredDurationSeconds(readRootDeclaredDuration(doc)) ||
+    sanitizeDurationSeconds(readTimelineDurationFromDocument(doc)) ||
+    sanitizeDurationSeconds(previewDuration)
+  );
+}
+
+/** A same-origin frame's clip tree, read in place; a frame that refuses the read has none. */
+function openClipParents(iframe: HTMLIFrameElement | null): Map<string, string> {
+  try {
+    return clipTreeParentMap(iframe?.contentWindow ?? null);
+  } catch {
+    return new Map();
+  }
 }
 
 export function useTimelineSyncCallbacks({
@@ -106,29 +199,35 @@ export function useTimelineSyncCallbacks({
   syncTimelineElements,
   setDuration,
   setCurrentTime,
-  setTimelineReady,
+  requestTimelineReady,
   setIsPlaying,
   attachIframeShortcutListeners,
   applyPreviewAudioState,
+  onAdapterReady = revealAndCommit,
+  isCurrent,
+  onLoadGiveUp,
+  hostOwnsDeadline,
+  liveFrame,
 }: UseTimelineSyncCallbacksParams) {
+  const onScreen = useCallback(
+    () => (liveFrame ? liveFrame() : iframeRef.current),
+    [liveFrame, iframeRef],
+  );
   // Convert a runtime timeline message (from iframe postMessage) into TimelineElements
-  const processTimelineMessage = useCallback(
-    (data: RuntimeTimelineMessage) => {
-      if (!data.clips || data.clips.length === 0) {
-        return;
-      }
-
+  const applyTimelineMessage = useCallback(
+    (
+      data: RuntimeTimelineMessage,
+      iframeDoc: Document | null,
+      parentMap: Map<string, string>,
+      iframe: HTMLIFrameElement | null,
+      previewDuration: number,
+      revision: number,
+    ) => {
+      // A read lands only from the frame on screen, and only over nothing newer.
+      if (iframe !== onScreen() || !landTimelineRevision(revision)) return false;
       usePlayerStore.getState().setClipManifest(data.clips);
-
-      // Show root-level clips: no parentCompositionId, OR parent is a "phantom wrapper"
-      const clipCompositionIds = new Set(data.clips.map((c) => c.compositionId).filter(Boolean));
-      const filtered = data.clips.filter(
-        (clip) => !clip.parentCompositionId || !clipCompositionIds.has(clip.parentCompositionId),
-      );
-      const iframeDoc = safeContentDocument(iframeRef.current);
-
+      const filtered = rootLevelClips(data.clips);
       try {
-        const parentMap = clipTreeParentMap(iframeRef.current?.contentWindow ?? null);
         const domClipChildren = collectSubCompositionDomChildren(iframeDoc, data.clips, parentMap);
         usePlayerStore.getState().setClipParentMap(parentMap);
         usePlayerStore.getState().setDomClipChildren(domClipChildren);
@@ -136,30 +235,101 @@ export function useTimelineSyncCallbacks({
           .getState()
           .setSubCompositionHostState(collectSubCompositionHostState(iframeDoc, data.clips));
       } catch {
-        // cross-origin or __clipTree not available — maps stay empty
+        // A document the walk cannot read leaves the maps empty.
       }
 
-      const els = buildTimelineElementsFromClips(filtered, iframeDoc);
       // Clamp non-finite or absurdly large durations — the runtime can emit
       // Infinity when it detects a loop-inflated GSAP timeline without an
       // explicit data-duration on the root composition. Floor the manifest total
       // at the authored root `data-duration` so a runtime that measures only the
       // furthest clip end (shorter than the authored window) can't leave a stale,
       // too-short total in the transport (the "0:44/0:40" bug).
+      const fps = acceptedRuntimeMessageFps(data);
+      useLinkedClipPreferences.getState().setCompositionFps(fps);
       const newDuration = resolveTimelineTotalDuration({
-        manifestDurationSeconds: data.durationInFrames / acceptedRuntimeMessageFps(data),
+        manifestDurationSeconds: data.durationInFrames / fps,
         authoredRootDurationSeconds: readTimelineDurationFromDocument(iframeDoc),
+        declaredRootSeconds: readRootDeclaredDuration(iframeDoc),
       });
-      const timelineEls = withImplicitDomLayers(
+      // The composition's own row keeps its exact length; the transport total is frame-rounded.
+      const ownDuration = compositionRowDuration(iframeDoc, previewDuration) || newDuration;
+      const fallback = data.clips.length === 0 && iframeDoc !== null;
+      const els = fallback
+        ? fallbackTimelineFromDom(iframeDoc, iframe, ownDuration)
+        : buildTimelineElementsFromClips(filtered, iframeDoc);
+      syncManifestTimeline(
         els,
-        iframeDoc,
-        newDuration > 0 ? newDuration : usePlayerStore.getState().duration,
+        fallback ? Math.max(newDuration, ownDuration) : newDuration,
+        usePlayerStore.getState().duration,
+        syncTimelineElements,
       );
-      if (timelineEls.length > 0) {
-        syncTimelineElements(timelineEls, newDuration > 0 ? newDuration : undefined);
-      }
+      return true;
     },
-    [iframeRef, syncTimelineElements],
+    [onScreen, syncTimelineElements],
+  );
+
+  const addMissingCompositions = useCallback(
+    (doc: Document, timelines: Parameters<typeof buildMissingCompositionElements>[1]) => {
+      const { elements, duration } = usePlayerStore.getState();
+      const { missing, updatedEls, patched } = buildMissingCompositionElements(
+        doc,
+        timelines,
+        elements,
+        duration,
+      );
+      if (missing.length === 0 && !patched) return;
+      const finalIds = new Set(updatedEls.map((e) => e.id));
+      syncTimelineElements([...updatedEls, ...missing.filter((m) => !finalIds.has(m.id))]);
+    },
+    [syncTimelineElements],
+  );
+
+  // A sealed frame's rows bind to its document copy and clip tree from the editing port.
+  const sealedReads = useRef(new WeakMap<HTMLIFrameElement, (read: () => Promise<void>) => void>());
+  const readSealedNow = useCallback<SealedTimelineRead>(
+    (iframe, manifest, previewDuration) => {
+      let schedule = sealedReads.current.get(iframe);
+      if (!schedule)
+        sealedReads.current.set(iframe, (schedule = latestPerWindow(SEALED_READ_WINDOW_MS)));
+      const revision = nextTimelineRevision();
+      const sameLoad = samePreviewLoad(iframe);
+      schedule(async () => {
+        const read = readPreviewDocumentCopy(iframe, async (doc) => {
+          const [data, parents] = await facts;
+          // A frame its player removed is gone: callback refs keep it (promotion repoints them), the page does not.
+          if (!data || !iframe.isConnected || !sameLoad()) return;
+          if (applyTimelineMessage(data, doc, parents, iframe, previewDuration, revision) && doc)
+            addMissingCompositions(doc, manifestTimelines(data.clips));
+        });
+        const facts = Promise.all([manifest, previewClipParents(iframe)]);
+        await Promise.all([read, facts]);
+      });
+    },
+    [applyTimelineMessage, addMissingCompositions],
+  );
+  // A manifest taken before queued timing writes reached the frame would undo them on the timeline.
+  const readSealedTimeline = useCallback<SealedTimelineRead>(
+    (iframe, manifest, previewDuration) => {
+      if (!writesWaiting(iframe)) return readSealedNow(iframe, manifest, previewDuration);
+      inOrder(iframe, async () =>
+        readSealedNow(iframe, Promise.resolve(await previewClipManifest(iframe)), previewDuration),
+      );
+    },
+    [readSealedNow],
+  );
+
+  const processTimelineMessage = useCallback(
+    (data: RuntimeTimelineMessage) => {
+      if (!data.clips) return;
+      const iframe = iframeRef.current;
+      const previewDuration = getAdapter()?.getDuration() ?? 0;
+      if (iframe && previewFrameOpaque(iframe))
+        return readSealedTimeline(iframe, Promise.resolve(data), previewDuration);
+      const doc = safeContentDocument(iframe);
+      const parents = openClipParents(iframe);
+      applyTimelineMessage(data, doc, parents, iframe, previewDuration, nextTimelineRevision());
+    },
+    [iframeRef, getAdapter, readSealedTimeline, applyTimelineMessage],
   );
 
   const enrichMissingCompositions = useCallback(() => {
@@ -167,111 +337,143 @@ export function useTimelineSyncCallbacks({
       const iframe = iframeRef.current;
       const doc = iframe?.contentDocument;
       const iframeWin = iframe?.contentWindow as IframeWindow | null;
-      if (!doc || !iframeWin) return;
-
-      const currentEls = usePlayerStore.getState().elements;
-      const rootDuration = usePlayerStore.getState().duration;
-      const { missing, updatedEls, patched } = buildMissingCompositionElements(
-        doc,
-        iframeWin,
-        currentEls,
-        rootDuration,
-      );
-
-      if (missing.length > 0 || patched) {
-        // Dedup: ensure no missing element duplicates an existing one
-        const finalIds = new Set(updatedEls.map((e) => e.id));
-        const dedupedMissing = missing.filter((m) => !finalIds.has(m.id));
-        syncTimelineElements([...updatedEls, ...dedupedMissing]);
-      }
+      if (doc && iframeWin) addMissingCompositions(doc, iframeWin);
     } catch {}
-  }, [iframeRef, syncTimelineElements]);
+  }, [iframeRef, addMissingCompositions]);
 
-  const initializeAdapter = useCallback(() => {
-    const adapter = getAdapter();
-    if (!adapter || adapter.getDuration() <= 0) return false;
+  const initializeAdapter = useCallback(
+    (context?: number) => {
+      if (isCurrent && !isCurrent(context)) return true;
+      const adapter = getAdapter();
+      if (!adapter || adapter.getDuration() <= 0) return false;
 
-    adapter.pause();
-    const startTime = seekAdapterToRestorePoint(adapter, pendingSeekRef);
-    // The correct frame is now rendered — reveal the iframe that refreshPlayer hid
-    // for the reload, so the user sees the restored frame directly (never the raw
-    // all-clips DOM). Cleared unconditionally: any later failure path must not leave
-    // the preview stuck invisible.
-    revealIframe(iframeRef.current);
-    // Keep non-React listeners such as the capture link and time display in sync
-    // with the initial adapter seek on iframe load.
-    liveTime.notify(startTime);
-    syncAdapterDuration(adapter, setDuration);
-    setCurrentTime(startTime);
-    if (!isRefreshingRef.current) {
-      setTimelineReady(true);
-    }
-    isRefreshingRef.current = false;
-    setIsPlaying(false);
+      adapter.pause();
+      const startTime = seekAdapterToRestorePoint(adapter, pendingSeekRef, iframeRef.current);
+      const commit = () => {
+        // Keep non-React listeners such as the time display in sync
+        // with the initial adapter seek on iframe load.
+        liveTime.notify(startTime);
+        syncAdapterDuration(
+          adapter,
+          setDuration,
+          readRootDeclaredDuration(safeContentDocument(iframeRef.current)),
+        );
+        setCurrentTime(startTime);
+        if (!isRefreshingRef.current) {
+          // Enables Play from actual play-readiness, not just a known duration —
+          // a click before this resolves used to start the timeline with media,
+          // images or fonts still loading and never recover.
+          requestTimelineReady(safeContentDocument(iframeRef.current));
+        }
+        isRefreshingRef.current = false;
+        setIsPlaying(false);
 
-    hydrateTimelineFromPreview({
-      iframe: iframeRef.current,
-      adapter,
+        hydrateTimelineFromPreview({
+          iframe: iframeRef.current,
+          adapter,
+          processTimelineMessage,
+          readSealedTimeline,
+          enrichMissingCompositions,
+          applyPreviewAudioState,
+          attachIframeShortcutListeners,
+          syncTimelineElements,
+        });
+      };
+      onAdapterReady(iframeRef.current, context, commit);
+      return true;
+    },
+    [
+      getAdapter,
+      setDuration,
+      setCurrentTime,
+      requestTimelineReady,
+      setIsPlaying,
       processTimelineMessage,
+      readSealedTimeline,
       enrichMissingCompositions,
-      applyPreviewAudioState,
-      attachIframeShortcutListeners,
       syncTimelineElements,
-    });
-    return true;
-  }, [
-    getAdapter,
-    setDuration,
-    setCurrentTime,
-    setTimelineReady,
-    setIsPlaying,
-    processTimelineMessage,
-    enrichMissingCompositions,
-    syncTimelineElements,
-    attachIframeShortcutListeners,
-    applyPreviewAudioState,
-    iframeRef,
-    isRefreshingRef,
-    pendingSeekRef,
-  ]);
+      attachIframeShortcutListeners,
+      applyPreviewAudioState,
+      onAdapterReady,
+      isCurrent,
+      iframeRef,
+      isRefreshingRef,
+      pendingSeekRef,
+    ],
+  );
 
-  const onIframeLoad = useCallback(() => {
-    applyPreviewAudioState();
-    if (probeIntervalRef.current) clearInterval(probeIntervalRef.current);
+  // Drops the previous load's readiness listener so a superseded load cannot settle later.
+  const stopWaitingRef = useRef<(() => void) | null>(null);
 
-    // Fast path: adapter already available (in-place reloads, cached compositions)
-    if (initializeAdapter()) return;
+  const onIframeLoad = useCallback(
+    (context?: number) => {
+      if (onScreen() === iframeRef.current) supersedeTimelineReads();
+      const loadedDoc = safeContentDocument(iframeRef.current);
+      if (loadedDoc) usePlayerStore.getState().markPreviewLoadStep(loadedDoc);
+      applyPreviewAudioState();
+      if (probeIntervalRef.current) clearInterval(probeIntervalRef.current);
+      stopWaitingRef.current?.();
+      stopWaitingRef.current = null;
 
-    // The runtime posts "state" or "timeline" messages once ready.
-    // Listen for those instead of polling.
-    const iframe = iframeRef.current;
-    let settled = false;
+      // Fast path: adapter already available (in-place reloads, cached compositions)
+      if (initializeAdapter(context)) return;
 
-    const trySettle = () => {
-      if (settled) return;
-      if (initializeAdapter()) {
-        settled = true;
+      // The runtime posts "state" or "timeline" messages once ready.
+      // Listen for those instead of polling.
+      const iframe = iframeRef.current;
+      let settled = false;
+      let retryFrame = 0;
+      const stopWaiting = () => {
         window.removeEventListener("message", onMessage);
-        if (probeIntervalRef.current) clearInterval(probeIntervalRef.current);
-      }
-    };
+        cancelAnimationFrame(retryFrame);
+        if (stopWaitingRef.current === stopWaiting) stopWaitingRef.current = null;
+      };
 
-    const onMessage = (e: MessageEvent) => {
-      if (isPreviewReadinessMessage(e, iframe)) trySettle();
-    };
-    window.addEventListener("message", onMessage);
+      const trySettle = () => {
+        if (settled) return;
+        if (initializeAdapter(context)) {
+          settled = true;
+          stopWaiting();
+          if (probeIntervalRef.current) clearInterval(probeIntervalRef.current);
+          return;
+        }
+        cancelAnimationFrame(retryFrame);
+        retryFrame = requestAnimationFrame(trySettle);
+      };
 
-    // Safety net: if no message arrives within 5s, try one last time then give up.
-    probeIntervalRef.current = setTimeout(() => {
-      if (!settled) {
-        trySettle();
-      }
-      window.removeEventListener("message", onMessage);
-      // Never leave the preview stuck invisible if the runtime never settled
-      // (initializeAdapter reveals on success; this covers the give-up case).
-      revealIframe(iframeRef.current);
-    }, 5000) as unknown as ReturnType<typeof setInterval>;
-  }, [initializeAdapter, iframeRef, probeIntervalRef, applyPreviewAudioState]);
+      const onMessage = (e: MessageEvent) => {
+        if (isPreviewReadinessMessage(e, iframe)) trySettle();
+      };
+      window.addEventListener("message", onMessage);
+      stopWaitingRef.current = stopWaiting;
+      if (hostOwnsDeadline) return;
+
+      // Safety net: if no message arrives within 5s, try one last time then give up.
+      probeIntervalRef.current = setTimeout(() => {
+        if (!settled) {
+          trySettle();
+        }
+        stopWaiting();
+        if (!settled) onLoadGiveUp?.(context);
+        revealIframe(iframeRef.current);
+      }, 5000) as unknown as ReturnType<typeof setInterval>;
+    },
+    [
+      initializeAdapter,
+      iframeRef,
+      probeIntervalRef,
+      applyPreviewAudioState,
+      onLoadGiveUp,
+      hostOwnsDeadline,
+      onScreen,
+    ],
+  );
+
+  const cancelPendingLoad = useCallback(() => {
+    if (probeIntervalRef.current) clearInterval(probeIntervalRef.current);
+    stopWaitingRef.current?.();
+    stopWaitingRef.current = null;
+  }, [probeIntervalRef]);
 
   // Stable refs so mount-effect closures always call the latest version
   const processTimelineMessageRef = { current: processTimelineMessage };
@@ -284,5 +486,51 @@ export function useTimelineSyncCallbacks({
     enrichMissingCompositionsRef,
     initializeAdapter,
     onIframeLoad,
+    cancelPendingLoad,
+  };
+}
+
+/** A scrub posts a timeline per scene it parks or mounts; each read copies the whole frame document. */
+const SEALED_READ_WINDOW_MS = 200;
+
+/** Runs a read at once when none was asked for in the last window. Reads asked for sooner wait, and only the newest
+ * runs, a window after the first of them was asked for (or once the read under way ends), so a steady stream of
+ * asks is still read about once a window. */
+function latestPerWindow(windowMs: number, now = () => performance.now()) {
+  let running = false;
+  let next: (() => Promise<void>) | null = null;
+  let lastAsk = Number.NEGATIVE_INFINITY;
+  let waitingSince = Number.NEGATIVE_INFINITY;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const start = (read: () => Promise<void>) => {
+    running = true;
+    void read().finally(() => {
+      running = false;
+      if (next && timer === null) arm();
+    });
+  };
+  const arm = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(
+      () => {
+        timer = null;
+        if (running || !next) return;
+        const read = next;
+        next = null;
+        start(read);
+      },
+      Math.max(0, waitingSince + windowMs - now()),
+    );
+  };
+  return (read: () => Promise<void>) => {
+    const quiet = now() - lastAsk >= windowMs;
+    lastAsk = now();
+    if (quiet && !running && !next) return start(read);
+    if (!next) {
+      waitingSince = now();
+      next = read;
+      return arm();
+    }
+    next = read;
   };
 }

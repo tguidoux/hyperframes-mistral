@@ -67,6 +67,30 @@ describe("background-removal/pipeline — buildEncoderArgs", () => {
     expect(args[rangeIdx + 1]).toBe("tv");
   });
 
+  it.each(["fast", "balanced", "best"] as const)(
+    "converts raw RGBA to the tagged BT.709 matrix at %s quality",
+    (quality) => {
+      const args = buildEncoderArgs("webm", 64, 64, 30, "/tmp/cutout.webm", quality);
+      const filter = args[args.indexOf("-vf") + 1];
+      expect(filter).toContain("out_color_matrix=bt709");
+      expect(filter).toContain("out_range=tv");
+      expect(args[args.indexOf("-pix_fmt") + 1]).toBe("rgba");
+      expect(args).toContain("yuva420p");
+    },
+  );
+
+  it("converts raw RGBA to the tagged BT.709 matrix for the ProRes mov", () => {
+    const args = buildEncoderArgs("mov", 64, 64, 30, "/tmp/cutout.mov");
+    const filter = args[args.indexOf("-vf") + 1];
+    expect(filter).toContain("out_color_matrix=bt709");
+    expect(filter).toContain("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709");
+  });
+
+  it("keeps the png output color path", () => {
+    const args = buildEncoderArgs("png", 64, 64, 30, "/tmp/cutout.png");
+    expect(args).not.toContain("-vf");
+  });
+
   it("webm quality presets map to crf 30/18/12", () => {
     const fast = buildEncoderArgs("webm", 1920, 1080, 30, "/tmp/o.webm", "fast");
     const balanced = buildEncoderArgs("webm", 1920, 1080, 30, "/tmp/o.webm", "balanced");
@@ -137,15 +161,27 @@ describe("background-removal/pipeline — resolveRenderTargets", () => {
     expect(tMov.bgFormat).toBe("mov");
   });
 
-  it("rejects --background-output for image inputs (no temporal pairing to do)", () => {
-    expect(() =>
-      resolveRenderTargets("/tmp/portrait.jpg", "/tmp/cutout.png", "/tmp/bg.png"),
-    ).toThrow(/--background-output is not supported for image inputs/);
+  it.each(["jpg", "jpeg", "png", "webp"])("allows a PNG plate for a %s still", (ext) => {
+    expect(resolveRenderTargets("portrait." + ext, "cutout.png", "plate.PNG")).toEqual({
+      inputKind: "image",
+      format: "png",
+      bgFormat: "png",
+    });
   });
 
-  it("rejects .png as the --background-output extension", () => {
-    // .png is only valid for single-image inputs, and image inputs themselves
-    // can't have a background-output anyway. So .png here is always a misuse.
+  it.each(["mov", "webm"])("rejects a %s plate for a still", (ext) => {
+    expect(() => resolveRenderTargets("portrait.jpg", "cutout.png", "plate." + ext)).toThrow(
+      /--background-output must be \.png/,
+    );
+  });
+
+  it.each(["./cutout.png", "./portrait.png"])("rejects a plate that would overwrite %s", (path) => {
+    expect(() => resolveRenderTargets("portrait.png", "cutout.png", path)).toThrow(
+      /different path/,
+    );
+  });
+
+  it("rejects .png as the background plate for video", () => {
     expect(() => resolveRenderTargets("/tmp/clip.mp4", "/tmp/fg.webm", "/tmp/bg.png")).toThrow(
       /--background-output must be \.webm or \.mov/,
     );

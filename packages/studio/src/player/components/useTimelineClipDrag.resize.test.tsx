@@ -4,9 +4,11 @@ import React, { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TimelineElement } from "../store/playerStore";
 import { usePlayerStore } from "../store/playerStore";
+import { usePreviewFrameStore } from "../store/previewFrameStore";
 import type { BlockedClipState, DraggedClipState, ResizingClipState } from "./useTimelineClipDrag";
 import { useTimelineClipDrag } from "./useTimelineClipDrag";
 import { mountReactHarness } from "../../hooks/domSelectionTestHarness";
+import { isTimelineMoving, TIMELINE_REST_MS } from "./timelineMotion";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -24,17 +26,22 @@ function el(id: string, over: Partial<TimelineElement> = {}): TimelineElement {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   document.body.innerHTML = "";
   usePlayerStore.getState().reset();
+  usePreviewFrameStore.setState({ time: null });
 });
 
 function renderResizeHarness(
   elements: TimelineElement[],
   selected: string[],
-  options: { wireGroupResize?: boolean } = {},
+  options: {
+    wireGroupResize?: boolean;
+    snap?: boolean;
+  } = {},
 ) {
   usePlayerStore.getState().setElements(elements);
-  usePlayerStore.setState({ timelineSnapEnabled: false });
+  usePlayerStore.setState({ timelineSnapEnabled: options.snap === true });
   usePlayerStore.getState().setSelectedElementIds(new Set(selected));
 
   const scroll = document.createElement("div");
@@ -91,6 +98,9 @@ function renderResizeHarness(
     },
     getResizeProjection() {
       return resizingClip?.groupPreview ?? [];
+    },
+    getResizingClip() {
+      return resizingClip;
     },
     getBlockedClip() {
       return blockedClipRef?.current ?? null;
@@ -214,6 +224,20 @@ describe("useTimelineClipDrag — single-clip resize (unchanged path)", () => {
     h.unmount();
   });
 
+  it("marks the timeline as moving on every trim move, so thumbnails hold their range", () => {
+    vi.useFakeTimers();
+    const a = el("a", { start: 0, duration: 2 });
+    const h = renderResizeHarness([a], []);
+    h.startResize(a, "end");
+    act(() => vi.advanceTimersByTime(TIMELINE_REST_MS));
+    expect(isTimelineMoving()).toBe(false);
+
+    h.movePointer(50);
+
+    expect(isTimelineMoving()).toBe(true);
+    h.unmount();
+  });
+
   it("does not let an older rejected resize roll back a newer optimistic gesture", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const a = el("a", { start: 0, duration: 2 });
@@ -233,6 +257,40 @@ describe("useTimelineClipDrag — single-clip resize (unchanged path)", () => {
     await act(async () => Promise.resolve());
 
     expect(h.storeById("a").duration).toBe(3);
+    errorSpy.mockRestore();
+    h.unmount();
+  });
+});
+
+describe("useTimelineClipDrag — a start trim of clips with automation", () => {
+  const automation =
+    '{"version":1,"lanes":[{"target":"volume","points":[{"t":0,"v":0},{"t":2,"v":1}]}]}';
+  const firstValue = (h: ReturnType<typeof renderResizeHarness>, id: string) =>
+    JSON.parse(h.storeById(id).automation!).lanes[0].points[0].v;
+
+  it.each([
+    ["one clip", []],
+    ["a group", ["a", "b"]],
+  ])("shifts the lanes of %s, and puts them back when the save fails", async (_kind, selected) => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const a = el("a", { start: 0, duration: 2, automation });
+    const b = el("b", { start: 5, duration: 2, track: 1, automation });
+    const h = renderResizeHarness([a, b], selected);
+    let refuse!: (error: Error) => void;
+    const saving = new Promise<void>((_resolve, reject) => (refuse = reject));
+    h.onResizeElement.mockReturnValueOnce(saving);
+    h.onResizeElements.mockReturnValueOnce(saving);
+
+    h.startResize(a, "start");
+    h.movePointer(50);
+    await h.dropPointer();
+    expect(firstValue(h, "a")).toBe(0.25);
+    expect(firstValue(h, "b")).toBe(selected.length > 0 ? 0.25 : 0);
+
+    refuse(new Error("not saved"));
+    await act(async () => Promise.resolve());
+    expect(h.storeById("a")).toMatchObject({ start: 0, automation });
+    expect(h.storeById("b")).toMatchObject({ start: 5, automation });
     errorSpy.mockRestore();
     h.unmount();
   });
@@ -372,13 +430,10 @@ describe("useTimelineClipDrag — multi-select group resize (restored)", () => {
 
     expect(h.onResizeElement).not.toHaveBeenCalled();
     expect(h.onResizeElements).toHaveBeenCalledTimes(1);
-    expect(h.onResizeElements).toHaveBeenCalledWith(
-      [
-        expect.objectContaining({ element: a, duration: 2.5 }),
-        expect.objectContaining({ element: b, duration: 3.5 }),
-      ],
-      { coalesceKey: expect.stringMatching(/^clip-group-resize:/) },
-    );
+    expect(h.onResizeElements).toHaveBeenCalledWith([
+      expect.objectContaining({ element: a, duration: 2.5 }),
+      expect.objectContaining({ element: b, duration: 3.5 }),
+    ]);
     expect(h.storeById("a").duration).toBe(2.5);
     expect(h.getResizeProjection()).toHaveLength(0);
     expect(h.storeById("b").duration).toBe(3.5);
@@ -438,6 +493,135 @@ describe("useTimelineClipDrag — multi-select group resize (restored)", () => {
     expect(h.getResizeProjection()).toHaveLength(0);
     expect(h.storeById("b").duration).toBe(3);
     expect(h.onResizeElement).not.toHaveBeenCalled();
+    h.unmount();
+  });
+});
+
+describe("useTimelineClipDrag — trim guide and preview frame", () => {
+  const previewFrame = () => usePreviewFrameStore.getState().time;
+
+  /** Clip a (0-2s) with neighbour b starting at 5s, snapping on, a's end edge grabbed. */
+  function trimAEndBesideB() {
+    const a = el("a", { start: 0, duration: 2 });
+    const b = el("b", { start: 5, duration: 2 });
+    const h = renderResizeHarness([a, b], [], { snap: true });
+    h.startResize(a, "end");
+    return h;
+  }
+
+  it("publishes the snap target while a trimmed edge is on a neighbour edge", () => {
+    const h = trimAEndBesideB();
+    h.movePointer(296); // a's end lands at 4.96s, 4px from b's start
+    expect(h.getResizingClip()).toMatchObject({ snapTime: 5, snapType: "clip-edge" });
+    h.unmount();
+  });
+
+  it("keeps the guide when the trimmed edge sits exactly on the neighbour edge", () => {
+    const h = trimAEndBesideB();
+    h.movePointer(300);
+    expect(h.getResizingClip()).toMatchObject({ snapTime: 5, previewDuration: 5 });
+    h.unmount();
+  });
+
+  it("publishes no snap target when the trimmed edge is free", () => {
+    const h = trimAEndBesideB();
+    h.movePointer(162); // 3.62s: 12px from the 3.5s ruler line, 13px from 3.75s
+    expect(h.getResizingClip()).toMatchObject({ snapTime: null, snapType: null });
+    h.unmount();
+  });
+
+  it("snaps a trimmed edge to the playhead, which stays where it was", () => {
+    usePlayerStore.setState({ currentTime: 5.1 }); // off the ruler grid; no clip edge or beat nearby
+    const a = el("a", { start: 0, duration: 2 });
+    const h = renderResizeHarness([a], [], { snap: true });
+    h.startResize(a, "end");
+    h.movePointer(306); // a's end lands at 5.06s, 4px from the playhead
+    expect(h.getResizingClip()).toMatchObject({
+      snapTime: 5.1,
+      snapType: "playhead",
+      previewDuration: 5.1,
+    });
+    expect(usePlayerStore.getState().currentTime).toBe(5.1);
+    h.unmount();
+  });
+
+  it("snaps a trimmed edge to the ruler's grid line when no clip edge is near", () => {
+    const h = trimAEndBesideB();
+    h.movePointer(152); // 3.52s, 2px from the 3.5s line (0.25s apart at 100px/s)
+    expect(h.getResizingClip()).toMatchObject({
+      snapTime: 3.5,
+      snapType: "grid",
+      previewDuration: 3.5,
+    });
+    h.unmount();
+  });
+
+  it("does not snap to the grid with the magnet off", () => {
+    const a = el("a", { start: 0, duration: 2 });
+    const h = renderResizeHarness([a], []);
+    h.startResize(a, "end");
+    h.movePointer(152);
+    expect(h.getResizingClip()).toMatchObject({ snapTime: null, previewDuration: 3.52 });
+    h.unmount();
+  });
+
+  it("shows the dragged edge's frame without moving the playhead, and drops it on release", async () => {
+    usePlayerStore.setState({ currentTime: 1.25 });
+    const a = el("a", { start: 1, duration: 2 });
+    const h = renderResizeHarness([a], []);
+    h.startResize(a, "end");
+    h.movePointer(50);
+    expect(previewFrame()).toBeCloseTo(3.5 - 1 / 30, 6);
+    h.movePointer(120);
+    expect(usePlayerStore.getState().currentTime).toBe(1.25);
+    await h.dropPointer();
+    expect(previewFrame()).toBeNull();
+    expect(usePlayerStore.getState().currentTime).toBe(1.25);
+    h.unmount();
+  });
+
+  it("drops the preview frame when the trim is cancelled", () => {
+    const a = el("a", { start: 1, duration: 2 });
+    const h = renderResizeHarness([a], []);
+    h.startResize(a, "end");
+    h.movePointer(50);
+    expect(previewFrame()).not.toBeNull();
+    h.pressEscape();
+    expect(previewFrame()).toBeNull();
+    h.unmount();
+  });
+
+  it("previews the new in-point when the start edge is trimmed", () => {
+    const a = el("a", { start: 1, duration: 2 });
+    const h = renderResizeHarness([a], []);
+    h.startResize(a, "start");
+    h.movePointer(50);
+    expect(previewFrame()).toBe(1.5);
+    h.unmount();
+  });
+
+  it("publishes the guide when the start edge snaps to a neighbour's end", () => {
+    // playbackStart leaves source to reveal when the in-point moves left.
+    const a = el("a", { start: 3, duration: 2, playbackStart: 5 });
+    const b = el("b", { start: 0, duration: 2 });
+    const h = renderResizeHarness([a, b], [], { snap: true });
+    h.startResize(a, "start");
+    h.movePointer(-96); // a's start lands at 2.04s, 4px from b's end
+    expect(h.getResizingClip()).toMatchObject({ snapTime: 2, previewStart: 2 });
+    h.unmount();
+  });
+
+  it("draws no guide and previews the rendered edge when a group member clamps the trim", () => {
+    const a = el("a", { start: 0, duration: 4 });
+    const b = el("b", { start: 0, duration: 1 });
+    const c = el("c", { start: 2, duration: 1 });
+    const h = renderResizeHarness([a, b, c], ["a", "b"], { snap: true });
+    h.startResize(a, "end");
+    h.movePointer(-198); // a's raw end 2.02s snaps to c at 2s; b clamps the shared delta
+    const clip = h.getResizingClip()!;
+    expect(clip.previewStart + clip.previewDuration).toBeCloseTo(3.1, 3);
+    expect(clip).toMatchObject({ snapTime: null, snapType: null });
+    expect(previewFrame()).toBeCloseTo(3.1 - 1 / 30, 3);
     h.unmount();
   });
 });

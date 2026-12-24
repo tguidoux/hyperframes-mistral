@@ -1,6 +1,10 @@
 // @vitest-environment happy-dom
-import { beforeEach, describe, expect, it } from "vitest";
-import { syncStoredAutomationFromPreview } from "./automationStoreSync";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  syncStoredAutomationFromFrame,
+  syncStoredAutomationFromPreview,
+  syncStoredElementAttribute,
+} from "./automationStoreSync";
 import { usePlayerStore, type TimelineElement } from "../store/playerStore";
 
 const TWO_POINTS = '{"version":1,"lanes":[{"target":"volume","points":[{"t":0,"v":1}]}]}';
@@ -28,11 +32,113 @@ function previewWith(attrs: Record<string, string>): Document {
   return doc;
 }
 
+// A sealed frame's document copy, answered when the test says.
+const copies = vi.hoisted(() => [] as Array<(doc: Document) => void>);
+vi.mock("./previewChannel", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./previewChannel")>()),
+  previewFrameOpaque: (iframe: HTMLIFrameElement) => iframe.dataset.sealed === "true",
+  readPreviewDocumentCopy: (_frame: HTMLIFrameElement, read: (doc: Document) => unknown) =>
+    new Promise((resolve) => copies.push((doc) => resolve(read(doc)))),
+}));
+
+function frame(sealed: boolean, doc?: Document): HTMLIFrameElement {
+  const iframe = document.createElement("iframe");
+  iframe.dataset.sealed = String(sealed);
+  if (doc) Object.defineProperty(iframe, "contentDocument", { value: doc });
+  return iframe;
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve));
+
 beforeEach(() => {
   usePlayerStore.getState().reset();
+  copies.length = 0;
+});
+
+describe("syncStoredElementAttribute", () => {
+  it("records a saved fade on the stored clip, so the timeline draws what the file holds", () => {
+    usePlayerStore.setState({ elements: [el({ fadeIn: 1 })] });
+    syncStoredElementAttribute(el(), "data-fade-in", "2.5");
+    expect(usePlayerStore.getState().elements[0]?.fadeIn).toBe(2.5);
+    syncStoredElementAttribute(el(), "data-fade-in", null);
+    expect(usePlayerStore.getState().elements[0]?.fadeIn).toBeUndefined();
+  });
+
+  // A quick volume save left the clip at its last load's volume, so a card reopened on it read the old level.
+  it("records a saved volume, and drops it when the attribute goes", () => {
+    usePlayerStore.setState({ elements: [el({ volume: 0.5 })] });
+    syncStoredElementAttribute(el(), "data-volume", "1.5");
+    expect(usePlayerStore.getState().elements[0]?.volume).toBe(1.5);
+    syncStoredElementAttribute(el(), "data-volume", null);
+    expect(usePlayerStore.getState().elements[0]?.volume).toBeUndefined();
+  });
+});
+
+describe("the fx badge's fields", () => {
+  const LOOK = '{"preset":"warm-daylight","intensity":1}';
+
+  it("records a saved look and duck on the stored clip, and drops them when they go", () => {
+    usePlayerStore.setState({ elements: [el()] });
+    syncStoredElementAttribute(el(), "data-color-grading", LOOK);
+    syncStoredElementAttribute(el(), "data-fx-carve", '{"enabled":true}');
+    expect(usePlayerStore.getState().elements[0]).toMatchObject({
+      colorGrading: LOOK,
+      carve: '{"enabled":true}',
+    });
+    syncStoredElementAttribute(el(), "data-color-grading", null);
+    expect(usePlayerStore.getState().elements[0]?.colorGrading).toBeUndefined();
+  });
+
+  it("reads back a look and crop an undo restored on the preview", () => {
+    usePlayerStore.setState({ elements: [el()] });
+    syncStoredAutomationFromPreview(
+      previewWith({ "data-color-grading": LOOK, style: "clip-path: inset(10px)" }),
+    );
+    expect(usePlayerStore.getState().elements[0]).toMatchObject({
+      colorGrading: LOOK,
+      clipPath: "inset(10px)",
+    });
+  });
 });
 
 describe("syncStoredAutomationFromPreview", () => {
+  it("reads back a volume an undo restored on the preview", () => {
+    usePlayerStore.setState({ elements: [el({ volume: 1.5 })] });
+    syncStoredAutomationFromPreview(previewWith({ "data-volume": "0.5" }));
+    expect(usePlayerStore.getState().elements[0]?.volume).toBe(0.5);
+  });
+
+  it("reads back a fade an undo restored on the preview", () => {
+    usePlayerStore.setState({ elements: [el({ fadeOut: 2 })] });
+    syncStoredAutomationFromPreview(previewWith({ "data-fade-in": "0.6" }));
+    const stored = usePlayerStore.getState().elements[0];
+    expect([stored?.fadeIn, stored?.fadeOut]).toEqual([0.6, undefined]);
+  });
+
+  it("reads the element the timeline bound, not an earlier same-id copy in a sub-composition", () => {
+    usePlayerStore.setState({ elements: [el({ hfId: "hf-root" })] });
+    const doc = document.implementation.createHTMLDocument("preview");
+    doc.body.innerHTML =
+      '<div data-composition-id="strip"><audio id="bgm" data-hf-id="hf-inner"></audio></div>' +
+      '<audio id="bgm" data-hf-id="hf-root"></audio>';
+    doc.querySelector('[data-hf-id="hf-inner"]')?.setAttribute("data-automation", TWO_POINTS);
+    doc.querySelector('[data-hf-id="hf-root"]')?.setAttribute("data-automation", RESTORED);
+    syncStoredAutomationFromPreview(doc);
+    expect(usePlayerStore.getState().elements[0]?.automation).toBe(RESTORED);
+  });
+
+  it("reads the copy in the element's own file when a sub-composition repeats its hf-id", () => {
+    usePlayerStore.setState({ elements: [el({ hfId: "hf-bgm" })] });
+    const doc = document.implementation.createHTMLDocument("preview");
+    doc.body.innerHTML =
+      '<div data-composition-id="strip" data-composition-src="compositions/strip.html" data-composition-file="compositions/strip.html">' +
+      '<audio id="bgm" data-hf-id="hf-bgm"></audio></div><audio id="bgm" data-hf-id="hf-bgm"></audio>';
+    doc.querySelectorAll("audio")[0]?.setAttribute("data-automation", TWO_POINTS);
+    doc.querySelectorAll("audio")[1]?.setAttribute("data-automation", RESTORED);
+    syncStoredAutomationFromPreview(doc);
+    expect(usePlayerStore.getState().elements[0]?.automation).toBe(RESTORED);
+  });
+
   it("reads back an envelope an undo restored on the preview", () => {
     // The bug: a soft undo patches the preview document and re-runs the timeline, but
     // the store keeps its own copy of the attributes and that copy is what a lane
@@ -105,5 +211,52 @@ describe("syncStoredAutomationFromPreview", () => {
     const stored = usePlayerStore.getState().elements[0];
     expect(stored?.audioGroupAutomation).toBe(groupAutomation);
     expect(stored?.audioGroupFxChain).toBe(chain);
+  });
+});
+
+describe("syncStoredAutomationFromFrame", () => {
+  beforeEach(() =>
+    usePlayerStore.setState({ elements: [el({ volume: 1 })], timelineProjectId: "a" }),
+  );
+  const volume = () => usePlayerStore.getState().elements[0]?.volume;
+
+  it("records a sealed frame's copy once it arrives", async () => {
+    syncStoredAutomationFromFrame(frame(true));
+    copies[0]!(previewWith({ "data-volume": "0.2" }));
+    await settle();
+    expect(volume()).toBe(0.2);
+  });
+
+  it("keeps the later of two sealed reads when the earlier answers last", async () => {
+    syncStoredAutomationFromFrame(frame(true));
+    syncStoredAutomationFromFrame(frame(true));
+    copies[1]!(previewWith({ "data-volume": "0.8" }));
+    copies[0]!(previewWith({ "data-volume": "0.2" }));
+    await settle();
+    expect(volume()).toBe(0.8);
+  });
+
+  it("drops a sealed read once a live sync ran after it", async () => {
+    syncStoredAutomationFromFrame(frame(true));
+    syncStoredAutomationFromFrame(frame(false, previewWith({ "data-volume": "0.8" })));
+    copies[0]!(previewWith({ "data-volume": "0.2" }));
+    await settle();
+    expect(volume()).toBe(0.8);
+  });
+
+  it("drops a sealed read once the timeline saved a newer value", async () => {
+    syncStoredAutomationFromFrame(frame(true));
+    syncStoredElementAttribute(el(), "data-volume", "0.8");
+    copies[0]!(previewWith({ "data-volume": "0.2" }));
+    await settle();
+    expect(volume()).toBe(0.8);
+  });
+
+  it("drops a sealed read once another project is open", async () => {
+    syncStoredAutomationFromFrame(frame(true));
+    usePlayerStore.setState({ timelineProjectId: "b" });
+    copies[0]!(previewWith({ "data-volume": "0.2" }));
+    await settle();
+    expect(volume()).toBe(1);
   });
 });

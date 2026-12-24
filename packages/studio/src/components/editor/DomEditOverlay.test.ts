@@ -14,10 +14,8 @@ import {
   resolveDomEditRotationGesture,
 } from "./DomEditOverlay";
 import type { DomEditSelection } from "./domEditing";
-import {
-  hoverCacheDescribesPoint,
-  resolveResizeCenterAnchorOffset,
-} from "./domEditOverlayGestures";
+import { hoverCacheDescribesPoint } from "./domEditOverlayGestures";
+import { usePlayerStore } from "../../player/store/playerStore";
 
 // React 19 warns unless the test environment opts into act().
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -241,6 +239,10 @@ function dispatchOverlayPointerDown(target: Element, clientX = 120, clientY = 80
     );
   });
 }
+
+beforeEach(() => {
+  usePlayerStore.setState({ previewBooted: true });
+});
 
 describe("focusDomEditOverlayElement", () => {
   it("focuses the canvas overlay without scrolling", () => {
@@ -480,6 +482,45 @@ describe("DomEditOverlay", () => {
     host.remove();
   });
 
+  it.each([
+    { canvasInput: "overlay" as const, drags: true },
+    { canvasInput: "host" as const, drags: false },
+  ])("with body drag off, a $canvasInput canvas drags the body: $drags", async (c) => {
+    const restoreRect = stubViewportRect();
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const selection = makeDomEditSelection();
+    const iframeRef = { current: document.createElement("iframe") as HTMLIFrameElement | null };
+    const originalPointerCapture = HTMLDivElement.prototype.setPointerCapture;
+    HTMLDivElement.prototype.setPointerCapture = () => {};
+    gestureSpies.startGesture.mockClear();
+
+    act(() => {
+      root.render(
+        React.createElement(DomEditOverlay, {
+          ...createOverlayProps({ iframeRef, selection, hoverSelection: null }),
+          allowBodyDrag: false,
+          canvasInput: c.canvasInput,
+        }),
+      );
+    });
+    await flushOverlayRaf();
+    const selectionBox = host.querySelector(
+      '[data-dom-edit-selection-box="true"]',
+    ) as HTMLDivElement;
+    dispatchOverlayPointerDown(selectionBox);
+
+    expect(gestureSpies.startGesture.mock.calls.some((call) => call[0] === "drag")).toBe(c.drags);
+
+    act(() => {
+      root.unmount();
+    });
+    HTMLDivElement.prototype.setPointerCapture = originalPointerCapture;
+    restoreRect();
+    host.remove();
+  });
+
   it("passes the tracked hover selection when clicking the existing selection box", async () => {
     const restoreRect = stubViewportRect();
 
@@ -653,7 +694,7 @@ describe("resolveDomEditRotationGesture", () => {
     ).toEqual({ angle: 15 });
   });
 
-  it("allows small pointer movements when the rounded angle changes", () => {
+  it("allows small pointer movements and keeps the exact angle", () => {
     const nextRotation = resolveDomEditRotationGesture({
       centerX: 0,
       centerY: 0,
@@ -665,7 +706,7 @@ describe("resolveDomEditRotationGesture", () => {
       snap: false,
     });
 
-    expect(nextRotation.angle).toBe(1.4);
+    expect(nextRotation.angle).toBe(1.432);
     expect(hasDomEditRotationChanged(0, nextRotation.angle)).toBe(true);
     expect(hasDomEditRotationChanged(0, 0)).toBe(false);
   });
@@ -712,45 +753,5 @@ describe("hoverCacheDescribesPoint", () => {
     const el = doc.createElement("div");
     expect(hoverCacheDescribesPoint(null, el)).toBe(false);
     expect(hoverCacheDescribesPoint(el, null)).toBe(false);
-  });
-});
-
-// resolveResizeCenterAnchorOffset is the UNROTATED (AABB) fallback used only when
-// the element's real transformed corners can't be measured. Center-anchored: a
-// width/height change grows the box from its top-left, drifting the center by half
-// the size change per axis, so the pin translates back by that half-delta. It is
-// handle-independent — all four corners scale about the same center.
-describe("resolveResizeCenterAnchorOffset", () => {
-  it("grow: translates back by half the size change on both axes", () => {
-    expect(
-      resolveResizeCenterAnchorOffset({
-        originWidth: 200,
-        originHeight: 100,
-        overlayWidth: 230,
-        overlayHeight: 112,
-      }),
-    ).toEqual({ dx: -15, dy: -6 });
-  });
-
-  it("shrink: translates forward by half the (positive) size change", () => {
-    expect(
-      resolveResizeCenterAnchorOffset({
-        originWidth: 200,
-        originHeight: 100,
-        overlayWidth: 160,
-        overlayHeight: 80,
-      }),
-    ).toEqual({ dx: 20, dy: 10 });
-  });
-
-  it("no size change: zero offset", () => {
-    expect(
-      resolveResizeCenterAnchorOffset({
-        originWidth: 200,
-        originHeight: 100,
-        overlayWidth: 200,
-        overlayHeight: 100,
-      }),
-    ).toEqual({ dx: 0, dy: 0 });
   });
 });

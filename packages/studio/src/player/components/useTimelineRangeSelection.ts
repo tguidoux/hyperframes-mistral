@@ -1,6 +1,8 @@
+import { isModalDialogOpen } from "../../utils/modalDialog";
 import { useRef, useState, useCallback, useEffect } from "react";
+import { onSealedCanvasCancel } from "../lib/sealedFrameKeyboard";
+import { matchesKey } from "./studioShortcuts";
 import {
-  buildClipRangeSelection,
   applyTimelineAutoScrollStep,
   resolveTimelineAutoScrollLoopAction,
   type TimelineRangeSelection,
@@ -8,15 +10,18 @@ import {
 import type { TimelineElement } from "../store/playerStore";
 import { liveTime, usePlayerStore } from "../store/playerStore";
 import { getTimelineScrubTime } from "./timelineLayout";
+import { getMarqueeRect, isMarqueeDrag, isTimelineRulerPress } from "./timelineMarquee";
 import {
-  computeMarqueeSelection,
-  getMarqueeClipCandidates,
-  getMarqueeRect,
-  isMarqueeDrag,
-  isTimelineRulerPress,
-  type MarqueeClipInput,
-} from "./timelineMarquee";
-import type { Rect } from "../../utils/marqueeGeometry";
+  commitMarqueeSelection,
+  snapshotSelection,
+  type MarqueeDragState,
+} from "./timelineMarqueeCommit";
+import {
+  resolveMarqueeMode,
+  type MarqueeBand,
+  type MarqueeModifiers,
+  type MarqueeSelectionMode,
+} from "../../utils/marqueeGeometry";
 import type { TimelineRowGeometry } from "./timelineLayout";
 import type { TimelineClipIndex } from "../lib/timelineClipIndex";
 
@@ -39,69 +44,7 @@ interface UseTimelineRangeSelectionInput {
   sessionEpoch: number;
 }
 
-interface MarqueeDragState {
-  originX: number;
-  originY: number;
-  /** Pre-drag selection, restored on Escape-cancel. */
-  baseIds: Set<string>;
-  basePrimary: string | null;
-  /** Union new hits with baseIds (shift/cmd/ctrl at pointerdown). */
-  additive: boolean;
-  /** True once the pointer travelled past the click threshold. */
-  active: boolean;
-}
-
-function snapshotSelection(): { ids: Set<string>; primary: string | null } {
-  const s = usePlayerStore.getState();
-  const ids = new Set(s.selectedElementIds);
-  if (s.selectedElementId) ids.add(s.selectedElementId);
-  return { ids, primary: s.selectedElementId };
-}
-
-function toMarqueeClips(elements: TimelineElement[]): MarqueeClipInput[] {
-  return elements.map((el) => ({
-    id: el.key ?? el.id,
-    start: el.start,
-    duration: el.duration,
-    track: el.track,
-  }));
-}
-
-/**
- * Compute the live selection for a marquee rect and commit it to the store.
- * Shift held mid-drag (or cmd/ctrl at pointerdown) unions the new hits with the
- * pre-drag selection (marquee.baseIds / basePrimary).
- */
-function commitMarqueeSelection(
-  rect: Rect,
-  additive: boolean,
-  marquee: MarqueeDragState,
-  clipIndex: TimelineClipIndex,
-  rowGeometry: TimelineRowGeometry,
-  pps: number,
-  contentOrigin: number,
-): void {
-  const candidates = getMarqueeClipCandidates({
-    clipIndex,
-    rowGeometry,
-    marquee: rect,
-    pps,
-    contentOrigin,
-  });
-  const { ids, primaryId } = computeMarqueeSelection({
-    clips: toMarqueeClips([...candidates]),
-    rowGeometry,
-    pps,
-    contentOrigin,
-    marquee: rect,
-    baseSelection: additive ? marquee.baseIds : undefined,
-  });
-  const store = usePlayerStore.getState();
-  // Primary FIRST: setSelectedElementId collapses the multi-select set, so the set
-  // must be written after it or the marquee selection would be wiped every frame.
-  store.setSelectedElementId(primaryId ?? (additive ? marquee.basePrimary : null));
-  store.setSelectedElementIds(ids);
-}
+type MarqueePointer = { clientX: number; clientY: number } & MarqueeModifiers;
 
 function canStartPointerGesture(
   event: React.PointerEvent,
@@ -149,11 +92,6 @@ export function useTimelineRangeSelection({
   // rendering). Drives the playhead head's filled-vs-hollow state.
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [rangeSelection, setRangeSelection] = useState<TimelineRangeSelection | null>(null);
-  const shiftClickClipRef = useRef<{
-    element: TimelineElement;
-    anchorX: number;
-    anchorY: number;
-  } | null>(null);
 
   const seekRafRef = useRef(0);
   const pendingClientXRef = useRef(0);
@@ -171,13 +109,10 @@ export function useTimelineRangeSelection({
 
   // Marquee (rubber-band) multi-select on the empty timeline body.
   const marqueeRef = useRef<MarqueeDragState | null>(null);
-  const [marqueeRect, setMarqueeRect] = useState<Rect | null>(null);
-  // Edge auto-scroll during a marquee drag: last pointer position (client-space)
-  // + shift flag, re-applied each RAF frame while the view scrolls under a
-  // stationary pointer, so the marquee can extend past the visible area.
-  const marqueePointerRef = useRef<{ clientX: number; clientY: number; shiftKey: boolean } | null>(
-    null,
-  );
+  const [marqueeRect, setMarqueeRect] = useState<MarqueeBand | null>(null);
+  // Edge auto-scroll: the last client-space pointer and modifiers, re-applied each
+  // RAF frame while the view scrolls, so the marquee can extend past the visible area.
+  const marqueePointerRef = useRef<MarqueePointer | null>(null);
   const marqueeScrollRaf = useRef(0);
 
   /** Pointer position → canvas/content coordinates (same space as clip rects). */
@@ -199,7 +134,7 @@ export function useTimelineRangeSelection({
   // view scrolls naturally extends the rect toward the newly revealed area.
   // Shared by the pointermove handler and the edge auto-scroll stepper.
   const applyMarqueeAtClient = useCallback(
-    (clientX: number, clientY: number, shiftKey: boolean) => {
+    (clientX: number, clientY: number, modifiers: MarqueeModifiers) => {
       const marquee = marqueeRef.current;
       if (!marquee || !isGestureSessionCurrent()) return;
       const point = toContentPoint(clientX, clientY);
@@ -209,13 +144,13 @@ export function useTimelineRangeSelection({
       }
       marquee.active = true;
       const rect = getMarqueeRect(marquee.originX, marquee.originY, point.x, point.y);
-      setMarqueeRect(rect);
-      // Live selection: every clip the box currently covers. Shift held
-      // mid-drag (or cmd/ctrl at pointerdown) adds to the prior selection.
-      const additive = marquee.additive || shiftKey;
+      // Live selection: every clip the box currently covers. Shift held mid-drag
+      // (or cmd/ctrl at pointerdown) adds to the prior selection; Alt removes.
+      const mode = resolveMarqueeMode(modifiers, marquee.mode);
+      setMarqueeRect({ ...rect, mode });
       commitMarqueeSelection(
         rect,
-        additive,
+        mode,
         marquee,
         clipIndex,
         rowGeometryRef.current,
@@ -251,13 +186,13 @@ export function useTimelineRangeSelection({
 
     // Re-run at the SAME client point: toContentPoint folds in the new scroll, so
     // the marquee's moving corner tracks the revealed content.
-    applyMarqueeAtClient(pointer.clientX, pointer.clientY, pointer.shiftKey);
+    applyMarqueeAtClient(pointer.clientX, pointer.clientY, pointer);
     marqueeScrollRaf.current = requestAnimationFrame(stepMarqueeAutoScroll);
   }, [scrollRef, applyMarqueeAtClient, isGestureSessionCurrent]);
 
   const syncMarqueeAutoScroll = useCallback(
-    (clientX: number, clientY: number, shiftKey: boolean) => {
-      marqueePointerRef.current = { clientX, clientY, shiftKey };
+    (clientX: number, clientY: number, modifiers: MarqueeModifiers) => {
+      marqueePointerRef.current = { clientX, clientY, ...modifiers };
       const action = resolveTimelineAutoScrollLoopAction(
         scrollRef.current,
         clientX,
@@ -303,17 +238,20 @@ export function useTimelineRangeSelection({
     [isDragging, seekFromX],
   );
 
-  const beginMarquee = useCallback((point: { x: number; y: number }, additive: boolean) => {
-    const base = snapshotSelection();
-    marqueeRef.current = {
-      originX: point.x,
-      originY: point.y,
-      baseIds: base.ids,
-      basePrimary: base.primary,
-      additive,
-      active: false,
-    };
-  }, []);
+  const beginMarquee = useCallback(
+    (point: { x: number; y: number }, mode: MarqueeSelectionMode) => {
+      const base = snapshotSelection();
+      marqueeRef.current = {
+        originX: point.x,
+        originY: point.y,
+        baseIds: base.ids,
+        basePrimary: base.primary,
+        mode,
+        active: false,
+      };
+    },
+    [],
+  );
 
   const handlePointerDown = useCallback(
     (e: React.PointerEvent) => {
@@ -322,7 +260,6 @@ export function useTimelineRangeSelection({
         beginRangeSelection(e);
         return;
       }
-      shiftClickClipRef.current = null;
       if ((e.target as HTMLElement).closest("[data-clip]")) return;
       (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       activePointerIdRef.current = e.pointerId;
@@ -341,7 +278,7 @@ export function useTimelineRangeSelection({
       }
       // Empty body press → pending marquee. A plain click (no drag past the
       // threshold) deselects on pointerup; a drag draws the marquee. Never scrubs.
-      beginMarquee(point, e.metaKey || e.ctrlKey);
+      beginMarquee(point, e.metaKey || e.ctrlKey ? "add" : "replace");
     },
     [beginRangeSelection, beginScrub, beginMarquee, scrollRef, setShowPopover, toContentPoint],
   );
@@ -404,10 +341,10 @@ export function useTimelineRangeSelection({
       }
       const marquee = marqueeRef.current;
       if (marquee) {
-        applyMarqueeAtClient(e.clientX, e.clientY, e.shiftKey);
+        applyMarqueeAtClient(e.clientX, e.clientY, e);
         // Edge auto-scroll: once the drag is live, scroll when the pointer nears
         // a viewport edge so the marquee can extend past the visible area.
-        if (marquee.active) syncMarqueeAutoScroll(e.clientX, e.clientY, e.shiftKey);
+        if (marquee.active) syncMarqueeAutoScroll(e.clientX, e.clientY, e);
         return;
       }
       if (!isDragging.current) return;
@@ -427,13 +364,7 @@ export function useTimelineRangeSelection({
   // clip range), otherwise clear it.
   const finishRangeSelection = useCallback(() => {
     isRangeSelecting.current = false;
-    const pendingShiftClick = shiftClickClipRef.current;
-    shiftClickClipRef.current = null;
     setRangeSelection((prev) => {
-      if (prev && pendingShiftClick && Math.abs(prev.end - prev.start) <= 0.2) {
-        setShowPopover(true);
-        return buildClipRangeSelection(pendingShiftClick.element, pendingShiftClick);
-      }
       if (prev && Math.abs(prev.end - prev.start) > 0.2) {
         setShowPopover(true);
         return prev;
@@ -478,8 +409,8 @@ export function useTimelineRangeSelection({
       cancelAnimationFrame(seekRafRef.current);
       seekRafRef.current = 0;
     }
-    seekFromX(pendingClientXRef.current);
     isDragging.current = false;
+    seekFromX(pendingClientXRef.current);
     setIsScrubbing(false);
     cancelAnimationFrame(dragScrollRaf.current);
   }, [dragScrollRaf, isDragging, seekFromX]);
@@ -487,20 +418,29 @@ export function useTimelineRangeSelection({
   const handlePointerUp = useCallback(
     (e?: React.PointerEvent) => {
       if (!canFinishPointerGesture(e)) return;
+      const marquee = marqueeRef.current;
+      // The modifiers held at release decide, as on the canvas.
+      if (e && marquee?.active) applyMarqueeAtClient(e.clientX, e.clientY, e);
       activePointerIdRef.current = null;
       gestureEpochRef.current = null;
       if (isRangeSelecting.current) {
         finishRangeSelection();
         return;
       }
-      const marquee = marqueeRef.current;
       if (marquee) {
         finishMarquee(marquee);
         return;
       }
       if (isDragging.current) finishScrub();
     },
-    [canFinishPointerGesture, finishRangeSelection, finishMarquee, finishScrub, isDragging],
+    [
+      canFinishPointerGesture,
+      finishRangeSelection,
+      finishMarquee,
+      finishScrub,
+      isDragging,
+      applyMarqueeAtClient,
+    ],
   );
 
   const cancelActiveGesture = useCallback(
@@ -546,30 +486,54 @@ export function useTimelineRangeSelection({
     [cancelActiveGesture, isGestureSessionCurrent],
   );
 
-  // Escape: cancel an in-flight marquee (restores the pre-drag selection);
-  // otherwise clear any lingering multi-selection.
+  // Escape cancels an in-flight band, captured so a host's own Escape never also fires;
+  // otherwise it clears any lingering multi-selection.
   useEffect(() => {
+    const onBandEscape = (e: KeyboardEvent) => {
+      if (!matchesKey(e, "cancel") || !(marqueeRef.current || isRangeSelecting.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancelActiveGesture(true, true);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (!matchesKey(e, "cancel") || isModalDialogOpen()) return;
       const store = usePlayerStore.getState();
-      const marquee = marqueeRef.current;
-      if (marquee) {
+      if (isDragging.current) {
         cancelActiveGesture(true, true);
         return;
       }
-      if (isRangeSelecting.current || isDragging.current) {
-        cancelActiveGesture(true, true);
-        return;
-      }
-      // Escape with no marquee clears the whole selection — primary AND set.
-      // setSelectedElementId(null) also collapses the multi-select set.
       if (store.selectedElementId || store.selectedElementIds.size > 0) {
         store.setSelectedElementId(null);
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [cancelActiveGesture, isDragging]);
+    const sameDocument = (frame: HTMLIFrameElement) =>
+      !scrollRef.current || frame.ownerDocument === scrollRef.current.ownerDocument;
+    const onSealedBandCancel = (frame: HTMLIFrameElement) => {
+      if (!sameDocument(frame) || !(marqueeRef.current || isRangeSelecting.current)) return false;
+      cancelActiveGesture(true, true);
+      return true;
+    };
+    const onSealedCancel = (frame: HTMLIFrameElement) => {
+      if (sameDocument(frame) && isDragging.current) {
+        cancelActiveGesture(true, true);
+        return;
+      }
+      const store = usePlayerStore.getState();
+      if (store.selectedElementId || store.selectedElementIds.size > 0) {
+        store.setSelectedElementId(null);
+      }
+    };
+    const listeners = new AbortController();
+    window.addEventListener("keydown", onBandEscape, { capture: true, signal: listeners.signal });
+    window.addEventListener("keydown", onKeyDown, { signal: listeners.signal });
+    const stopSealedBandCancel = onSealedCanvasCancel(onSealedBandCancel, { capture: true });
+    const stopSealedCancel = onSealedCanvasCancel(onSealedCancel);
+    return () => {
+      listeners.abort();
+      stopSealedBandCancel();
+      stopSealedCancel();
+    };
+  }, [cancelActiveGesture, isDragging, scrollRef]);
 
   const previousSessionEpochRef = useRef(sessionEpoch);
   useEffect(() => {
@@ -588,7 +552,6 @@ export function useTimelineRangeSelection({
   return {
     rangeSelection,
     setRangeSelection,
-    shiftClickClipRef,
     marqueeRect,
     isScrubbing,
     handlePointerDown,

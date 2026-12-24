@@ -26,6 +26,8 @@ function readSchedule(): {
   timings?: Record<string, number>;
   excluded?: Record<string, string>;
   distributed?: Record<string, string>;
+  lambdaLocal?: Record<string, string>;
+  nightly?: Record<string, string>;
 } {
   return JSON.parse(readFileSync(join(TESTS_DIR, "shard-schedule.json"), "utf-8"));
 }
@@ -33,8 +35,8 @@ function readSchedule(): {
 describe("shard planner fixture discovery", () => {
   it("sees every fixture the harness can actually run", () => {
     // The planner matches on directory layout only; the harness additionally
-    // validates meta.json and drops invalid fixtures with a warning. So the
-    // harness set is a subset. It must never contain something the planner
+    // validates meta.json and fails on an invalid one. So the harness set is
+    // never larger. It must never contain something the planner
     // missed — that would be a fixture CI silently stops scheduling.
     const harnessIds = discoverTestSuites(TESTS_DIR, []).map((suite) => suite.id);
     const plannerIds = new Set(discoverFixtures(TESTS_DIR));
@@ -43,20 +45,18 @@ describe("shard planner fixture discovery", () => {
   });
 
   it("schedules exactly the fixtures the harness can run, minus explicit exclusions", () => {
-    // Subset alone is not enough. The matrix is built from planner discovery,
-    // which only looks at directory layout, while the harness additionally
-    // validates meta.json and drops what fails. So a scheduled fixture whose
-    // meta.json later goes invalid would keep its slot in a shard, be skipped
-    // at run time with a console warning, and leave the shard green — the
-    // fixture stops running and nothing goes red. Pinning set equality is what
-    // makes that show up as a failing test.
+    // Subset alone is not enough: the matrix comes from planner discovery
+    // (directory layout only). Set equality makes a fixture on disk that is
+    // neither scheduled nor excluded fail here; an invalid meta.json already
+    // fails the harness itself.
     const excluded = new Set(Object.keys(readSchedule().excluded ?? {}));
     const harnessRunnable = discoverTestSuites(TESTS_DIR, [])
       .map((suite) => suite.id)
       .filter((id) => !excluded.has(id))
       .sort();
-    const scheduled = planShards()
-      .include.flatMap((row) => row.args.split(" "))
+    const scheduled = planShards({ nightly: true })
+      .include.filter((row) => row.mode !== "lambda-local")
+      .flatMap((row) => row.args.split(" "))
       .sort();
     expect(scheduled).toEqual(harnessRunnable);
   });
@@ -83,6 +83,7 @@ describe("shard planner fixture discovery", () => {
     const { include } = planShards();
     const distributed = new Set(Object.keys(readSchedule().distributed ?? {}));
     for (const row of include) {
+      if (row.mode === "lambda-local") continue;
       const fixtures = row.args.split(" ");
       const chunked = fixtures.filter((f) => distributed.has(f));
       expect(chunked.length === 0 || chunked.length === fixtures.length).toBe(true);
@@ -96,6 +97,43 @@ describe("shard planner fixture discovery", () => {
     for (const row of planShards().include) {
       expect(["in-process", "distributed-simulated", "lambda-local"]).toContain(row.mode);
     }
+  });
+
+  it("rejects a nightly fixture that is not scheduled", () => {
+    const schedule = readSchedule();
+    const tainted = join(mkdtempSync(join(tmpdir(), "hf-shard-schedule-")), "shard-schedule.json");
+    writeFileSync(
+      tainted,
+      JSON.stringify({
+        ...schedule,
+        nightly: { ...schedule.nightly, "not-a-real-fixture": "typo" },
+      }),
+    );
+    expect(() => planShards({ scheduleFile: tainted })).toThrow(/are not scheduled/);
+  });
+
+  it("runs each lambdaLocal fixture through the Lambda handler as well as in its own shard", () => {
+    const lambdaLocal = Object.keys(readSchedule().lambdaLocal ?? {});
+    expect(lambdaLocal.length).toBeGreaterThan(0);
+    const { include } = planShards();
+    const shardsOf = (fixture: string) =>
+      include.filter((row) => row.args.split(" ").includes(fixture)).map((row) => row.mode);
+    for (const fixture of lambdaLocal) {
+      expect(shardsOf(fixture).sort()).toEqual(["in-process", "lambda-local"]);
+    }
+  });
+
+  it("rejects a lambdaLocal fixture that is not scheduled", () => {
+    const schedule = readSchedule();
+    const tainted = join(mkdtempSync(join(tmpdir(), "hf-shard-schedule-")), "shard-schedule.json");
+    writeFileSync(
+      tainted,
+      JSON.stringify({
+        ...schedule,
+        lambdaLocal: { ...schedule.lambdaLocal, "not-a-real-fixture": "typo" },
+      }),
+    );
+    expect(() => planShards({ scheduleFile: tainted })).toThrow(/are not scheduled/);
   });
 
   it("rejects a distributed fixture that is not scheduled", () => {
@@ -113,7 +151,7 @@ describe("shard planner fixture discovery", () => {
 
   it("only assigns distributed mode to fixtures the harness can actually run that way", () => {
     // The blocking gap: `checkDistributedSupport` refuses HDR, non-integer fps,
-    // and fps outside {24,30,60}, and the harness records a refusal as
+    // and fps outside DISTRIBUTED_FPS, and the harness records a refusal as
     // `passed: true` with `skipped`. Skipping was safe while in-process also
     // ran the fixture. It is not safe now — these fixtures run in distributed
     // mode and nowhere else, so a later `hdr: true` or fps edit would turn
@@ -145,12 +183,19 @@ describe("shard planner fixture discovery", () => {
     expect(hdr.supported).toBe(false);
     const ntsc = checkDistributedSupport({ fps: { num: 30000, den: 1001 } });
     expect(ntsc.supported).toBe(false);
-    const odd = checkDistributedSupport({ fps: { num: 25, den: 1 } });
+    const odd = checkDistributedSupport({ fps: { num: 50, den: 1 } });
     expect(odd.supported).toBe(false);
   });
 
   it("gives every distributed fixture a written reason", () => {
     for (const [fixture, reason] of Object.entries(readSchedule().distributed ?? {})) {
+      expect(typeof reason, `${fixture} needs a reason`).toBe("string");
+      expect((reason as string).length, `${fixture} needs a real reason`).toBeGreaterThan(20);
+    }
+  });
+
+  it("gives every nightly fixture a written reason", () => {
+    for (const [fixture, reason] of Object.entries(readSchedule().nightly ?? {})) {
       expect(typeof reason, `${fixture} needs a reason`).toBe("string");
       expect((reason as string).length, `${fixture} needs a real reason`).toBeGreaterThan(20);
     }
@@ -223,17 +268,33 @@ describe("planShards()", () => {
       expect(row.shard).toMatch(/^shard-\d+$/);
       expect(row.args.length).toBeGreaterThan(0);
     }
-    // Every scheduled fixture appears exactly once across all shards.
-    const scheduled = include.flatMap((row) => row.args.split(" "));
+    // Every scheduled fixture appears exactly once across its own shards; lambda-local runs are extra.
+    const scheduled = include
+      .filter((row) => row.mode !== "lambda-local")
+      .flatMap((row) => row.args.split(" "));
     expect(new Set(scheduled).size).toBe(scheduled.length);
   });
 
   it("runs every fixture that is not explicitly excluded", () => {
-    const { include } = planShards();
+    const { include } = planShards({ nightly: true });
     const scheduled = new Set(include.flatMap((row) => row.args.split(" ")));
     const excluded = new Set(Object.keys(readSchedule().excluded ?? {}));
     for (const fixture of discoverFixtures(TESTS_DIR)) {
       expect(scheduled.has(fixture) || excluded.has(fixture)).toBe(true);
     }
+  });
+
+  it("keeps nightly fixtures out of the per-PR plan and runs them in the nightly one", () => {
+    const nightly = Object.keys(readSchedule().nightly ?? {});
+    expect(nightly.length).toBeGreaterThan(0);
+    const fixturesOf = (plan: ReturnType<typeof planShards>) =>
+      plan.include.flatMap((row) => row.args.split(" "));
+    const perPr = fixturesOf(planShards());
+    const full = fixturesOf(planShards({ nightly: true }));
+    for (const fixture of nightly) {
+      expect(perPr).not.toContain(fixture);
+      expect(full).toContain(fixture);
+    }
+    expect(full.length).toBe(perPr.length + nightly.length);
   });
 });

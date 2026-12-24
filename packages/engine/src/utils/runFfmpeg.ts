@@ -6,16 +6,24 @@
  * that appears across audioMixer and chunkEncoder into a single helper.
  */
 
-import { spawn } from "child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn, type ChildProcess } from "child_process";
+import { ffmpegCwd } from "@hyperframes/parsers/ff-binaries";
 import { getFfmpegBinary } from "./ffmpegBinaries.js";
+import { ffmpegInputIndexes, withPublicOnlyProxy } from "./urlInput.js";
+import { DroppedReadWatcher, retryDroppedReads } from "./droppedSourceRead.js";
+import { ifMatchArgs, sourceRefusalWatcher, sourceRetryBudget } from "./sourceEtags.js";
 import { trackChildProcess } from "./processTracker.js";
+import { retrySpawnWhileLocked } from "./spawnLockRetry.js";
 import {
   ManagedChildProcess,
+  type ManagedChildProcessOutcome,
   type ManagedProcessTerminationReason,
 } from "./managedChildProcess.js";
 
 export interface RunFfmpegOptions {
   signal?: AbortSignal;
+  /** Stop after this long without a higher frame count or output time (counted from spawn until one). */
   timeout?: number;
   onStderr?: (line: string) => void;
 }
@@ -28,6 +36,8 @@ export interface RunFfmpegResult {
   durationMs: number;
   terminationReason: ManagedProcessTerminationReason;
   failureReason?: "external_interruption";
+  /** A linked file could not be read for now, after retries; set also for a run that exited 0 without the rest of it. */
+  sourceReadDropped?: { stalledMs: number };
   error?: Error;
 }
 
@@ -47,6 +57,33 @@ export function isExternalFfmpegInterruption(
   if (result.terminationReason !== "exit" || result.exitCode === 0) return false;
   if (result.signal === "SIGTERM") return true;
   return result.exitCode === 255 && FFMPEG_SIGTERM_EXIT_LINE.test(result.stderr);
+}
+
+/** ffmpeg's stats line as it writes: frames encoded so far and seconds of output written. */
+export interface FfmpegStats {
+  frames?: number;
+  seconds?: number;
+}
+
+/** Reads stderr chunks, which split stats lines anywhere, and reports each complete stats line. */
+export function ffmpegStatsReader(onStats: (stats: FfmpegStats) => void): (chunk: string) => void {
+  let rest = "";
+  return (chunk) => {
+    const lines = (rest + chunk).split(/[\r\n]/);
+    rest = lines.pop() ?? "";
+    for (const line of lines) {
+      const frame = /frame=\s*(\d+)/.exec(line)?.[1];
+      const time = /time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(line);
+      if (frame === undefined && !time) continue;
+      onStats({
+        frames: frame === undefined ? undefined : Number(frame),
+        seconds: time
+          ? Math.round((Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3])) * 100) /
+            100
+          : undefined,
+      });
+    }
+  };
 }
 
 const DEFAULT_TIMEOUT = 300_000;
@@ -110,25 +147,50 @@ export function formatFfmpegError(
     : `FFmpeg exited with code ${exitCode}`;
 }
 
-export async function runFfmpeg(args: string[], opts?: RunFfmpegOptions): Promise<RunFfmpegResult> {
-  const timeout = opts?.timeout ?? DEFAULT_TIMEOUT;
+/** formatFfmpegError, led by the timeout when this process was killed for making no progress. */
+export function describeFfmpegFailure(
+  result: Pick<RunFfmpegResult, "exitCode" | "signal" | "stderr" | "terminationReason">,
+  timeoutMs: number,
+): string {
+  const error = formatFfmpegError(result.exitCode, result.stderr);
+  if (result.terminationReason === "inactivity") {
+    return (
+      `FFmpeg timed out after ${timeoutMs} ms without progress (ffmpegProcessTimeout, ` +
+      `FFMPEG_PROCESS_TIMEOUT_MS). ${error}`
+    );
+  }
+  if (result.exitCode !== null) return error;
+  const signalOrRequestedStop =
+    result.terminationReason === "exit" ? result.signal : result.terminationReason;
+  return signalOrRequestedStop
+    ? `FFmpeg ended without an exit code (${signalOrRequestedStop}). ${error}`
+    : error;
+}
+
+function spawnFfmpeg(args: string[], env?: NodeJS.ProcessEnv): ChildProcess {
   // windowsHide: ffmpeg/ffprobe are console-subsystem binaries, so without
   // this Node opens a visible console window per spawn on Windows. A render
   // shells out dozens of times across parallel workers, which flashes a burst
   // of windows across the user's desktop. No-op on macOS and Linux.
-  const ffmpeg = spawn(getFfmpegBinary(), args, { windowsHide: true });
-  trackChildProcess(ffmpeg);
-  const managed = new ManagedChildProcess(ffmpeg, {
-    signal: opts?.signal,
-    deadlineAtMs: Date.now() + timeout,
-    onStderr: opts?.onStderr,
+  const ffmpeg = spawn(getFfmpegBinary(), args, {
+    windowsHide: true,
+    cwd: ffmpegCwd(),
+    ...(env && { env }),
   });
-  const outcome = await managed.wait();
+  trackChildProcess(ffmpeg);
+  return ffmpeg;
+}
+
+function succeeded(outcome: ManagedChildProcessOutcome): boolean {
+  return outcome.reason === "exit" && outcome.exitCode === 0;
+}
+
+function toResult(outcome: ManagedChildProcessOutcome, stderr = outcome.stderr): RunFfmpegResult {
   const result: RunFfmpegResult = {
-    success: outcome.reason === "exit" && outcome.exitCode === 0,
+    success: succeeded(outcome),
     exitCode: outcome.exitCode,
     signal: outcome.signal,
-    stderr: outcome.stderr,
+    stderr,
     durationMs: outcome.durationMs,
     terminationReason: outcome.reason,
     error: outcome.error,
@@ -137,4 +199,101 @@ export async function runFfmpeg(args: string[], opts?: RunFfmpegOptions): Promis
     result.failureReason = "external_interruption";
   }
   return result;
+}
+
+/** A run whose signal had already aborted starts no process. */
+const ABORTED_BEFORE_START: RunFfmpegResult = {
+  success: false,
+  exitCode: null,
+  signal: null,
+  stderr: "",
+  durationMs: 0,
+  terminationReason: "abort",
+};
+
+const progressListener = new AsyncLocalStorage<() => void>();
+
+/** Runs `work` with `onProgress` called each time an FFmpeg it starts writes a higher frame count or output time. */
+export function withFfmpegProgress<T>(onProgress: () => void, work: () => Promise<T>): Promise<T> {
+  return progressListener.run(onProgress, work);
+}
+
+export function runFfmpeg(args: string[], opts?: RunFfmpegOptions): Promise<RunFfmpegResult> {
+  const onProgress = progressListener.getStore();
+  const run = () =>
+    retrySpawnWhileLocked(getFfmpegBinary(), () => runFfmpegAttempt(args, opts, onProgress));
+  const retries = sourceRetryBudget(ffmpegInputIndexes(args).map((at) => args[at]!));
+  if (!retries) return run();
+  return retryDroppedReads(
+    retries,
+    run,
+    (result) => result.sourceReadDropped?.stalledMs,
+    opts?.signal,
+  );
+}
+
+function runFfmpegAttempt(
+  args: string[],
+  opts: RunFfmpegOptions | undefined,
+  onProgress: (() => void) | undefined,
+): Promise<RunFfmpegResult> {
+  if (opts?.signal?.aborted) return Promise.resolve({ ...ABORTED_BEFORE_START });
+  return runFfmpegOnce(args, opts, onProgress);
+}
+
+function withIfMatch(args: string[]): string[] {
+  const inputFlags = new Set(ffmpegInputIndexes(args).map((at) => at - 1));
+  return args.flatMap((arg, at) =>
+    inputFlags.has(at) ? [...ifMatchArgs(args[at + 1]!), arg] : arg,
+  );
+}
+
+function markDroppedRead(
+  result: RunFfmpegResult,
+  inputs: readonly string[],
+  drops: DroppedReadWatcher,
+): RunFfmpegResult {
+  if (!sourceRetryBudget(inputs)) return result;
+  const stalledMs = drops.droppedAfterStall(result.stderr, result.success, result.durationMs);
+  return stalledMs === undefined ? result : { ...result, sourceReadDropped: { stalledMs } };
+}
+
+async function runFfmpegOnce(
+  callerArgs: string[],
+  opts: RunFfmpegOptions | undefined,
+  onProgress: (() => void) | undefined,
+): Promise<RunFfmpegResult> {
+  // With a restricted page network, a URL input not declared by the render reaches only public hosts.
+  const args = withIfMatch(callerArgs);
+  const inputAt = ffmpegInputIndexes(args);
+  const inputs = inputAt.map((at) => args[at]!);
+  const noteRefusal = sourceRefusalWatcher(inputs);
+  const drops = new DroppedReadWatcher();
+  const proxying = withPublicOnlyProxy(args, inputAt);
+  const routed = proxying && (await proxying);
+  let framesWritten = 0;
+  let secondsWritten = 0;
+  let managed: ManagedChildProcess | undefined;
+  const readStats = ffmpegStatsReader(({ frames = 0, seconds = 0 }) => {
+    if (frames <= framesWritten && seconds <= secondsWritten) return;
+    framesWritten = Math.max(frames, framesWritten);
+    secondsWritten = Math.max(seconds, secondsWritten);
+    managed?.markActivity();
+    onProgress?.();
+  });
+  try {
+    managed = new ManagedChildProcess(spawnFfmpeg(routed?.args ?? args, routed?.env), {
+      signal: opts?.signal,
+      inactivityTimeoutMs: opts?.timeout ?? DEFAULT_TIMEOUT,
+      onStderr: (chunk) => {
+        readStats(chunk);
+        noteRefusal?.(chunk);
+        drops.read(chunk);
+        opts?.onStderr?.(chunk);
+      },
+    });
+    return markDroppedRead(toResult(await managed.wait()), inputs, drops);
+  } finally {
+    await routed?.close();
+  }
 }

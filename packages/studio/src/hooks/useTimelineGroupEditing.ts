@@ -1,38 +1,60 @@
 // fallow-ignore-file code-duplication
 // Move/resize operation families remain parallel until SDK graduation.
-import { useCallback, type MutableRefObject, type RefObject } from "react";
+import { useCallback, type MutableRefObject, type RefObject, useMemo } from "react";
 import type { Composition } from "@hyperframes/sdk";
 import type { TimelineElement } from "../player";
+import { toAuthoredStart, toCompositionTime } from "../player/store/timelineElement";
 import {
   cutoverCommittedOrThrow,
   sdkTimingBatchPersist,
   type PublishSdkSession,
 } from "../utils/sdkCutover";
 import {
-  buildTimelineMoveTimingPatch,
-  buildTimelineResizeTimingPatch,
+  applyTimelineMoveAttributes,
+  applyTimelineResizeAttributes,
   extendRootDurationIfNeeded,
   formatTimelineAttributeNumber,
-  patchIframeDomTiming,
-  playbackStartAttributeForElement,
   persistTimelineBatchEdit,
   type PersistTimelineBatchChange,
   type RecordEditInput,
 } from "./timelineEditingHelpers";
 import {
   captureDurationRollback,
-  finishGroupTimingGsapFallback,
-  readFileContent,
-  scaleGsapPositions,
-  shiftGsapPositions,
+  patchIframeDomTiming,
+  patchIframeTrim,
   syncPreviewContentDuration,
+} from "./previewTimingPatch";
+import {
+  finishGroupTimingGsapFallback,
+  timingGestureStep,
+  sdkTimingGsapSync,
+  readFileContent,
+  scaleGsapMutation,
+  shiftGsapMutation,
 } from "./timelineTimingSync";
-import { getStudioSaveErrorMessage } from "../utils/studioSaveDiagnostics";
+import type { GsapMutationStatus } from "./gsapMutationClient";
+import {
+  getStudioSaveErrorMessage,
+  getStudioSaveErrorTone,
+  toastFailure,
+  type StudioToastFailure,
+} from "../utils/studioSaveDiagnostics";
+import {
+  enqueueTimelineEdit,
+  refuseWithEarlier,
+  isClosed,
+  shownPreview,
+  whileShown,
+  type TimelineEditQueue,
+} from "./timelineEditQueue";
+import { openingStudioEdit } from "../utils/studioPendingEdits";
+import type { StudioEditIds } from "../utils/studioPendingEdits";
 
 export interface TimelineGroupMoveChange {
   element: TimelineElement;
   start: number;
   track?: number;
+  audioGroup?: null;
 }
 
 export interface TimelineGroupResizeChange {
@@ -44,26 +66,28 @@ export interface TimelineGroupResizeChange {
 
 export interface TimelineGroupCommitOptions {
   beforeTiming?: Promise<void>;
+  /** Runs before writing when an edit queued earlier was refused; throwing refuses this one. */
+  ifEarlierRefused?: (error: unknown) => void;
   coalesceKey?: string;
-  /** Per-entry undo coalesce window override (ms) — see EditHistoryEntry.coalesceMs. */
-  coalesceMs?: number;
+  // A follow-up folded into another gesture's coalesceKey carries that gesture's label.
+  label?: string;
+  // For a caller that toasts its own, more specific failure.
+  suppressFailureToast?: boolean;
 }
 
 interface UseTimelineGroupEditingOptions {
   activeCompPath: string | null;
-  domEditSaveTimestampRef: MutableRefObject<number>;
-  editQueueRef: MutableRefObject<Promise<unknown>>;
+  editQueueRef: TimelineEditQueue;
   forceReloadSdkSession?: () => void;
   invalidateGsapCache?: () => void;
   isRecordingRef?: RefObject<boolean>;
   pendingTimelineEditPathRef: MutableRefObject<Set<string>>;
   previewIframeRef: RefObject<HTMLIFrameElement | null>;
-  projectIdRef: MutableRefObject<string | null>;
   recordEdit: (input: RecordEditInput) => Promise<void>;
   reloadPreview: () => void;
   sdkSession?: Composition | null;
   publishSdkSession?: PublishSdkSession;
-  showToast: (message: string, tone?: "error" | "info") => void;
+  showToast: (message: string, tone?: "error" | "info", failure?: StudioToastFailure) => void;
   writeProjectFile: (path: string, content: string, expectedContent?: string) => Promise<void>;
 }
 
@@ -82,14 +106,6 @@ function allChangesSharePath(
     : null;
 }
 
-function moveCoalesceKey(changes: readonly TimelineGroupMoveChange[]): string {
-  return `timeline-group-move:${changes.map((change) => change.element.hfId ?? change.element.id).join(",")}`;
-}
-
-function resizeCoalesceKey(changes: readonly TimelineGroupResizeChange[]): string {
-  return `timeline-group-resize:${changes.map((change) => change.element.hfId ?? change.element.id).join(",")}`;
-}
-
 function toSdkTimingChanges<T extends { element: TimelineElement }>(
   changes: readonly T[],
   timingUpdate: (change: T) => { start: number; duration?: number },
@@ -99,23 +115,22 @@ function toSdkTimingChanges<T extends { element: TimelineElement }>(
   );
 }
 
-function resizeHasPlaybackStartAdjustment(change: TimelineGroupResizeChange): boolean {
+function resizeTrimsMedia(change: TimelineGroupResizeChange): boolean {
   return (
     change.playbackStart != null ||
-    (change.start !== change.element.start && change.element.playbackStart != null)
+    (change.start !== change.element.start &&
+      (change.element.playbackStart != null || change.element.automation != null))
   );
 }
 
 export function useTimelineGroupEditing({
   activeCompPath,
-  domEditSaveTimestampRef,
   editQueueRef,
   forceReloadSdkSession,
   invalidateGsapCache,
   isRecordingRef,
   pendingTimelineEditPathRef,
   previewIframeRef,
-  projectIdRef,
   recordEdit,
   reloadPreview,
   sdkSession,
@@ -124,25 +139,23 @@ export function useTimelineGroupEditing({
   writeProjectFile,
 }: UseTimelineGroupEditingOptions) {
   const enqueueGroupOperation = useCallback(
-    (label: string, operation: (projectId: string) => Promise<void>): Promise<void> => {
+    (
+      label: string,
+      ifEarlierRefused: ((error: unknown) => void) | undefined,
+      operation: (projectId: string) => Promise<void>,
+    ): Promise<void> => {
       if (isRecordingRef?.current) {
         showToast("Cannot edit timeline while recording", "error");
         return Promise.reject(new Error(`${label}: blocked while recording`));
       }
-      const projectId = projectIdRef.current;
-      if (!projectId) return Promise.reject(new Error(`${label}: no active project`));
-      const run = editQueueRef.current.then(() => operation(projectId));
-      // Keep the shared edit queue from wedging on a rejection, but return the raw
-      // (rejecting) promise so the gesture owner can roll back on a real failure.
-      editQueueRef.current = run.then(
-        () => undefined,
-        (error) => {
-          console.error(`[Timeline] Failed to persist: ${label}`, error);
-        },
-      );
-      return run;
+      if (!editQueueRef.projectId) return Promise.reject(new Error(`${label}: no active project`));
+      // The raw (rejecting) promise lets the gesture owner roll back on a real failure.
+      return enqueueTimelineEdit(editQueueRef, operation, {
+        label,
+        ifEarlierRefused,
+      });
     },
-    [editQueueRef, isRecordingRef, projectIdRef, showToast],
+    [editQueueRef, isRecordingRef, showToast],
   );
 
   const persistServerBatch = useCallback(
@@ -150,8 +163,7 @@ export function useTimelineGroupEditing({
       projectId: string,
       label: string,
       batchChanges: PersistTimelineBatchChange[],
-      coalesceKey: string,
-      coalesceMs?: number,
+      step: { coalesceKey: string; coalesceMs?: number; editIds: StudioEditIds },
     ) => {
       await persistTimelineBatchEdit({
         projectId,
@@ -160,16 +172,16 @@ export function useTimelineGroupEditing({
         changes: batchChanges,
         writeProjectFile,
         recordEdit,
-        domEditSaveTimestampRef,
-        pendingTimelineEditPathRef,
-        coalesceKey,
-        coalesceMs,
+        pendingTimelineEditPathRef: isClosed(editQueueRef)
+          ? { current: new Set<string>() }
+          : pendingTimelineEditPathRef,
+        ...step,
       });
-      forceReloadSdkSession?.();
+      whileShown(editQueueRef, () => forceReloadSdkSession?.());
     },
     [
       activeCompPath,
-      domEditSaveTimestampRef,
+      editQueueRef,
       forceReloadSdkSession,
       pendingTimelineEditPathRef,
       recordEdit,
@@ -179,10 +191,11 @@ export function useTimelineGroupEditing({
 
   // Shared SDK fast path for group move/resize: eligible when nothing needs the
   // server (no root-duration growth, one shared file, every change SDK-addressable
-  // and `eligible` per the caller's own gate). Returns whether the SDK handled it;
-  // false → caller falls through to the server batch persist.
+  // and `eligible` per the caller's own gate). Returns the SDK's GSAP sync (null: the
+  // server syncs) when it handled the edit; null → caller falls through to the server.
   const trySdkBatchPersist = useCallback(
     async (input: {
+      projectId: string;
       changes: readonly { element: TimelineElement }[];
       sdkChanges: Array<{
         hfId: string;
@@ -193,14 +206,20 @@ export function useTimelineGroupEditing({
       label: string;
       coalesceKey: string;
       coalesceMs?: number;
-    }): Promise<boolean> => {
+      editIds: StudioEditIds;
+    }): Promise<{ sdkGsap: GsapMutationStatus | null } | null> => {
       const sharedPath = allChangesSharePath(input.changes, activeCompPath);
       const canUseSdk =
         !input.needsExtension &&
         sharedPath !== null &&
         input.eligible &&
         input.sdkChanges.every((change) => change !== null);
-      if (!canUseSdk) return false;
+      if (!canUseSdk) return null;
+      const shown = shownPreview(editQueueRef, {
+        iframeRef: previewIframeRef,
+        reloadPreview,
+        publishSdkSession,
+      });
       const result = await sdkTimingBatchPersist(
         input.sdkChanges.filter((change): change is NonNullable<typeof change> => change !== null),
         sharedPath,
@@ -208,25 +227,25 @@ export function useTimelineGroupEditing({
         {
           editHistory: { recordEdit },
           writeProjectFile,
-          reloadPreview,
-          domEditSaveTimestampRef,
+          reloadPreview: shown.reload,
           compositionPath: activeCompPath,
-          readProjectFile: (path) => readFileContent(projectIdRef.current ?? "", path),
-          publishSession: publishSdkSession,
+          readProjectFile: (path) => readFileContent(input.projectId, path),
+          publishSession: shown.publish,
         },
         {
           label: input.label,
           coalesceKey: input.coalesceKey,
           coalesceMs: input.coalesceMs,
           skipRefresh: true,
+          editIds: input.editIds,
         },
       );
-      return cutoverCommittedOrThrow(result);
+      return cutoverCommittedOrThrow(result) ? { sdkGsap: sdkTimingGsapSync(result) } : null;
     },
     [
       activeCompPath,
-      domEditSaveTimestampRef,
-      projectIdRef,
+      editQueueRef,
+      previewIframeRef,
       publishSdkSession,
       recordEdit,
       reloadPreview,
@@ -235,12 +254,19 @@ export function useTimelineGroupEditing({
     ],
   );
 
-  const handleTimelineGroupMove = useCallback(
-    (changes: TimelineGroupMoveChange[], options?: TimelineGroupCommitOptions) => {
+  const handleTimelineGroupMoveInEdit = useCallback(
+    (
+      editIds: StudioEditIds,
+      changes: TimelineGroupMoveChange[],
+      options?: TimelineGroupCommitOptions,
+    ) => {
       if (changes.length === 0) return Promise.resolve();
       for (const change of changes) {
         const attrs: Array<[string, string]> = [
-          ["data-start", formatTimelineAttributeNumber(change.start)],
+          [
+            "data-start",
+            formatTimelineAttributeNumber(toAuthoredStart(change.element, change.start)),
+          ],
         ];
         if (change.track != null) {
           attrs.push(["data-track-index", formatTimelineAttributeNumber(change.track)]);
@@ -248,25 +274,14 @@ export function useTimelineGroupEditing({
         patchIframeDomTiming(previewIframeRef.current, change.element, attrs, activeCompPath);
       }
 
-      // TRACK-ONLY batch: every change keeps its start (moves never carry a
-      // duration change), so nothing timing-related changed — the batch only
-      // rewrites data-track-index, which the renderer never reads (documented
-      // in core runtime/timeline.ts; track is a studio lane concept). The live
-      // DOM patch above + the gesture owner's optimistic store update cover the
-      // in-flight UI; after the complete lane + z transaction, that owner
-      // refreshes the preview so its runtime manifest converges to disk. There
-      // is still nothing to GSAP-shift here, so skip this fallback entirely.
-      // Running it anyway is what made the mirrored z-order lane move blink —
-      // a zero-delta batch yields no scriptText, and finishGroupTimingGsapFallback
-      // used to full-reload the iframe when there was no script to soft-swap
-      // (it now rebinds the runtime timing in place, but a track-only batch
-      // needs NO preview sync at all, so the skip stays).
+      // Track-only: the renderer never reads data-track-index, so there is nothing to GSAP-shift or sync.
       const trackOnly = changes.every((change) => change.start === change.element.start);
 
       const maxEnd = Math.max(...changes.map((change) => change.start + change.element.duration));
       // Snapshot the duration BEFORE the optimistic updates below so a failed
       // persist can roll the readout + live root back (see captureDurationRollback).
       const rollbackDuration = captureDurationRollback(previewIframeRef.current);
+      const shown = shownPreview(editQueueRef, { iframeRef: previewIframeRef, reloadPreview });
       // needsExtension gates the SDK path (setTiming can't grow the root duration),
       // so read the store BEFORE the readout sync below optimistically updates it.
       // Track-only batches leave every clip end unchanged, so both this and the
@@ -276,36 +291,44 @@ export function useTimelineGroupEditing({
       // Optimistic duration readout: content-driven (grow AND shrink), read from
       // the just-patched live DOM. See syncPreviewContentDuration.
       syncPreviewContentDuration(previewIframeRef.current);
-      const coalesceKey = options?.coalesceKey ?? moveCoalesceKey(changes);
-      const coalesceMs = options?.coalesceMs;
-      return enqueueGroupOperation("Move timeline clips", async (projectId) => {
+      const step = {
+        ...timingGestureStep("timeline-group-move", options),
+        editIds,
+      };
+      const { coalesceKey } = step;
+      const label = options?.label ?? "Move timeline clips";
+      return enqueueGroupOperation(label, options?.ifEarlierRefused, async (projectId) => {
         await options?.beforeTiming;
-        const handledBySdk = await trySdkBatchPersist({
+        const sdk = await trySdkBatchPersist({
+          projectId,
           changes,
-          sdkChanges: toSdkTimingChanges(changes, (change) => ({ start: change.start })),
-          eligible: changes.every((change) => change.track == null),
+          sdkChanges: toSdkTimingChanges(changes, (change) => ({
+            start: toAuthoredStart(change.element, change.start),
+          })),
+          eligible: changes.every(
+            (change) => change.track == null && change.audioGroup === undefined,
+          ),
           needsExtension,
-          label: "Move timeline clips",
-          coalesceKey,
-          coalesceMs,
+          label,
+          ...step,
         });
-        if (!handledBySdk) {
+        if (!sdk) {
           await persistServerBatch(
             projectId,
-            "Move timeline clips",
+            label,
             changes.map((change) => ({
               element: change.element,
               buildPatches: (original, target) =>
-                buildTimelineMoveTimingPatch(
+                applyTimelineMoveAttributes(
                   original,
                   target,
-                  change.start,
+                  toAuthoredStart(change.element, change.start),
                   change.element.duration,
                   change.track,
+                  change.audioGroup,
                 ),
             })),
-            coalesceKey,
-            coalesceMs,
+            step,
           );
         }
         // Track-only: no timing delta → no GSAP positions to shift and no
@@ -319,35 +342,43 @@ export function useTimelineGroupEditing({
         try {
           await finishGroupTimingGsapFallback({
             projectId,
-            iframe: previewIframeRef.current,
-            reloadPreview,
-            label: "Move timeline clips",
+            iframe: shown.iframe(),
+            reloadPreview: shown.reload,
+            label,
             errorLabel: "Failed to shift GSAP positions",
             coalesceKey,
             recordEdit,
+            writeProjectFile,
             activeCompPath,
             changes,
+            sdkGsap: sdk?.sdkGsap,
+            editIds,
             resolveChangePath: (element) => targetPathFor(element, activeCompPath),
-            mutateChange: (change, changePath) => {
-              const delta = change.start - change.element.start;
-              const domId = change.element.domId;
-              if (delta === 0 || !domId) return null;
-              return shiftGsapPositions(projectId, changePath, domId, delta);
-            },
+            mutationFor: (change) =>
+              shiftGsapMutation(change.element, change.start - change.element.start),
           });
         } finally {
-          invalidateGsapCache?.();
+          whileShown(editQueueRef, () => invalidateGsapCache?.());
         }
       }).catch((error) => {
         // Failed persist: revert the optimistic duration readout + live root
         // alongside the gesture owner's store rollback.
-        rollbackDuration();
-        showToast(getStudioSaveErrorMessage(error), "error");
+        whileShown(editQueueRef, rollbackDuration);
+        if (options?.suppressFailureToast) {
+          console.error("[Timeline] group move failed to persist", error);
+        } else {
+          showToast(
+            getStudioSaveErrorMessage(error),
+            getStudioSaveErrorTone(error),
+            toastFailure("move", error),
+          );
+        }
         throw error;
       });
     },
     [
       activeCompPath,
+      editQueueRef,
       enqueueGroupOperation,
       persistServerBatch,
       previewIframeRef,
@@ -356,65 +387,70 @@ export function useTimelineGroupEditing({
       trySdkBatchPersist,
       showToast,
       invalidateGsapCache,
+      writeProjectFile,
     ],
   );
+  const handleTimelineGroupMove = useMemo(
+    () => openingStudioEdit(handleTimelineGroupMoveInEdit),
+    [handleTimelineGroupMoveInEdit],
+  );
 
-  const handleTimelineGroupResize = useCallback(
-    (changes: TimelineGroupResizeChange[], options?: TimelineGroupCommitOptions) => {
+  const handleTimelineGroupResizeInEdit = useCallback(
+    (
+      editIds: StudioEditIds,
+      changes: TimelineGroupResizeChange[],
+      options?: TimelineGroupCommitOptions,
+    ) => {
       if (changes.length === 0) return Promise.resolve();
-      for (const change of changes) {
-        const liveAttrs: Array<[string, string]> = [
-          ["data-start", formatTimelineAttributeNumber(change.start)],
-          ["data-duration", formatTimelineAttributeNumber(change.duration)],
-        ];
-        if (change.playbackStart != null) {
-          const liveAttr = playbackStartAttributeForElement(change.element);
-          liveAttrs.push([liveAttr, formatTimelineAttributeNumber(change.playbackStart)]);
-        }
-        patchIframeDomTiming(previewIframeRef.current, change.element, liveAttrs, activeCompPath);
-      }
+      const rollbackTrims = changes.map((change) =>
+        patchIframeTrim(previewIframeRef.current, change.element, change, activeCompPath),
+      );
 
       const maxEnd = Math.max(...changes.map((change) => change.start + change.duration));
       // Snapshot the duration BEFORE the optimistic updates below so a failed
       // persist can roll the readout + live root back (see captureDurationRollback).
       const rollbackDuration = captureDurationRollback(previewIframeRef.current);
+      const shown = shownPreview(editQueueRef, { iframeRef: previewIframeRef, reloadPreview });
       // needsExtension gates the SDK path (setTiming can't grow the root duration),
       // so read the store BEFORE the readout sync below optimistically updates it.
       const needsExtension = extendRootDurationIfNeeded(maxEnd);
       // Optimistic duration readout: content-driven (grow AND shrink), read from
       // the just-patched live DOM. See syncPreviewContentDuration.
       syncPreviewContentDuration(previewIframeRef.current);
-      const coalesceKey = options?.coalesceKey ?? resizeCoalesceKey(changes);
-      const coalesceMs = options?.coalesceMs;
-      return enqueueGroupOperation("Resize timeline clips", async (projectId) => {
+      const step = {
+        ...timingGestureStep("timeline-group-resize", options),
+        editIds,
+      };
+      const { coalesceKey } = step;
+      const derivedStarts = refuseWithEarlier;
+      return enqueueGroupOperation("Resize timeline clips", derivedStarts, async (projectId) => {
         await options?.beforeTiming;
-        const handledBySdk = await trySdkBatchPersist({
+        const sdk = await trySdkBatchPersist({
+          projectId,
           changes,
           sdkChanges: toSdkTimingChanges(changes, (change) => ({
-            start: change.start,
+            start: toAuthoredStart(change.element, change.start),
             duration: change.duration,
           })),
-          eligible: changes.every((change) => !resizeHasPlaybackStartAdjustment(change)),
+          eligible: changes.every((change) => !resizeTrimsMedia(change)),
           needsExtension,
           label: "Resize timeline clips",
-          coalesceKey,
-          coalesceMs,
+          ...step,
         });
-        if (!handledBySdk) {
+        if (!sdk) {
           await persistServerBatch(
             projectId,
             "Resize timeline clips",
             changes.map((change) => ({
               element: change.element,
               buildPatches: (original, target) =>
-                buildTimelineResizeTimingPatch(original, target, change.element, {
+                applyTimelineResizeAttributes(original, target, change.element, {
                   start: change.start,
                   duration: change.duration,
                   playbackStart: change.playbackStart,
                 }),
             })),
-            coalesceKey,
-            coalesceMs,
+            step,
           );
         }
         // See the move path: the timing persist is already on disk, so the GSAP
@@ -422,45 +458,46 @@ export function useTimelineGroupEditing({
         try {
           await finishGroupTimingGsapFallback({
             projectId,
-            iframe: previewIframeRef.current,
-            reloadPreview,
+            iframe: shown.iframe(),
+            reloadPreview: shown.reload,
             label: "Resize timeline clips",
             errorLabel: "Failed to scale GSAP positions",
             coalesceKey,
             recordEdit,
+            writeProjectFile,
             activeCompPath,
             changes,
+            sdkGsap: sdk?.sdkGsap,
+            editIds,
             resolveChangePath: (element) => targetPathFor(element, activeCompPath),
-            mutateChange: (change, changePath) => {
-              const domId = change.element.domId;
-              const timingChanged =
-                change.start !== change.element.start ||
-                change.duration !== change.element.duration;
-              if (!timingChanged || !domId) return null;
-              return scaleGsapPositions(
-                projectId,
-                changePath,
-                domId,
-                change.element.start,
+            mutationFor: (change) =>
+              scaleGsapMutation(
+                change.element,
+                toCompositionTime(change.element, change.element.start),
                 change.element.duration,
-                change.start,
+                toCompositionTime(change.element, change.start),
                 change.duration,
-              );
-            },
+              ),
           });
         } finally {
-          invalidateGsapCache?.();
+          whileShown(editQueueRef, () => invalidateGsapCache?.());
         }
       }).catch((error) => {
         // Failed persist: revert the optimistic duration readout + live root
         // alongside the gesture owner's store rollback.
-        rollbackDuration();
-        showToast(getStudioSaveErrorMessage(error), "error");
+        whileShown(editQueueRef, () => rollbackTrims.forEach((rollback) => rollback()));
+        whileShown(editQueueRef, rollbackDuration);
+        showToast(
+          getStudioSaveErrorMessage(error),
+          getStudioSaveErrorTone(error),
+          toastFailure("resize", error),
+        );
         throw error;
       });
     },
     [
       activeCompPath,
+      editQueueRef,
       enqueueGroupOperation,
       persistServerBatch,
       previewIframeRef,
@@ -469,7 +506,12 @@ export function useTimelineGroupEditing({
       trySdkBatchPersist,
       showToast,
       invalidateGsapCache,
+      writeProjectFile,
     ],
+  );
+  const handleTimelineGroupResize = useMemo(
+    () => openingStudioEdit(handleTimelineGroupResizeInEdit),
+    [handleTimelineGroupResizeInEdit],
   );
 
   return { handleTimelineGroupMove, handleTimelineGroupResize };

@@ -1,11 +1,15 @@
+import "../../../scripts/lib/windows-exe-search.mjs";
+import { fetchMedia } from "../../../scripts/lib/media-fetch.mjs";
+import { refuseUnderLimit } from "../../../scripts/lib/credit-limit.mjs";
+import { replaceFile } from "../../../scripts/lib/manifest.mjs";
 // tts.mjs — multi-provider TTS for the media audio engine. The provider chain,
 // auto-detected from env, is the one documented in ../SKILL.md:
 //
 //   1. Voxtral (Mistral)  — $MISTRAL_API_KEY. Direct REST to
 //        POST https://api.mistral.ai/v1/audio/speech (model voxtral-mini-tts-2603).
-//        Returns base64-encoded mp3/wav; no word timings → caller chains
-//        transcribeWav(). Ask the user for the API key if not set.
-//   2. HeyGen (Starfish)  — $HEYGEN_API_KEY / $HYPERFRAMES_API_KEY / ~/.heygen.
+//        Returns base64-encoded audio; no word timings → caller chains
+//        transcribeWav(). Voice auto-picked from lang + tone (pickVoxtralVoice).
+//   2. HeyGen (Starfish)  — $HEYGEN_API_KEY / $HYPERFRAMES_API_KEY / ~/.hyperframes.
 //        Direct v3 REST (NOT `hyperframes tts`, which in the published build is
 //        Kokoro-only and silently ignores a HeyGen key). Returns word_timestamps
 //        in the same call, so no separate transcribe pass.
@@ -20,9 +24,17 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { heygenAuthHeaders, heygenCredential, heygenJSON } from "./heygen.mjs";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import {
+  heygenAuthHeaders,
+  heygenCredential,
+  heygenJSON,
+  heygenMessage,
+  noteProjectElevenLabsKey,
+} from "./heygen.mjs";
 import { pythonInvocation } from "./python.mjs";
+import { synthesizeGemini } from "./gemini-tts.mjs";
+import { geminiConfigured } from "./gemini-auth.mjs";
 
 // ── provider detection ────────────────────────────────────────────────────────
 export function voxtralAvailable() {
@@ -43,42 +55,37 @@ export function elevenlabsAvailable() {
 // First available provider wins; an explicit choice is honored (and validated).
 export function pickProvider(userProvider) {
   if (userProvider) {
-    if (!["voxtral", "heygen", "elevenlabs", "kokoro"].includes(userProvider))
-      throw new Error(`invalid provider "${userProvider}" (voxtral | heygen | elevenlabs | kokoro)`);
+    if (!["voxtral", "heygen", "elevenlabs", "kokoro", "gemini"].includes(userProvider))
+      throw new Error(
+        `invalid provider "${userProvider}" (voxtral | heygen | elevenlabs | kokoro | gemini)`,
+      );
     if (userProvider === "voxtral" && !voxtralAvailable())
       throw new Error(
         "provider=voxtral but $MISTRAL_API_KEY is not set — ask the user for their Mistral API key",
       );
-    if (userProvider === "heygen" && !heygenAvailable())
+    if (userProvider === "gemini" && !geminiConfigured())
       throw new Error(
-        "provider=heygen but no HeyGen credentials (set $HEYGEN_API_KEY or run `npx hyperframes auth login`)",
+        "provider=gemini needs GEMINI_API_KEY or GOOGLE_API_KEY, or service-account credentials (GOOGLE_APPLICATION_CREDENTIALS or GCS_CREDS)",
       );
+    // heygenAuthHeaders owns the reason and its fix: no credential, or a credentials path that cannot be read.
+    if (userProvider === "heygen" && !heygenAvailable()) heygenAuthHeaders();
     if (userProvider === "elevenlabs" && !process.env.ELEVENLABS_API_KEY)
       throw new Error("provider=elevenlabs but $ELEVENLABS_API_KEY is not set");
+    if (userProvider === "elevenlabs") noteProjectElevenLabsKey();
     return userProvider;
   }
-  return voxtralAvailable()
-    ? "voxtral"
-    : heygenAvailable()
-      ? "heygen"
-      : elevenlabsAvailable()
-        ? "elevenlabs"
-        : "kokoro";
+  if (voxtralAvailable()) return "voxtral";
+  if (heygenAvailable()) return "heygen";
+  if (!elevenlabsAvailable()) return "kokoro";
+  noteProjectElevenLabsKey();
+  return "elevenlabs";
 }
 
 // ── Voxtral voice catalog ────────────────────────────────────────────────────
 // The 30 voices Mistral exposes (as of 2026-09). Three speaker families
 // (en_us Paul, en_gb Oliver + Jane, fr_fr Marie) each with emotional variants.
-// Auto-pick uses the `lang` code and an optional `tone` hint to choose the
-// most fitting voice without requiring the caller to know the catalog.
-//
-// lang codes accepted: "en", "en_us", "en_gb", "fr", "fr_fr" (case-insensitive).
-// tone hints: "neutral" (default), "confident", "excited", "calm", "happy",
-// "cheerful", "curious", "sad", "angry", "frustrated", "sarcasm", "tense".
-// "tense" maps to "frustrated" (closest available emotional match for a tense
-// opening that settles into calm — the caller can still pass an explicit voice).
+// Auto-pick uses the `lang` code and an optional `tone` hint.
 const VOXTRAL_VOICES = [
-  // en_us — Paul
   { slug: "en_paul_neutral", lang: "en_us", tone: "neutral" },
   { slug: "en_paul_confident", lang: "en_us", tone: "confident" },
   { slug: "en_paul_happy", lang: "en_us", tone: "happy" },
@@ -87,7 +94,6 @@ const VOXTRAL_VOICES = [
   { slug: "en_paul_sad", lang: "en_us", tone: "sad" },
   { slug: "en_paul_frustrated", lang: "en_us", tone: "frustrated" },
   { slug: "en_paul_angry", lang: "en_us", tone: "angry" },
-  // en_gb — Oliver (male)
   { slug: "gb_oliver_neutral", lang: "en_gb", tone: "neutral" },
   { slug: "gb_oliver_confident", lang: "en_gb", tone: "confident" },
   { slug: "gb_oliver_excited", lang: "en_gb", tone: "excited" },
@@ -95,7 +101,6 @@ const VOXTRAL_VOICES = [
   { slug: "gb_oliver_curious", lang: "en_gb", tone: "curious" },
   { slug: "gb_oliver_sad", lang: "en_gb", tone: "sad" },
   { slug: "gb_oliver_angry", lang: "en_gb", tone: "angry" },
-  // en_gb — Jane (female)
   { slug: "gb_jane_neutral", lang: "en_gb", tone: "neutral" },
   { slug: "gb_jane_confident", lang: "en_gb", tone: "confident" },
   { slug: "gb_jane_curious", lang: "en_gb", tone: "curious" },
@@ -105,7 +110,6 @@ const VOXTRAL_VOICES = [
   { slug: "gb_jane_jealousy", lang: "en_gb", tone: "angry" },
   { slug: "gb_jane_frustrated", lang: "en_gb", tone: "frustrated" },
   { slug: "gb_jane_confused", lang: "en_gb", tone: "curious" },
-  // fr_fr — Marie (female)
   { slug: "fr_marie_neutral", lang: "fr_fr", tone: "neutral" },
   { slug: "fr_marie_happy", lang: "fr_fr", tone: "happy" },
   { slug: "fr_marie_excited", lang: "fr_fr", tone: "excited" },
@@ -114,17 +118,17 @@ const VOXTRAL_VOICES = [
   { slug: "fr_marie_angry", lang: "fr_fr", tone: "angry" },
 ];
 
-// Map a lang code to the Voxtral voice-family lang prefix. "en" defaults to
-// en_us (Paul) since it's the larger catalog; "en_gb" stays en_gb.
+// "en" defaults to en_us (Paul), the larger catalog; "en_gb" stays en_gb.
 function voxtralLangFamily(lang) {
-  const l = String(lang || "en").toLowerCase().replace("-", "_");
+  const l = String(lang || "en")
+    .toLowerCase()
+    .replace("-", "_");
   if (l.startsWith("fr")) return "fr_fr";
   if (l === "en_gb" || l === "gb") return "en_gb";
-  return "en_us"; // "en", "en_us", and anything else → Paul
+  return "en_us";
 }
 
-// Map a tone hint to the closest emotional variant available for a given family.
-// "tense" → "frustrated" (the tense→calm arc's opening leg); "calm" → "neutral".
+// Imprecise tone hints → the closest emotional variant Voxtral has.
 const TONE_ALIASES = {
   tense: "frustrated",
   calm: "neutral",
@@ -136,31 +140,23 @@ const TONE_ALIASES = {
   dramatic: "sad",
 };
 
-function pickVoxtralVoice(lang, tone) {
+export function pickVoxtralVoice(lang, tone) {
   const family = voxtralLangFamily(lang);
   const desiredTone = TONE_ALIASES[tone] || tone || "neutral";
   const pool = VOXTRAL_VOICES.filter((v) => v.lang === family);
-  // Exact tone match first
-  let pick = pool.find((v) => v.tone === desiredTone);
-  // Fall back to neutral (always exists for every family)
-  if (!pick) pick = pool.find((v) => v.tone === "neutral");
-  // Last resort: first voice in the family
-  if (!pick) pick = pool[0];
+  const pick =
+    pool.find((v) => v.tone === desiredTone) ?? pool.find((v) => v.tone === "neutral") ?? pool[0];
   return pick.slug;
 }
 
 // ── voice resolution ──────────────────────────────────────────────────────────
 // HeyGen /v3/voices/speech only accepts STARFISH voice_ids; auto-pick the first
-// English public starfish voice when none is pinned. ElevenLabs/Kokoro have
-// their own defaults. Voxtral auto-selects from the built-in catalog using
-// `lang` and an optional `tone` hint.
-export async function resolveVoiceId({ provider, userVoice, lang = "en", tone } = {}) {
+// English public starfish voice when none is pinned. Voxtral auto-selects from
+// its catalog by lang + tone. ElevenLabs/Kokoro have their own defaults.
+export async function resolveVoiceId({ provider, userVoice, lang = "en", tone }) {
   if (userVoice) return userVoice;
-  if (provider === "voxtral") {
-    // Auto-select from the built-in voice catalog based on lang + tone.
-    // The caller can still pin a specific voice with --voice / request.voice.
-    return pickVoxtralVoice(lang, tone);
-  }
+  if (provider === "voxtral") return pickVoxtralVoice(lang, tone);
+  if (provider === "gemini") return "Kore";
   if (provider === "elevenlabs") return "21m00Tcm4TlvDq8ikWAM"; // Rachel
   if (provider === "kokoro") {
     if (lang === "en") return "am_michael";
@@ -245,6 +241,21 @@ export function resolveNpxCliPath(
   return pathExists(besideNode) ? besideNode : null;
 }
 
+export const MISSING_CLI_MESSAGE =
+  "No HyperFrames CLI was handed to this helper, and it does not look one up in the project. " +
+  "Run the helper through the plugin launcher (`plugin-cli.mjs --script <helper> ...`), or set " +
+  "HYPERFRAMES_CLI_ENTRY to the absolute path of your installed CLI's bin/hyperframes.mjs.";
+
+// The HyperFrames CLI or plugin launcher that starts this code hands over its own entry file, so
+// `npx hyperframes` runs that same CLI with the same Node. Without one it fails rather than
+// letting npx resolve `hyperframes` from the project.
+function launchingCliCommand(cmd, args, env = process.env) {
+  if (cmd !== "npx" || args[0] !== "hyperframes") return null;
+  const entry = env.HYPERFRAMES_CLI_ENTRY;
+  if (!entry || !isAbsolute(entry)) throw new Error(MISSING_CLI_MESSAGE);
+  return { cmd: process.execPath, args: [entry, ...args.slice(1).map((arg) => String(arg))] };
+}
+
 export function resolveSpawnCommand(
   cmd,
   args,
@@ -253,6 +264,8 @@ export function resolveSpawnCommand(
   env = process.env,
   pathExists = existsSync,
 ) {
+  const cli = launchingCliCommand(cmd, args, env);
+  if (cli) return { ...cli, opts: { stdio: "ignore", windowsHide: true, ...opts } };
   if (cmd !== "npx" || platform !== "win32") {
     return { cmd, args, opts: { stdio: "ignore", ...opts } };
   }
@@ -275,9 +288,11 @@ export function resolveSpawnCommand(
 // (its ESM exports are non-configurable, so mock.method can't patch it).
 // One-shot so a whole batch of TTS lines doesn't repeat the same diagnostic.
 let _warnedNpxResolution = false;
-/** Test-only: reset the one-shot npx-resolution warning latch. */
+let _warnedMissingCli = false;
+/** Test-only: reset the one-shot npx-resolution warning latches. */
 export function _resetNpxResolutionWarnForTests() {
   _warnedNpxResolution = false;
+  _warnedMissingCli = false;
 }
 
 export function spawnP(
@@ -289,7 +304,16 @@ export function spawnP(
   env = process.env,
   pathExists = existsSync,
 ) {
-  const resolved = resolveSpawnCommand(cmd, args, opts, platform, env, pathExists);
+  let resolved;
+  try {
+    resolved = resolveSpawnCommand(cmd, args, opts, platform, env, pathExists);
+  } catch (error) {
+    if (!_warnedMissingCli) {
+      _warnedMissingCli = true;
+      console.error(`[media-use] ${error.message}`);
+    }
+    return Promise.resolve({ status: -1, error: error.message });
+  }
   if (!resolved) {
     // resolveSpawnCommand only returns null for the npx-on-win32 case where
     // neither npm's configured CLI nor the beside-node fallback exists. Without
@@ -314,19 +338,26 @@ export function spawnP(
   });
 }
 
-// mp3/whatever bytes → wav 44.1k mono at destWav (ffmpeg detects true format).
+// mp3/whatever bytes → wav 44.1k mono at destWav (ffmpeg detects true format). ffmpeg writes in a
+// private temp folder and the result replaces destWav, so a link at destWav is replaced, not followed.
 function transcodeToWav(bytes, destWav) {
   const td = mkdtempSync(join(tmpdir(), "hf-tts-"));
-  const tmp = join(td, "a.mp3");
-  writeFileSync(tmp, bytes);
-  mkdirSync(dirname(destWav), { recursive: true });
-  const ff = spawnSync(
-    "ffmpeg",
-    ["-y", "-loglevel", "error", "-i", tmp, "-ar", "44100", "-ac", "1", destWav],
-    { stdio: "ignore" },
-  );
-  rmSync(td, { recursive: true, force: true });
-  return ff.status === 0 && existsSync(destWav);
+  try {
+    const tmp = join(td, "a.mp3");
+    const wav = join(td, "a.wav");
+    writeFileSync(tmp, bytes);
+    const ff = spawnSync(
+      "ffmpeg",
+      ["-y", "-loglevel", "error", "-i", tmp, "-ar", "44100", "-ac", "1", wav],
+      { stdio: "ignore" },
+    );
+    if (ff.status !== 0 || !existsSync(wav)) return false;
+    mkdirSync(dirname(destWav), { recursive: true });
+    replaceFile(destWav, readFileSync(wav));
+    return true;
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
 }
 
 const ELEVENLABS_PY = `
@@ -334,7 +365,7 @@ import os, sys
 from elevenlabs.client import ElevenLabs
 from elevenlabs import save
 client = ElevenLabs(api_key=os.environ["ELEVENLABS_API_KEY"])
-text = open(sys.argv[1]).read()
+text = open(sys.argv[1], encoding="utf-8").read()
 audio = client.text_to_speech.convert(
     text=text, voice_id=sys.argv[2],
     model_id="eleven_multilingual_v2", output_format="mp3_44100_128",
@@ -353,40 +384,63 @@ export async function synthesizeOne({
   voiceId,
   lang = "en",
   speed = 1.0,
+  model,
+  style,
   wavAbs,
   hyperframesDir,
 }) {
-  if (provider === "voxtral") return synthesizeVoxtral({ text, voiceId, lang, speed, wavAbs });
+  if (provider === "voxtral") return synthesizeVoxtral({ text, voiceId, wavAbs });
   if (provider === "heygen") return synthesizeHeygen({ text, voiceId, lang, speed, wavAbs });
+  if (provider === "gemini")
+    return synthesizeGemini({ text, voiceId, model, style, speed, wavAbs });
   if (provider === "elevenlabs") {
-    // The Python helper writes straight to wavAbs; unlike heygen (transcodeToWav)
-    // and kokoro (the `hyperframes tts` CLI), it does NOT create the parent dir,
-    // so on a fresh project (no assets/voice/ yet) the save fails and the line is
-    // silently dropped as "TTS failed - omitted". Create it first, like the other
-    // providers do. Guarded so a mkdir failure (EACCES/EROFS) returns
-    // { ok:false } like the rest of this branch rather than throwing (the
-    // function's contract is "never throws; failures return { ok:false }").
+    // The output folder is made before the request, so a folder that cannot be made
+    // (EACCES/EROFS) drops the line before it spends a generation. Guarded so that
+    // failure returns { ok:false } rather than throwing (the function's contract is
+    // "never throws; failures return { ok:false }").
     try {
       mkdirSync(dirname(wavAbs), { recursive: true });
     } catch {
       return { ok: false, words: null };
     }
-    const { cmd, args } = pythonInvocation([
-      "-c",
-      ELEVENLABS_PY,
-      writeTmpText(text),
-      voiceId,
-      wavAbs,
-    ]);
-    const r = await spawnP(cmd, args, {});
-    return synthResult(r, wavAbs, "elevenlabs (python)");
+    return withStagedWav(text, wavAbs, "elevenlabs (python)", (textPath, staged) => {
+      const { cmd, args } = pythonInvocation(["-c", ELEVENLABS_PY, textPath, voiceId, staged]);
+      return spawnP(cmd, args, {});
+    });
   }
-  // kokoro — via the published CLI; --output is relative to the project dir.
-  const wavRel = relTo(hyperframesDir, wavAbs);
-  const args = ["hyperframes", "tts", writeTmpText(text), "--voice", voiceId, "--output", wavRel];
-  if (lang !== "en") args.push("--lang", lang);
-  const r = await spawnP("npx", args, { cwd: hyperframesDir });
-  return synthResult(r, wavAbs, "kokoro (npx hyperframes tts)");
+  // kokoro — via the published CLI, run in the project dir.
+  return withStagedWav(text, wavAbs, "kokoro (npx hyperframes tts)", (textPath, staged) => {
+    const args = [
+      "hyperframes",
+      "tts",
+      "--text-file",
+      textPath,
+      "--voice",
+      voiceId,
+      "--output",
+      staged,
+    ];
+    if (lang !== "en") args.push("--lang", lang);
+    if (speed !== 1) args.push("--speed", String(speed));
+    return spawnP("npx", args, { cwd: hyperframesDir });
+  });
+}
+
+// The subprocess writes into the private text folder; its wav then replaces wavAbs, so a link
+// at wavAbs is replaced, not followed.
+function withStagedWav(text, wavAbs, label, run) {
+  return withTmpText(text, async (textPath) => {
+    const staged = join(dirname(textPath), basename(wavAbs));
+    const result = synthResult(await run(textPath, staged), staged, label);
+    if (!result.ok) return result;
+    try {
+      mkdirSync(dirname(wavAbs), { recursive: true });
+      replaceFile(wavAbs, readFileSync(staged));
+    } catch (error) {
+      return { ok: false, words: null, error: `${label}: ${error.message}` };
+    }
+    return result;
+  });
 }
 
 // Shape a spawn result into { ok, words, error }, naming why on failure so the
@@ -394,16 +448,15 @@ export async function synthesizeOne({
 export function synthResult(r, wavAbs, label) {
   if (r.status === 0 && existsSync(wavAbs)) return { ok: true, words: null };
   const why =
-    r.status !== 0 ? `${label} exited with status ${r.status}` : `${label} produced no wav file`;
+    r.error ??
+    (r.status !== 0 ? `${label} exited with status ${r.status}` : `${label} produced no wav file`);
   return { ok: false, words: null, error: why };
 }
 
 // ── Voxtral (Mistral) ──────────────────────────────────────────────────────────
-// POST https://api.mistral.ai/v1/audio/speech with { model, input, voice_id,
-// response_format }. The response is JSON with base64-encoded audio in
-// `audio_data`. No word timestamps → caller chains transcribeWav().
-// `deps` is injectable for tests.
-export async function synthesizeVoxtral({ text, voiceId, lang: _lang, speed: _speed, wavAbs }, deps = {}) {
+// POST https://api.mistral.ai/v1/audio/speech → JSON with base64 `audio_data`.
+// No word timestamps → caller chains transcribeWav(). `deps` is injectable for tests.
+export async function synthesizeVoxtral({ text, voiceId, wavAbs }, deps = {}) {
   const fetchImpl = deps.fetch ?? fetch;
   const transcode = deps.transcodeToWav ?? transcodeToWav;
   const apiKey = process.env.MISTRAL_API_KEY;
@@ -414,19 +467,15 @@ export async function synthesizeVoxtral({ text, voiceId, lang: _lang, speed: _sp
       error: "no $MISTRAL_API_KEY — ask the user for their Mistral API key",
     };
   try {
-    const body = {
-      model: "voxtral-mini-tts-2603",
-      input: text,
-      voice_id: voiceId,
-      response_format: wavAbs.endsWith(".wav") ? "wav" : "mp3",
-    };
     const res = await fetchImpl("https://api.mistral.ai/v1/audio/speech", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "voxtral-mini-tts-2603",
+        input: text,
+        voice_id: voiceId,
+        response_format: wavAbs.endsWith(".wav") ? "wav" : "mp3",
+      }),
     });
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
@@ -438,19 +487,15 @@ export async function synthesizeVoxtral({ text, voiceId, lang: _lang, speed: _sp
     }
     const payload = await res.json();
     const audioB64 = payload.audio_data ?? payload.audio;
-    if (!audioB64) {
-      return { ok: false, words: null, error: "Voxtral response missing audio_data" };
-    }
+    if (!audioB64) return { ok: false, words: null, error: "Voxtral response missing audio_data" };
     const bytes = Buffer.from(audioB64, "base64");
     if (wavAbs.endsWith(".wav")) {
-      // The API can return wav directly, but we still normalize to 44.1k mono
-      // via ffmpeg for downstream ffprobe/Whisper compatibility.
-      if (!transcode(bytes, wavAbs)) {
+      // Normalize to 44.1k mono for downstream ffprobe/Whisper compatibility.
+      if (!transcode(bytes, wavAbs))
         return { ok: false, words: null, error: "wav transcode failed (ffmpeg)" };
-      }
     } else {
       mkdirSync(dirname(wavAbs), { recursive: true });
-      writeFileSync(wavAbs, bytes);
+      replaceFile(wavAbs, bytes);
     }
     return { ok: true, words: null };
   } catch (e) {
@@ -465,9 +510,10 @@ export async function synthesizeVoxtral({ text, voiceId, lang: _lang, speed: _sp
 export async function synthesizeHeygen({ text, voiceId, lang, speed, wavAbs }, deps = {}) {
   const requestJSON = deps.heygenJSON ?? heygenJSON;
   const authHeaders = deps.heygenAuthHeaders ?? heygenAuthHeaders;
-  const fetchImpl = deps.fetch ?? fetch;
+  const fetchImpl = deps.fetch;
   const transcode = deps.transcodeToWav ?? transcodeToWav;
   try {
+    refuseUnderLimit(deps.projectDir ?? process.cwd(), "a HeyGen voice", "voice");
     const body = { text, voice_id: voiceId, speed };
     if (lang !== "en") body.language = lang;
     const payload = await requestJSON(`/voices/speech`, {
@@ -479,7 +525,7 @@ export async function synthesizeHeygen({ text, voiceId, lang, speed, wavAbs }, d
     if (!inner.audio_url) {
       return { ok: false, words: null, error: "HeyGen /voices/speech returned no audio_url" };
     }
-    const res = await fetchImpl(inner.audio_url);
+    const res = await fetchMedia(inner.audio_url, { fetchImpl });
     if (!res.ok) {
       return { ok: false, words: null, error: `audio_url fetch failed: HTTP ${res.status}` };
     }
@@ -496,7 +542,7 @@ export async function synthesizeHeygen({ text, voiceId, lang, speed, wavAbs }, d
       }
     } else {
       mkdirSync(dirname(wavAbs), { recursive: true });
-      writeFileSync(wavAbs, bytes);
+      replaceFile(wavAbs, bytes);
     }
     const words = Array.isArray(inner.word_timestamps)
       ? inner.word_timestamps
@@ -506,7 +552,7 @@ export async function synthesizeHeygen({ text, voiceId, lang, speed, wavAbs }, d
       : [];
     return { ok: true, words };
   } catch (e) {
-    return { ok: false, words: null, error: e?.message ? String(e.message) : String(e) };
+    return { ok: false, words: null, error: heygenMessage(e) };
   }
 }
 
@@ -534,12 +580,16 @@ export async function transcribeWav({ wavRel, lang = "en", hyperframesDir }) {
 }
 
 // ── tiny local utils ──────────────────────────────────────────────────────────
-function writeTmpText(text) {
+async function withTmpText(text, run) {
   const td = mkdtempSync(join(tmpdir(), "hf-txt-"));
-  const p = join(td, "line.txt");
-  writeFileSync(p, text);
-  return p;
-}
-function relTo(base, abs) {
-  return abs.startsWith(base + "/") ? abs.slice(base.length + 1) : abs;
+  try {
+    const p = join(td, "line.txt");
+    writeFileSync(p, text);
+    return await run(p);
+  } finally {
+    // Cleanup must preserve the synthesis result or the original write/spawn error.
+    try {
+      rmSync(td, { recursive: true, force: true });
+    } catch {}
+  }
 }

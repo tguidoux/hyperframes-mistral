@@ -1,3 +1,4 @@
+export type { RecordEditInput } from "../utils/studioFileHistory";
 /**
  * Which elements a delete acts on.
  *
@@ -6,16 +7,8 @@
  */
 
 import type { DomEditSelection } from "../components/editor/domEditingTypes";
-import type { EditHistoryKind } from "../utils/editHistory";
-
-/** One entry in the studio's edit history, as `useDomEditSession`'s caller
- *  supplies it. */
-export interface RecordEditInput {
-  label: string;
-  kind: EditHistoryKind;
-  coalesceKey?: string;
-  files: Record<string, { before: string; after: string }>;
-}
+import type { TimelineElement } from "../player";
+import { findMatchingTimelineElementId } from "../utils/studioHelpers";
 
 /**
  * Which elements a delete acts on. `expandGroup` widens the primary to the
@@ -28,7 +21,25 @@ export interface RecordEditInput {
 export function membersForDelete(
   selection: DomEditSelection,
   group: DomEditSelection[],
-  options?: { expandGroup?: boolean },
+  options?: { expandGroup?: boolean; members?: readonly DomEditSelection[] },
 ): DomEditSelection[] {
+  if (options?.members) return [...options.members];
   return options?.expandGroup && group.length > 0 ? group : [selection];
+}
+
+/** The timeline row for each member, only when EVERY member is one — a mixed
+ *  group stays on the DOM path. Exact-identity match only, no ancestor
+ *  fallback: a click inside a clip must not delete the whole clip. */
+export function timelineElementsForDelete(
+  members: readonly DomEditSelection[],
+  elements: TimelineElement[],
+): TimelineElement[] | null {
+  const matches: TimelineElement[] = [];
+  for (const member of members) {
+    const id = findMatchingTimelineElementId(member, elements);
+    const match = id ? elements.find((el) => (el.key ?? el.id) === id) : undefined;
+    if (!match) return null;
+    matches.push(match);
+  }
+  return matches;
 }

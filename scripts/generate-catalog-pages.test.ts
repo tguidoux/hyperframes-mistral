@@ -21,10 +21,61 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
+import type { RegistryItem } from "../packages/core/src/registry/types.ts";
 import { prepareSrcForElement } from "../packages/player/src/shader-options.ts";
-import { variableBootstrap, variablePreviewWrapper } from "./generate-catalog-pages.ts";
+import {
+  generateItemMdx,
+  groupForItem,
+  mdxStringAttribute,
+  mdxText,
+  sectionEntry,
+  stageProps,
+  variableBootstrap,
+  variablePreviewWrapper,
+} from "./generate-catalog-pages.ts";
 
 const here = join(fileURLToPath(import.meta.url), "..");
+
+describe("Studio catalog CTA", () => {
+  for (const kind of ["block", "component"] as const) {
+    it(`links the ${kind} to Studio once, below its description and before Install`, () => {
+      const base = {
+        name: "studio-cta-test",
+        title: 'Café & "Shapes" + 50% / 東京?',
+        description: "A catalog CTA fixture.",
+        files: [],
+      };
+      const manifest: RegistryItem =
+        kind === "block"
+          ? {
+              ...base,
+              type: "hyperframes:block",
+              dimensions: { width: 1920, height: 1080 },
+              duration: 5,
+            }
+          : { ...base, type: "hyperframes:component" };
+      const mdx = generateItemMdx(kind, manifest);
+      const link = /<a href="([^"]+)"[^>]*>Use this in Studio, free →<\/a>/g;
+      const matches = [...mdx.matchAll(link)];
+      assert.equal(matches.length, 1);
+      const href = matches[0]?.[1];
+      assert.ok(href);
+      const url = new URL(href.replace(/&amp;/g, "&"));
+      assert.equal(url.origin + url.pathname, "https://hyperframes.studio/agent");
+      assert.equal(url.searchParams.get("send"), "1");
+      assert.equal(url.searchParams.get("src"), `docs-${kind}-${manifest.name}`);
+      assert.equal(
+        url.searchParams.get("prompt"),
+        `Make a video with the ${manifest.title} ${kind}`,
+      );
+      assert.ok(mdx.indexOf(`<p>${manifest.description}</p>`) < mdx.indexOf("<a "));
+      assert.ok(mdx.indexOf("<a ") < mdx.indexOf('<CatalogSlot slot="install">'));
+      assert.ok(
+        mdx.includes(`Opens Studio with this ${kind} in the prompt · no credit card</span>`),
+      );
+    });
+  }
+});
 
 /** The player as the catalog uses it: no shader attributes at all, so its only
  *  effect on a src is whatever it does to the query it was handed. */
@@ -61,7 +112,7 @@ function queryOf(url: string): string {
 
 /**
  * Hop 1: the explorer's first load. Mirrors the one expression in
- * docs/snippets/variables-explorer.jsx that builds it, which the last test in
+ * docs/snippets/catalog-detail.jsx that builds it, which the last test in
  * this file pins so the two cannot drift apart silently.
  */
 function explorerQuery(values: Record<string, string>): string {
@@ -148,19 +199,51 @@ function formEncodingPlayer(src: string): string {
   return `${src.slice(0, index)}?${new URLSearchParams(src.slice(index + 1)).toString()}`;
 }
 
+describe("search title and description", () => {
+  const base = {
+    name: "seo-test",
+    type: "hyperframes:component" as const,
+    title: "Text Match Cut",
+    description: "The standfirst under the H1.",
+    files: [],
+  };
+  const frontmatter = (mdx: string) => mdx.split("---")[1] ?? "";
+
+  it("uses the short title and description when no seo fields are set", () => {
+    const fm = frontmatter(generateItemMdx("component", base));
+    assert.match(fm, /^title: "Text Match Cut"$/m);
+    assert.match(fm, /^description: "The standfirst under the H1\."$/m);
+    assert.doesNotMatch(fm, /sidebarTitle/);
+  });
+
+  it("puts seoTitle and seoDescription in the frontmatter, keeping the H1, standfirst and nav label", () => {
+    const mdx = generateItemMdx("component", {
+      ...base,
+      seoTitle: "Text Match Cut Template: Free Animated Text Effect",
+      seoDescription: "A free text match cut template.",
+    });
+    const fm = frontmatter(mdx);
+    assert.match(fm, /^title: "Text Match Cut Template: Free Animated Text Effect"$/m);
+    assert.match(fm, /^sidebarTitle: "Text Match Cut"$/m);
+    assert.match(fm, /^description: "A free text match cut template\."$/m);
+    assert.match(mdx, /<h1>Text Match Cut<\/h1>/);
+    assert.match(mdx, /<p>The standfirst under the H1\.<\/p>/);
+  });
+});
+
 describe("hfv round trip", () => {
-  it("carries every declared value through all four hops unchanged", () => {
-    const demoSrc = prepareSrcForElement(plainPlayer, runWrapper(explorerQuery(DECLARED)));
+  const assertDeclaredSurvives = (demoSrc: string): void => {
     const read = runBootstrap(queryOf(demoSrc));
     assert.deepEqual(read.fromWindow, DECLARED);
     assert.deepEqual(read.fromAttribute, DECLARED);
+  };
+
+  it("carries every declared value through all four hops unchanged", () => {
+    assertDeclaredSurvives(prepareSrcForElement(plainPlayer, runWrapper(explorerQuery(DECLARED))));
   });
 
   it("survives a player build that form-encodes the query", () => {
-    const demoSrc = formEncodingPlayer(runWrapper(explorerQuery(DECLARED)));
-    const read = runBootstrap(queryOf(demoSrc));
-    assert.deepEqual(read.fromWindow, DECLARED);
-    assert.deepEqual(read.fromAttribute, DECLARED);
+    assertDeclaredSurvives(formEncodingPlayer(runWrapper(explorerQuery(DECLARED))));
   });
 
   it("carries an edited value in from the explorer's message", () => {
@@ -192,11 +275,190 @@ describe("player src rewriting", () => {
 });
 
 describe("explorer producer", () => {
-  it("still encodes the first load with encodeURIComponent", () => {
+  it("still posts the values in the message the wrapper listens for", () => {
     const source = readFileSync(
-      join(here, "..", "docs", "snippets", "variables-explorer.jsx"),
+      join(here, "..", "docs", "snippets", "catalog-detail.jsx"),
       "utf-8",
     );
-    assert.match(source, /\?hfv=\$\{encodeURIComponent\(JSON\.stringify\(defaults\)\)\}/);
+    assert.match(source, /postMessage\(\{ hfVariables: values \}/);
+  });
+});
+
+describe("mdxText", () => {
+  it("escapes what would open markup or an expression, and every inline markdown marker", () => {
+    assert.equal(mdxText("@_blue_sweater_."), "@&#95;blue&#95;sweater&#95;.");
+    assert.equal(
+      mdxText("a & <b>{x}</b> *bold* `code` [l](u) ~s~ \\"),
+      "a &amp; &lt;b>&#123;x&#125;&lt;/b> &#42;bold&#42; &#96;code&#96; &#91;l&#93;(u) &#126;s&#126; &#92;",
+    );
+  });
+
+  it("leaves plain text alone", () => {
+    assert.equal(mdxText("Animated bar chart, 3 series"), "Animated bar chart, 3 series");
+  });
+});
+
+describe("mdxStringAttribute", () => {
+  it("emits a plain double-quoted string, not an expression", () => {
+    assert.equal(
+      mdxStringAttribute("title", "beat-freeze-cut.html"),
+      'title="beat-freeze-cut.html"',
+    );
+  });
+
+  it("escapes the characters that would end the string or open an expression", () => {
+    assert.equal(
+      mdxStringAttribute("title", 'say "hi" & <b>{x}</b>'),
+      'title="say &quot;hi&quot; &amp; &lt;b>&#123;x&#125;&lt;/b>"',
+    );
+  });
+
+  it("leaves backticks alone inside the quoted value", () => {
+    assert.equal(mdxStringAttribute("title", "`code`"), 'title="`code`"');
+  });
+
+  it("passes backslashes through unchanged, since JSX strings do not treat them as escapes", () => {
+    assert.equal(mdxStringAttribute("title", "a\\b"), 'title="a\\b"');
+  });
+});
+
+describe("WebGPU stage fallback props", () => {
+  const page = (name: string) =>
+    readFileSync(join(here, "..", "docs", "catalog", "blocks", `${name}.mdx`), "utf-8");
+
+  it("gives a live WebGPU item its recorded clip, poster and the webgpu flag", () => {
+    const mdx = page("frost-sequence-camera-orbit");
+    assert.match(mdx, /^ {2}previewSrc=/m);
+    assert.match(mdx, /^ {2}video=".*frost-sequence-camera-orbit\.mp4"/m);
+    assert.match(mdx, /^ {2}poster=/m);
+    assert.match(mdx, /^ {2}webgpu$/m);
+  });
+
+  it("leaves a live item that does not need WebGPU without a recorded fallback", () => {
+    const mdx = page("ai-chat-reveal");
+    assert.match(mdx, /^ {2}previewSrc=/m);
+    assert.doesNotMatch(mdx, /^ {2}(video=|webgpu$)/m);
+  });
+});
+
+describe("WebGPU adapter probe", () => {
+  const source = readFileSync(join(here, "..", "docs", "snippets", "catalog-detail.jsx"), "utf-8");
+  const fn = source.slice(
+    source.indexOf("const hasWebgpuAdapter"),
+    source.indexOf("// END hasWebgpuAdapter"),
+  );
+  const probe = runInNewContext(`${fn} hasWebgpuAdapter`, { setTimeout, Promise }) as (
+    gpu: unknown,
+    ms: number,
+  ) => Promise<boolean>;
+
+  it("says yes only for a real adapter", async () => {
+    assert.equal(await probe({ requestAdapter: async () => ({}) }, 50), true);
+  });
+
+  it("falls back for no gpu, a null adapter, a rejection, a sync throw and a hang", async () => {
+    const throws = () => {
+      throw new Error("blocked");
+    };
+    const cases = [
+      undefined,
+      { requestAdapter: async () => null },
+      { requestAdapter: () => Promise.reject(new Error("no")) },
+      { requestAdapter: throws },
+      { requestAdapter: () => new Promise(() => {}) },
+    ];
+    for (const gpu of cases) assert.equal(await probe(gpu, 30), false);
+  });
+});
+
+describe("snippet scope", () => {
+  it("has no top-level helper outside its exports, because Mintlify only evaluates exports", () => {
+    const source = readFileSync(
+      join(here, "..", "docs", "snippets", "catalog-detail.jsx"),
+      "utf-8",
+    );
+    assert.deepEqual(source.match(/^(?:function|const|let|var|class) .*/gm), null);
+  });
+});
+
+describe("stageProps recorded-clip guard", () => {
+  const frost = JSON.parse(
+    readFileSync(
+      join(here, "..", "registry", "blocks", "frost-sequence-camera-orbit", "registry-item.json"),
+      "utf-8",
+    ),
+  );
+
+  it("offers the recorded fallback only when the manifest has a clip", () => {
+    assert.ok(stageProps("block", frost).includes("  webgpu"));
+    assert.deepEqual(stageProps("block", { ...frost, preview: undefined }), []);
+  });
+});
+
+describe("tile poster priority", () => {
+  const source = readFileSync(join(here, "..", "docs", "snippets", "catalog-gallery.jsx"), "utf-8");
+
+  it("fetches the pinned group's posters eagerly at high priority and every other poster lazily", () => {
+    assert.match(
+      source,
+      /loading: eager \? "eager" : "lazy", fetchPriority: eager \? "high" : undefined/,
+    );
+    assert.match(source, /card\(item, group\.pinned === true\)/);
+    assert.doesNotMatch(source, /\.map\(card\)/);
+  });
+});
+
+describe("3D shelves", () => {
+  const block = (tags: string[]) => groupForItem({ name: "x", type: "block", tags });
+
+  it("shelves 3d-object and 3d-motion items apart, each on its first tag", () => {
+    assert.equal(block(["3d-object", "three-js", "glass", "title-card"]), "3D objects");
+    assert.equal(block(["3d-motion", "cards", "orbit"]), "3D motion");
+    assert.equal(block(["three-js", "3d-object"]), "Blocks");
+  });
+
+  it("names the camera-move shelf Camera, since 3D items live under 3D", () => {
+    assert.equal(block(["camera", "motion-primitive", "zoom"]), "Camera");
+  });
+});
+
+describe("sectionEntry", () => {
+  it("flattens a section that wraps exactly one shelf of its own name", () => {
+    const entry = sectionEntry("3D motion", [{ group: "3D motion", pages: ["a", "b"] }]);
+    assert.deepEqual(entry, { group: "3D motion", pages: ["a", "b"] });
+  });
+
+  it("nests a section that wraps one differently-named shelf", () => {
+    const entry = sectionEntry("Data & charts", [{ group: "Data", pages: ["a"] }]);
+    assert.deepEqual(entry, {
+      group: "Data & charts",
+      pages: [{ group: "Data", pages: ["a"] }],
+    });
+  });
+
+  it("nests every shelf when a section wraps more than one", () => {
+    const children = [
+      { group: "Captions", pages: ["a"] },
+      { group: "Typography & Text", pages: ["b"] },
+    ];
+    const entry = sectionEntry("Text & captions", children);
+    assert.deepEqual(entry, { group: "Text & captions", pages: children });
+  });
+});
+
+describe("Cursors shelf", () => {
+  const component = (tags: string[]) => groupForItem({ name: "x", type: "component", tags });
+
+  it("shelves an item whose first tag is cursor, even when it is also a video primitive", () => {
+    assert.equal(component(["cursor", "video-primitive", "motion-primitive"]), "Cursors");
+    assert.equal(component(["cursor", "motion-primitive", "product-demo"]), "Cursors");
+  });
+
+  it("leaves an item that only mentions cursor later in its tags on its own shelf", () => {
+    assert.equal(
+      groupForItem({ name: "x", type: "block", tags: ["html-in-canvas", "text", "cursor"] }),
+      "HTML-in-Canvas",
+    );
+    assert.equal(component(["video-primitive", "cursor"]), "Motion Primitives");
   });
 });

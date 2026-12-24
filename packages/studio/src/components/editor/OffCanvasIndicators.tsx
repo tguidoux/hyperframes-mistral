@@ -20,6 +20,7 @@ interface OffCanvasIndicatorsProps {
   onSelectionChangeRef: React.MutableRefObject<
     (selection: DomEditSelection, options?: { revealPanel?: boolean; additive?: boolean }) => void
   >;
+  iframeRef: React.RefObject<HTMLIFrameElement | null>;
 }
 
 function clipOutsideCanvas(
@@ -75,6 +76,7 @@ export function OffCanvasIndicators({
   groupSelections,
   activeCompositionPathRef,
   onSelectionChangeRef,
+  iframeRef,
 }: OffCanvasIndicatorsProps): React.ReactElement {
   return (
     <>
@@ -100,13 +102,14 @@ export function OffCanvasIndicators({
           const selectOffCanvas = async () => {
             const el = elements.current.get(r.key);
             if (!el) return;
-            const { resolveDomEditSelection } = await import("./domEditingLayers");
             const acp = activeCompositionPathRef.current ?? "index.html";
-            const sel = await resolveDomEditSelection(el, {
+            const options = {
               activeCompositionPath: acp,
               isMasterView: !acp || acp === "index.html",
               skipSourceProbe: true,
-            });
+            };
+            const { resolveIndicatorSelection } = await import("./previewOffCanvas");
+            const sel = await resolveIndicatorSelection(iframeRef.current, el, options);
             if (sel) onSelectionChangeRef.current(sel, { revealPanel: true });
           };
           const handleClick = (e: React.MouseEvent) => {
@@ -127,7 +130,7 @@ export function OffCanvasIndicators({
                 aria-label={`Select off-canvas element ${r.key}`}
                 className="pointer-events-auto absolute inset-0 border-2 border-dashed border-studio-accent/10 rounded-md cursor-pointer hover:border-studio-accent hover:bg-studio-accent/10 transition-colors"
                 style={clipOutside ? { clipPath: clipOutside } : undefined}
-                title={`Off-canvas: ${r.key} — click to select`}
+                title={`Off-canvas: ${r.key}. Click to select`}
                 onClick={handleClick}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -167,7 +170,7 @@ export function ChildRectOutlines({
       {rects.map((rect, index) => (
         <div
           key={index}
-          className="pointer-events-none absolute border border-dashed border-white/20 rounded-sm"
+          className="pointer-events-none absolute border border-dashed border-white/20 rounded-xs"
           style={{
             left: rect.left,
             top: rect.top,

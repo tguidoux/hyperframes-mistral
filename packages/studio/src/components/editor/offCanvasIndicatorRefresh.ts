@@ -1,6 +1,63 @@
 import type React from "react";
 import type { OffCanvasRect } from "./OffCanvasIndicators";
-import { recomputeOffCanvasIndicators } from "./offCanvasIndicatorGeometry";
+import {
+  DOM_EDIT_LAYER_OBSERVER_INIT,
+  type DomEditLayerWalkCache,
+  createDomEditLayerWalkCache,
+  drainPendingLayerMutations,
+} from "./domEditLayerWalkCache";
+import { onPreviewGestureHeld, previewFrameOpaque } from "../../player/lib/previewChannel";
+import { liveTime, usePlayerStore } from "../../player/store/playerStore";
+import { publishOffCanvasRects, recomputeOffCanvasIndicators } from "./offCanvasIndicatorGeometry";
+import { measurePreviewOffCanvas } from "./previewOffCanvas";
+import { requestOverlayFrames, subscribeOverlayFrame } from "./overlayFrameLoop";
+
+const SCRUB_SETTLE_MS = 180;
+
+function createPlaybackScrubGate(
+  onSettle: () => void,
+  markDirtyOnly: () => void,
+  onPlay: () => void,
+) {
+  let playing = usePlayerStore.getState().isPlaying;
+  let scrubUntil = Number.NEGATIVE_INFINITY;
+  let scrubTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearTimer = () => {
+    if (scrubTimer !== null) {
+      clearTimeout(scrubTimer);
+      scrubTimer = null;
+    }
+  };
+  const unsubscribePlayer = usePlayerStore.subscribe((state) => {
+    if (state.isPlaying === playing) return;
+    playing = state.isPlaying;
+    clearTimer();
+    if (playing) {
+      onPlay();
+    } else {
+      scrubUntil = Number.NEGATIVE_INFINITY;
+      onSettle();
+    }
+  });
+  const unsubscribeLiveTime = liveTime.subscribe(() => {
+    if (playing) return;
+    scrubUntil = performance.now() + SCRUB_SETTLE_MS;
+    markDirtyOnly();
+    clearTimer();
+    scrubTimer = setTimeout(() => {
+      scrubTimer = null;
+      onSettle();
+    }, SCRUB_SETTLE_MS);
+  });
+  return {
+    isDeferred: (now: number) => playing || now < scrubUntil,
+    dispose: () => {
+      clearTimer();
+      unsubscribePlayer();
+      unsubscribeLiveTime();
+    },
+  };
+}
 
 interface OffCanvasIndicatorRefreshOptions {
   iframeRef: React.RefObject<HTMLIFrameElement | null>;
@@ -26,20 +83,29 @@ function clearIndicators(options: OffCanvasIndicatorRefreshOptions): void {
   options.setRects([]);
 }
 
-function observeDoc(doc: Document, markDirty: () => void): MutationObserver | null {
+function observeDoc(
+  doc: Document,
+  cache: DomEditLayerWalkCache,
+  markDirty: () => void,
+): MutationObserver | null {
   const Observer = doc.defaultView?.MutationObserver ?? globalThis.MutationObserver;
   if (!Observer) return null;
-  const observer = new Observer(markDirty);
-  observer.observe(doc.documentElement, {
-    attributes: true,
-    // data-hidden is included explicitly: hiding an element writes data-hidden, and
-    // although the runtime honoring also writes display:"none" (a style mutation we'd
-    // catch anyway), keying on the attribute directly makes the coupling robust to any
-    // future throttling of that runtime sync.
-    attributeFilter: ["style", "class", "transform", "width", "height", "data-hidden"],
-    childList: true,
-    subtree: true,
+  // The same records do two jobs: they say a rebuild is owed, and they say which
+  // elements the rebuild may not reuse. Reading them here rather than only
+  // marking a boolean is what makes the rebuild cost the edit rather than the
+  // document.
+  const observer = new Observer((records) => {
+    cache.ingest(records);
+    markDirty();
   });
+  // Unfiltered, unlike the boolean-dirty version this replaces, which watched
+  // only ["style", "class", "transform", "width", "height", "data-hidden"]. An
+  // attribute the cache never hears about is one it would answer stale for, and
+  // the filter omitted `id` and the `data-composition-*` attributes that decide
+  // a layer's identity. Widening only makes indicators refresh sooner: a rebuild
+  // is a pure read of the DOM and is throttled by RECOMPUTE_INTERVAL_MS either
+  // way. See DOM_EDIT_LAYER_OBSERVER_INIT for what each option is load-bearing for.
+  observer.observe(doc.documentElement, DOM_EDIT_LAYER_OBSERVER_INIT);
   return observer;
 }
 
@@ -63,20 +129,63 @@ export function rebuildDue(dirty: boolean, lastAt: number, now: number): boolean
 export function startOffCanvasIndicatorRefresh(
   options: OffCanvasIndicatorRefreshOptions,
 ): () => void {
-  let frame = 0;
   let lastCompSig = "";
   let lastRecomputeAt = Number.NEGATIVE_INFINITY;
+  const walkCache = createDomEditLayerWalkCache();
   const markDirty = () => {
     options.dirtyRef.current = true;
+    // A rebuild is owed, so the shared loop has to be running to pay it. The
+    // preview's own MutationObserver is the wake source the top frame's
+    // pointer and message listeners cannot be: an edit inside the iframe
+    // reaches this callback and nothing else.
+    requestOverlayFrames();
   };
   const attachObserver = (doc: Document | null) => {
     options.observerRef.current?.disconnect();
-    options.observerRef.current = doc?.documentElement ? observeDoc(doc, markDirty) : null;
+    // A new preview document shares no elements with the old one, and nothing
+    // reported the old one's teardown.
+    walkCache.invalidateAll();
+    options.observerRef.current = doc?.documentElement
+      ? observeDoc(doc, walkCache, markDirty)
+      : null;
     options.observedDocRef.current = doc;
     options.sigRef.current = "";
   };
-  const update = () => {
-    frame = requestAnimationFrame(update);
+  let stopped = false;
+  let reading = false;
+  let gestureHeld = false;
+  const unhearGesture = onPreviewGestureHeld((held) => {
+    gestureHeld = held;
+    if (!held) {
+      lastRecomputeAt = Number.NEGATIVE_INFINITY;
+      markDirty();
+    }
+  });
+  // A sealed frame reports no mutations, so each due frame reads the frame again, one read at a time.
+  const updateOverChannel = (iframe: HTMLIFrameElement, overlayEl: HTMLDivElement) => {
+    const now = performance.now();
+    if (reading || gestureHeld || !rebuildDue(true, lastRecomputeAt, now)) return;
+    lastRecomputeAt = now;
+    reading = true;
+    const comp = options.compRectRef.current;
+    const path = options.activeCompositionPathRef.current;
+    void measurePreviewOffCanvas(iframe, overlayEl, comp, path, "behind-drafts")
+      .then((read) => {
+        if (!read || stopped || gestureHeld || options.iframeRef.current !== iframe) return;
+        if (gate.isDeferred(performance.now())) return;
+        publishOffCanvasRects(
+          read.rects,
+          read.elements,
+          options.sigRef,
+          options.elementsRef,
+          options.setRects,
+        );
+      })
+      .finally(() => {
+        reading = false;
+      });
+  };
+  const updateFromDocument = () => {
     const iframe = options.iframeRef.current;
     const overlayEl = options.overlayRef.current;
     const doc = iframe?.contentDocument ?? null;
@@ -99,6 +208,7 @@ export function startOffCanvasIndicatorRefresh(
     if (!rebuildDue(options.dirtyRef.current, lastRecomputeAt, now)) return;
     lastRecomputeAt = now;
     options.dirtyRef.current = false;
+    drainPendingLayerMutations(options.observerRef.current, walkCache);
     recomputeOffCanvasIndicators(
       iframe,
       overlayEl,
@@ -108,11 +218,39 @@ export function startOffCanvasIndicatorRefresh(
       options.sigRef,
       options.elementsRef,
       options.setRects,
+      walkCache,
     );
   };
-  frame = requestAnimationFrame(update);
+  const gate = createPlaybackScrubGate(
+    () => {
+      lastRecomputeAt = Number.NEGATIVE_INFINITY;
+      markDirty();
+    },
+    () => {
+      options.dirtyRef.current = true;
+    },
+    // Outlines drawn before Play would sit where the elements no longer are.
+    () => {
+      clearIndicators(options);
+      options.dirtyRef.current = true;
+    },
+  );
+  const update = () => {
+    if (gate.isDeferred(performance.now())) {
+      options.dirtyRef.current = true;
+      return;
+    }
+    const iframe = options.iframeRef.current;
+    const overlayEl = options.overlayRef.current;
+    if (iframe && overlayEl && previewFrameOpaque(iframe)) updateOverChannel(iframe, overlayEl);
+    else updateFromDocument();
+  };
+  const unsubscribe = subscribeOverlayFrame(update);
   return () => {
-    cancelAnimationFrame(frame);
+    stopped = true;
+    unhearGesture();
+    gate.dispose();
+    unsubscribe();
     options.observerRef.current?.disconnect();
     options.observerRef.current = null;
     options.observedDocRef.current = null;

@@ -4,6 +4,7 @@ import { isTextEditableSelection, type DomEditSelection } from "./domEditing";
 import { buildDefaultGradientModel, serializeGradient } from "./gradientValue";
 import { BorderRadiusEditor } from "./BorderRadiusEditor";
 import { STROKE_STYLE_OPTIONS } from "./propertyPanelFlatStyleHelpers";
+import { commitStyleUpdates } from "./propertyPanelStyleCommit";
 import {
   buildBoxShadowPresetValue,
   buildClipPathValue,
@@ -43,6 +44,7 @@ function FlatFillFields({
   styles,
   assets,
   onSetStyle,
+  onSetHtmlAttribute,
   onPreviewStyle,
   onImportAssets,
 }: {
@@ -51,18 +53,19 @@ function FlatFillFields({
   styles: Record<string, string>;
   assets: string[];
   onSetStyle: (prop: string, value: string) => void | Promise<unknown>;
+  onSetHtmlAttribute: (attr: string, value: string | null) => void | Promise<void>;
   onPreviewStyle?: (prop: string, value: string) => void;
   onImportAssets?: (files: FileList) => Promise<string[]>;
 }) {
   const styleEditingDisabled = !element.capabilities.canEditStyles;
   const backgroundImage = styles["background-image"] ?? "none";
   const hasTextControls = isTextEditableSelection(element);
-  const fillMode =
-    backgroundImage && backgroundImage !== "none"
-      ? backgroundImage.includes("gradient")
-        ? "Gradient"
-        : "Image"
-      : "Solid";
+  let fillMode = "Solid";
+  if (element.tagName === "img") {
+    fillMode = "Image";
+  } else if (backgroundImage && backgroundImage !== "none") {
+    fillMode = backgroundImage.includes("gradient") ? "Gradient" : "Image";
+  }
   const [preferredFillMode, setPreferredFillMode] = useState(fillMode);
   const imageUrl = extractBackgroundImageUrl(backgroundImage);
 
@@ -124,7 +127,8 @@ function FlatFillFields({
       ) : (
         <ImageFillField
           projectId={projectId}
-          sourceFile={element.sourceFile}
+          element={element}
+          onSetHtmlAttribute={onSetHtmlAttribute}
           value={imageUrl}
           assets={assets}
           disabled={styleEditingDisabled}
@@ -181,16 +185,11 @@ function FlatStrokeRow({
             fallback: borderWidthValue,
           });
           if (!normalizedWidth) return;
-          // buildStrokeWidthStyleUpdates already covers "a width typed in
-          // from 0 needs a style to actually render a visible border" —
-          // it only defaults to solid when the current style is none/hidden,
-          // never clobbering an already-chosen style (dashed, dotted, …).
-          for (const [property, value] of buildStrokeWidthStyleUpdates(
-            normalizedWidth,
-            borderStyleValue,
-          )) {
-            await onSetStyle(property, value);
-          }
+          // A width from 0 also sets a visible style unless one is chosen.
+          await commitStyleUpdates(
+            onSetStyle,
+            buildStrokeWidthStyleUpdates(normalizedWidth, borderStyleValue),
+          );
         }}
       />
       <FlatSelectRow
@@ -203,12 +202,10 @@ function FlatStrokeRow({
         tier={resolveValueTier(styles["border-style"], "none")}
         disabled={disabled}
         onChange={async (next) => {
-          for (const [property, value] of buildStrokeStyleUpdates(
-            next,
-            formatPxMetricValue(borderWidthValue),
-          )) {
-            await onSetStyle(property, value);
-          }
+          await commitStyleUpdates(
+            onSetStyle,
+            buildStrokeStyleUpdates(next, formatPxMetricValue(borderWidthValue)),
+          );
         }}
       />
       <ColorField
@@ -456,6 +453,7 @@ export function FlatStyleSection({
   styles,
   assets,
   onSetStyle,
+  onSetHtmlAttribute,
   onPreviewStyle,
   onImportAssets,
   gsapBorderRadius,
@@ -465,6 +463,7 @@ export function FlatStyleSection({
   styles: Record<string, string>;
   assets: string[];
   onSetStyle: (prop: string, value: string) => void | Promise<unknown>;
+  onSetHtmlAttribute: (attr: string, value: string | null) => void | Promise<void>;
   onPreviewStyle?: (prop: string, value: string) => void;
   onImportAssets?: (files: FileList) => Promise<string[]>;
   gsapBorderRadius?: { tl: number; tr: number; br: number; bl: number } | null;
@@ -478,6 +477,7 @@ export function FlatStyleSection({
         styles={styles}
         assets={assets}
         onSetStyle={onSetStyle}
+        onSetHtmlAttribute={onSetHtmlAttribute}
         onPreviewStyle={onPreviewStyle}
         onImportAssets={onImportAssets}
       />

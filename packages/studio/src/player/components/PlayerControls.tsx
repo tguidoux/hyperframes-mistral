@@ -6,9 +6,12 @@ import { liveTime, usePlayerStore } from "../store/playerStore";
 import { trackStudioEvent } from "../../utils/studioTelemetry";
 import { Tooltip } from "../../components/ui";
 import { useMountEffect } from "../../hooks/useMountEffect";
-import { ShortcutsPanel } from "./ShortcutsPanel";
+import { useLinkedClipPreferences } from "../../utils/linkedClipPreferences";
+import { ShortcutsButton } from "./ShortcutsPanel";
+import { keyHint, useStudioKeys, type ShortcutSection } from "./studioShortcuts";
 import { SpeedMenu } from "./SpeedMenu";
 import { VolumeControl } from "./VolumeControl";
+import { PreviewSeekBar } from "./PreviewSeekBar";
 
 /* ── Icon sub-components ─────────────────────────────────────────── */
 
@@ -75,7 +78,7 @@ const LoopButton = memo(function LoopButton({
         }}
         disabled={disabled}
         className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:opacity-30 ${
-          loopEnabled ? "text-studio-accent" : "text-neutral-500 hover:text-neutral-200"
+          loopEnabled ? "text-accent-ink" : "text-neutral-500 hover:text-neutral-200"
         }`}
         aria-label={loopEnabled ? "Disable loop playback" : "Enable loop playback"}
         aria-pressed={loopEnabled}
@@ -108,16 +111,17 @@ const FullscreenButton = memo(function FullscreenButton({
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
 }) {
+  const fsKey = keyHint("fullscreen", useStudioKeys());
   return (
-    <Tooltip label={isFullscreen ? "Exit fullscreen (F)" : "Enter fullscreen (F)"}>
+    <Tooltip label={isFullscreen ? `Exit fullscreen (${fsKey})` : `Enter fullscreen (${fsKey})`}>
       <button
         type="button"
         onClick={() => {
           trackStudioEvent("playback", { action: "fullscreen_toggle", active: !isFullscreen });
           onToggleFullscreen();
         }}
-        className={`flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-md transition-colors ${
-          isFullscreen ? "text-studio-accent" : "text-neutral-500 hover:text-neutral-200"
+        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${
+          isFullscreen ? "text-accent-ink" : "text-neutral-500 hover:text-neutral-200"
         }`}
         aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
       >
@@ -153,14 +157,167 @@ const FullscreenButton = memo(function FullscreenButton({
   );
 });
 
+function FrameStepButton({
+  direction,
+  disabled,
+  onStep,
+}: {
+  direction: "back" | "forward";
+  disabled: boolean;
+  onStep: () => void;
+}) {
+  const label = direction === "back" ? "Previous frame" : "Next frame";
+  return (
+    <Tooltip label={label}>
+      <button
+        type="button"
+        onClick={onStep}
+        disabled={disabled}
+        aria-label={label}
+        className="hf-scrubber-step disabled:pointer-events-none disabled:opacity-30"
+      >
+        <svg
+          width="12"
+          height="12"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.7"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          {direction === "back" ? (
+            <>
+              <path d="M4 3.5v9" />
+              <path d="M12 4 6.5 8 12 12V4Z" fill="currentColor" stroke="none" />
+            </>
+          ) : (
+            <>
+              <path d="M12 3.5v9" />
+              <path d="M4 4l5.5 4L4 12V4Z" fill="currentColor" stroke="none" />
+            </>
+          )}
+        </svg>
+      </button>
+    </Tooltip>
+  );
+}
+
 /* ── Main component ──────────────────────────────────────────────── */
 
 interface PlayerControlsProps {
   onTogglePlay: () => void;
-  onSeek: (time: number) => void;
+  onSeek: (time: number, options?: { settled?: boolean }) => void;
   disabled?: boolean;
   isFullscreen?: boolean;
   onToggleFullscreen?: () => void;
+  /** Replaces the shortcuts panel's list, e.g. DEFAULT_SHORTCUT_SECTIONS with entries dropped or relabelled. */
+  shortcutSections?: readonly ShortcutSection[];
+}
+
+const compositionFps = () => useLinkedClipPreferences.getState().compositionFps;
+
+function TimecodeToggleButton({
+  duration,
+  disabled,
+  currentTimeRef,
+}: {
+  duration: number;
+  disabled: boolean;
+  currentTimeRef: React.RefObject<number>;
+}) {
+  const timeDisplayMode = usePlayerStore((s) => s.timeDisplayMode);
+  const setTimeDisplayMode = usePlayerStore.getState().setTimeDisplayMode;
+  const timeDisplayRef = useRef<HTMLSpanElement>(null);
+  const timeDisplayModeRef = useRef(timeDisplayMode);
+  timeDisplayModeRef.current = timeDisplayMode;
+  const durationRef = useRef(duration);
+  durationRef.current = duration;
+
+  const shownTextRef = useRef({ text: "" });
+
+  useEffect(() => {
+    syncTimeDisplayText(
+      timeDisplayRef.current,
+      shownTextRef.current,
+      currentTimeRef.current,
+      duration,
+      timeDisplayMode,
+    );
+  }, [duration, timeDisplayMode, currentTimeRef]);
+
+  useMountEffect(() => {
+    const updateTime = (time: number) => {
+      currentTimeRef.current = time;
+      syncTimeDisplayText(
+        timeDisplayRef.current,
+        shownTextRef.current,
+        time,
+        durationRef.current,
+        timeDisplayModeRef.current,
+      );
+    };
+    const unsubscribe = liveTime.subscribe(updateTime);
+    updateTime(usePlayerStore.getState().currentTime);
+    return unsubscribe;
+  });
+
+  return (
+    <Tooltip
+      label={timeDisplayMode === "time" ? "Switch to frame display" : "Switch to time display"}
+    >
+      <button
+        type="button"
+        onClick={() => setTimeDisplayMode(timeDisplayMode === "time" ? "frame" : "time")}
+        disabled={disabled}
+        className="min-w-0 justify-self-start whitespace-nowrap font-mono text-[11px] tabular-nums text-neutral-300 transition-colors hover:text-neutral-100 disabled:pointer-events-none"
+      >
+        <span ref={timeDisplayRef}>{formatTime(0)}</span>
+        {timeDisplayMode === "time" ? (
+          <>
+            <span className="mx-0.5 text-text-off">/</span>
+            <span className="text-neutral-500">{formatTime(duration)}</span>
+          </>
+        ) : null}
+      </button>
+    </Tooltip>
+  );
+}
+
+function TransportCenterCluster({
+  isPlaying,
+  controlsDisabled,
+  canStep,
+  onTogglePlay,
+  onStep,
+}: {
+  isPlaying: boolean;
+  controlsDisabled: boolean;
+  canStep: boolean;
+  onTogglePlay: () => void;
+  onStep: (delta: -1 | 1) => void;
+}) {
+  return (
+    <div className="flex items-center justify-self-center gap-1">
+      <FrameStepButton direction="back" disabled={!canStep} onStep={() => onStep(-1)} />
+      <Tooltip label={isPlaying ? "Pause" : "Play"}>
+        <button
+          type="button"
+          aria-label={isPlaying ? "Pause" : "Play"}
+          onClick={() => {
+            trackStudioEvent("playback", { action: isPlaying ? "pause" : "play" });
+            onTogglePlay();
+          }}
+          disabled={controlsDisabled}
+          className="hf-scrubber-play text-neutral-100 hover:text-white disabled:pointer-events-none disabled:opacity-30"
+        >
+          <PlayPauseMorphIcon playing={isPlaying} />
+        </button>
+      </Tooltip>
+      <FrameStepButton direction="forward" disabled={!canStep} onStep={() => onStep(1)} />
+    </div>
+  );
 }
 
 export const PlayerControls = memo(function PlayerControls({
@@ -169,6 +326,7 @@ export const PlayerControls = memo(function PlayerControls({
   disabled = false,
   isFullscreen = false,
   onToggleFullscreen,
+  shortcutSections,
 }: PlayerControlsProps) {
   const isPlaying = usePlayerStore((s) => s.isPlaying);
   const duration = usePlayerStore((s) => s.duration);
@@ -181,119 +339,82 @@ export const PlayerControls = memo(function PlayerControls({
   const setAudioMuted = usePlayerStore.getState().setAudioMuted;
   const setAudioVolume = usePlayerStore.getState().setAudioVolume;
   const setLoopEnabled = usePlayerStore.getState().setLoopEnabled;
-  const inPoint = usePlayerStore((s) => s.inPoint);
-  const outPoint = usePlayerStore((s) => s.outPoint);
-  const setInPoint = usePlayerStore.getState().setInPoint;
-  const setOutPoint = usePlayerStore.getState().setOutPoint;
-  const timeDisplayMode = usePlayerStore((s) => s.timeDisplayMode);
-  const setTimeDisplayMode = usePlayerStore.getState().setTimeDisplayMode;
 
-  const timeDisplayRef = useRef<HTMLSpanElement>(null);
   const currentTimeRef = useRef(0);
-  const timeDisplayModeRef = useRef(timeDisplayMode);
-  timeDisplayModeRef.current = timeDisplayMode;
-
-  const durationRef = useRef(duration);
-  durationRef.current = duration;
   const controlsDisabled = disabled || !timelineReady;
 
-  useEffect(() => {
-    if (!timeDisplayRef.current) return;
-    const t = currentTimeRef.current;
-    timeDisplayRef.current.textContent =
-      timeDisplayMode === "frame" ? formatFrameTime(t, duration) : formatTime(t);
-  }, [duration, timeDisplayMode]);
-
-  useMountEffect(() => {
-    const updateTime = (time: number) => {
-      currentTimeRef.current = time;
-      if (!timeDisplayRef.current) return;
-      const currentDuration = durationRef.current;
-      timeDisplayRef.current.textContent =
-        timeDisplayModeRef.current === "frame"
-          ? formatFrameTime(time, currentDuration)
-          : formatTime(time);
-    };
-    const unsubscribe = liveTime.subscribe(updateTime);
-    updateTime(usePlayerStore.getState().currentTime);
-    return unsubscribe;
-  });
+  const stepFrame = (delta: -1 | 1) => {
+    const fps = Math.max(1, compositionFps() || 30);
+    const next = Math.min(duration, Math.max(0, currentTimeRef.current + delta / fps));
+    onSeek(next, { settled: true });
+  };
 
   return (
-    <div>
-      <div
-        className="grid h-10 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center px-3"
-        aria-disabled={disabled || undefined}
-        style={{
-          paddingBottom: "env(safe-area-inset-bottom)",
-        }}
-      >
-        <Tooltip
-          label={timeDisplayMode === "time" ? "Switch to frame display" : "Switch to time display"}
+    <div className="hf-scrubber-wrap relative z-20">
+      <div className="hf-scrubber-deck" data-testid="player-console-deck">
+        <PreviewSeekBar duration={duration} disabled={controlsDisabled} onSeek={onSeek} />
+        <div
+          className="mt-0.5 grid h-7 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center"
+          aria-disabled={disabled || undefined}
+          style={{
+            paddingBottom: "env(safe-area-inset-bottom)",
+          }}
         >
-          <button
-            type="button"
-            onClick={() => setTimeDisplayMode(timeDisplayMode === "time" ? "frame" : "time")}
-            disabled={disabled}
-            className="min-w-0 justify-self-start whitespace-nowrap font-mono text-[11px] tabular-nums text-neutral-400 transition-colors hover:text-neutral-200 disabled:pointer-events-none"
-          >
-            <span ref={timeDisplayRef}>{formatTime(0)}</span>
-            {timeDisplayMode === "time" ? (
-              <>
-                <span className="mx-0.5 text-neutral-700">/</span>
-                <span className="text-neutral-600">{formatTime(duration)}</span>
-              </>
-            ) : null}
-          </button>
-        </Tooltip>
-
-        <Tooltip label={isPlaying ? "Pause" : "Play"}>
-          <button
-            type="button"
-            aria-label={isPlaying ? "Pause" : "Play"}
-            onClick={() => {
-              trackStudioEvent("playback", { action: isPlaying ? "pause" : "play" });
-              onTogglePlay();
-            }}
-            disabled={controlsDisabled}
-            className="flex h-8 w-8 items-center justify-center justify-self-center rounded-md text-neutral-100 transition-colors hover:text-white disabled:pointer-events-none disabled:opacity-30"
-          >
-            <PlayPauseMorphIcon playing={isPlaying} />
-          </button>
-        </Tooltip>
-
-        <div className="flex min-w-0 items-center justify-self-end">
-          <VolumeControl
-            audioMuted={audioMuted}
-            audioVolume={audioVolume}
-            disabled={controlsDisabled}
-            setAudioMuted={setAudioMuted}
-            setAudioVolume={setAudioVolume}
-          />
-          <SpeedMenu
-            playbackRate={playbackRate}
-            setPlaybackRate={setPlaybackRate}
-            disabled={disabled}
-          />
-          <LoopButton
-            loopEnabled={loopEnabled}
-            disabled={disabled}
-            setLoopEnabled={setLoopEnabled}
-          />
-          {onToggleFullscreen && (
-            <FullscreenButton isFullscreen={isFullscreen} onToggleFullscreen={onToggleFullscreen} />
-          )}
-          <ShortcutsPanel
-            disabled={disabled}
+          <TimecodeToggleButton
             duration={duration}
-            inPoint={inPoint}
-            outPoint={outPoint}
-            setInPoint={setInPoint}
-            setOutPoint={setOutPoint}
-            onSeek={onSeek}
+            disabled={disabled}
+            currentTimeRef={currentTimeRef}
           />
+          <TransportCenterCluster
+            isPlaying={isPlaying}
+            controlsDisabled={controlsDisabled}
+            canStep={!controlsDisabled && duration > 0}
+            onTogglePlay={onTogglePlay}
+            onStep={stepFrame}
+          />
+          <div className="flex min-w-0 items-center justify-self-end">
+            <VolumeControl
+              audioMuted={audioMuted}
+              audioVolume={audioVolume}
+              disabled={controlsDisabled}
+              setAudioMuted={setAudioMuted}
+              setAudioVolume={setAudioVolume}
+            />
+            <SpeedMenu
+              playbackRate={playbackRate}
+              setPlaybackRate={setPlaybackRate}
+              disabled={disabled}
+            />
+            <LoopButton
+              loopEnabled={loopEnabled}
+              disabled={disabled}
+              setLoopEnabled={setLoopEnabled}
+            />
+            {onToggleFullscreen && (
+              <FullscreenButton
+                isFullscreen={isFullscreen}
+                onToggleFullscreen={onToggleFullscreen}
+              />
+            )}
+            <ShortcutsButton disabled={disabled} onSeek={onSeek} sections={shortcutSections} />
+          </div>
         </div>
       </div>
     </div>
   );
 });
+
+function syncTimeDisplayText(
+  el: HTMLSpanElement | null,
+  state: { text: string },
+  time: number,
+  duration: number,
+  mode: "time" | "frame",
+): void {
+  if (!el) return;
+  const text =
+    mode === "frame" ? formatFrameTime(time, duration, compositionFps()) : formatTime(time);
+  if (state.text === text) return;
+  state.text = text;
+  el.textContent = text;
+}

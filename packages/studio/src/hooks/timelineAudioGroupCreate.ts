@@ -8,16 +8,17 @@
 
 import { useCallback } from "react";
 import { usePlayerStore, type TimelineElement } from "../player";
-import { useExpandedTimelineElements } from "../player/hooks/useExpandedTimelineElements";
 import { saveProjectFilesWithHistory } from "../utils/studioFileHistory";
 import { HF_AUDIO_GROUP_ATTR, HF_AUDIO_GROUP_TAG } from "@hyperframes/core/audio-groups";
 import { runtimeAudioId } from "../player/lib/timelineElementHelpers";
 import { invalidateGroupInfoCache } from "../player/lib/timelineGroupInfo";
+import { previewFrameOpaque, previewRequest } from "../player/lib/previewChannel";
+import { findOpaqueTimelineElement } from "../components/editor/previewSelection";
 import { readTagSnippetByTarget, type PatchOperation } from "../utils/sourcePatcher";
 import {
-  applyPatchByTarget,
-  buildPatchTarget,
   findTimelineElementInIframe,
+  operationChanges,
+  patchTimelineChangesInSource,
   readFileContent,
   type RecordEditInput,
 } from "./timelineEditingHelpers";
@@ -27,6 +28,21 @@ import {
   type MutableRef,
   type UseTimelineElementVisibilityEditingInput,
 } from "./timelineTrackVisibility";
+import { countOf } from "../utils/countOf";
+import { openingStudioEdit, type StudioEditIds } from "../utils/studioPendingEdits";
+
+interface AudioGroupCarveInput extends UseTimelineElementVisibilityEditingInput {
+  checkEditable?: (elements: readonly TimelineElement[]) => boolean;
+}
+
+function assertAudioGroupEditable(
+  checkEditable: AudioGroupCarveInput["checkEditable"],
+  elements: readonly TimelineElement[],
+): void {
+  if (checkEditable && !checkEditable(elements)) {
+    throw new Error("Timeline edit blocked");
+  }
+}
 
 /**
  * Assign (or restore) `data-audio-group` across a set of members.
@@ -133,6 +149,62 @@ function patchLiveGroupElement(
   return true;
 }
 
+/** The members' and the group element's live writes, as `patchLiveAudioGroupState` and
+ *  `patchLiveGroupElement` make them; returns their unwind. */
+function patchLiveGroup(
+  iframe: HTMLIFrameElement | null,
+  elements: readonly TimelineElement[],
+  groupId: string,
+  groupLabel: string | undefined,
+  activeCompPath: string | null,
+): () => void {
+  const priorGroups = captureAudioGroupState(iframe, elements, activeCompPath);
+  patchLiveAudioGroupState(iframe, elements, groupId, activeCompPath);
+  const createdLiveGroupElement = patchLiveGroupElement(iframe, groupId, groupLabel);
+  return () => {
+    patchLiveAudioGroupState(iframe, elements, null, activeCompPath, priorGroups);
+    if (createdLiveGroupElement) {
+      iframe?.contentDocument?.getElementById(groupId)?.remove();
+    }
+  };
+}
+
+/** The same writes in a sealed preview, run by its runtime on the members it resolves. */
+async function patchSealedGroup(
+  iframe: HTMLIFrameElement,
+  elements: readonly TimelineElement[],
+  groupId: string,
+  groupLabel: string | undefined,
+  activeCompPath: string | null,
+): Promise<() => Promise<void>> {
+  const lookup = { activeCompositionPath: activeCompPath, isMasterView: true };
+  const found = await Promise.all(
+    elements.map((element) => findOpaqueTimelineElement(iframe, element, lookup)),
+  );
+  const handles = found.flatMap((element) => (element ? [element.handle] : []));
+  const reply = await previewRequest(iframe, "assign-audio-group", {
+    members: handles.map((handle) => ({ handle, group: groupId })),
+    element: { id: groupId, label: groupLabel ?? null, present: true },
+  });
+  const previous: unknown = reply?.previous;
+  const assigned =
+    Array.isArray(previous) &&
+    previous.length === handles.length &&
+    typeof reply?.changed === "boolean"
+      ? { previous, changed: reply.changed }
+      : null;
+  return async () => {
+    if (!assigned) return;
+    await previewRequest(iframe, "assign-audio-group", {
+      members: handles.map((handle, i) => {
+        const prior = assigned.previous[i];
+        return { handle, group: typeof prior === "string" && prior ? prior : null };
+      }),
+      element: assigned.changed ? { id: groupId, label: null, present: false } : null,
+    });
+  };
+}
+
 interface CreateAudioGroupAndAssignMembersInput {
   projectId: string;
   activeCompPath: string | null;
@@ -143,7 +215,6 @@ interface CreateAudioGroupAndAssignMembersInput {
   previewIframe: HTMLIFrameElement | null;
   writeProjectFile: (path: string, content: string) => Promise<void>;
   recordEdit: (input: RecordEditInput) => Promise<void>;
-  domEditSaveTimestampRef: MutableRef<number>;
   pendingTimelineEditPathRef: MutableRef<Set<string>>;
 }
 
@@ -155,31 +226,34 @@ interface CreateAudioGroupAndAssignMembersInput {
  * dialog: the id is the default name, the way `resolveAudioGroups` reads it.
  */
 // fallow-ignore-next-line complexity
-export async function createAudioGroupAndAssignMembers({
-  projectId,
-  activeCompPath,
-  elements,
-  groupId,
-  groupLabel,
-  previewIframe,
-  writeProjectFile,
-  recordEdit,
-  domEditSaveTimestampRef,
-  pendingTimelineEditPathRef,
-}: CreateAudioGroupAndAssignMembersInput): Promise<string[]> {
+async function createAudioGroupAndAssignMembersInEdit(
+  editIds: StudioEditIds,
+  {
+    projectId,
+    activeCompPath,
+    elements,
+    groupId,
+    groupLabel,
+    previewIframe,
+    writeProjectFile,
+    recordEdit,
+    pendingTimelineEditPathRef,
+  }: CreateAudioGroupAndAssignMembersInput,
+): Promise<string[]> {
   // Throws rather than returning empty: the carve's auto-group awaits this and
   // then persists `sources: [groupId]` on success, so a quiet no-op leaves the
   // carve aimed at a group that does not exist.
   if (elements.length < 2) {
-    throw new Error(`Cannot group ${elements.length} clip(s) — a group needs at least two`);
+    throw new Error(`Cannot group ${countOf(elements.length, "clip")}: a group needs at least two`);
   }
   if (!GROUP_ID_PATTERN.test(groupId)) {
     throw new Error(`Invalid audio group id ${JSON.stringify(groupId)}`);
   }
 
-  const priorGroups = captureAudioGroupState(previewIframe, elements, activeCompPath);
-  patchLiveAudioGroupState(previewIframe, elements, groupId, activeCompPath);
-  const createdLiveGroupElement = patchLiveGroupElement(previewIframe, groupId, groupLabel);
+  const unwindLive =
+    previewIframe && previewFrameOpaque(previewIframe)
+      ? await patchSealedGroup(previewIframe, elements, groupId, groupLabel, activeCompPath)
+      : patchLiveGroup(previewIframe, elements, groupId, groupLabel, activeCompPath);
   reseekPreviewRuntime(previewIframe);
 
   const groupOperation: PatchOperation = {
@@ -187,58 +261,35 @@ export async function createAudioGroupAndAssignMembers({
     property: HF_AUDIO_GROUP_ATTR,
     value: groupId,
   };
-  const originalByPath = new Map<string, string>();
-  const files: Record<string, string> = {};
+  const groupPath = activeCompPath || "index.html";
+  const byPath = groupElementsByTargetPath(elements, activeCompPath);
+  const files: Record<string, (current: string) => string> = {};
+  for (const targetPath of new Set([...byPath.keys(), groupPath])) {
+    files[targetPath] = (current) => {
+      let patched = patchTimelineChangesInSource(
+        current,
+        targetPath,
+        operationChanges(byPath.get(targetPath) ?? [], groupOperation),
+      );
+      if (targetPath === groupPath) patched = insertGroupElement(patched, groupId, groupLabel);
+      if (patched !== current) pendingTimelineEditPathRef.current.add(targetPath);
+      return patched;
+    };
+  }
 
   try {
-    for (const [targetPath, fileElements] of groupElementsByTargetPath(elements, activeCompPath)) {
-      let patchedContent = await readFileContent(projectId, targetPath);
-      originalByPath.set(targetPath, patchedContent);
-
-      for (const element of fileElements) {
-        const patchTarget = buildPatchTarget(element);
-        if (!patchTarget) {
-          throw new Error(`Timeline element ${element.id} is missing a patchable target`);
-        }
-        if (readTagSnippetByTarget(patchedContent, patchTarget) === undefined) {
-          throw new Error(`Unable to patch timeline element ${element.id} in ${targetPath}`);
-        }
-        patchedContent = applyPatchByTarget(patchedContent, patchTarget, groupOperation);
-      }
-
-      files[targetPath] = patchedContent;
-      pendingTimelineEditPathRef.current.add(targetPath);
-    }
-
-    const groupPath = activeCompPath || "index.html";
-    let groupContent = files[groupPath];
-    if (groupContent === undefined) {
-      groupContent = await readFileContent(projectId, groupPath);
-      originalByPath.set(groupPath, groupContent);
-    }
-    const withGroupElement = insertGroupElement(groupContent, groupId, groupLabel);
-    if (withGroupElement !== groupContent) {
-      files[groupPath] = withGroupElement;
-      pendingTimelineEditPathRef.current.add(groupPath);
-    }
-
-    domEditSaveTimestampRef.current = Date.now();
     const changedPaths = await saveProjectFilesWithHistory({
       projectId,
       label: groupLabel
         ? `Group ${elements.length} clips as ${groupLabel}`
         : `Group ${elements.length} voice clips`,
-      kind: "timeline",
+      // fallow-ignore-next-line code-duplication
       files,
-      readFile: async (path) => {
-        const original = originalByPath.get(path);
-        if (original !== undefined) return original;
-        return readFileContent(projectId, path);
-      },
+      readFile: (path) => readFileContent(projectId, path),
       writeFile: writeProjectFile,
       recordEdit,
+      editIds,
     });
-    domEditSaveTimestampRef.current = Date.now();
     for (const element of elements) {
       usePlayerStore.getState().updateElement(element.key ?? element.id, { audioGroup: groupId });
     }
@@ -247,14 +298,15 @@ export async function createAudioGroupAndAssignMembers({
     // Mirrors setElementsHidden's failure path: the optimistic live patch
     // already ran, so a save failure has to be unwound or the preview shows a
     // grouping that never made it to disk.
-    patchLiveAudioGroupState(previewIframe, elements, null, activeCompPath, priorGroups);
-    if (createdLiveGroupElement) {
-      previewIframe?.contentDocument?.getElementById(groupId)?.remove();
-    }
+    await unwindLive();
     reseekPreviewRuntime(previewIframe);
     throw error;
   }
 }
+
+export const createAudioGroupAndAssignMembers = openingStudioEdit(
+  createAudioGroupAndAssignMembersInEdit,
+);
 
 /**
  * The write behind B6's auto-group: pick two or more voice clips in the carve
@@ -268,16 +320,16 @@ export function useAudioGroupCarveAssignment({
   showToast,
   writeProjectFile,
   recordEdit,
-  domEditSaveTimestampRef,
   previewIframeRef,
   pendingTimelineEditPathRef,
   isRecordingRef,
-}: UseTimelineElementVisibilityEditingInput): (
+  checkEditable,
+}: AudioGroupCarveInput): (
   clipIds: readonly string[],
   groupId: string,
   groupLabel?: string,
 ) => Promise<void> {
-  const expandedElements = useExpandedTimelineElements();
+  const timelineElements = usePlayerStore((state) => state.elements);
   return useCallback(
     async (clipIds: readonly string[], groupId: string, groupLabel?: string) => {
       if (isRecordingRef?.current) {
@@ -290,10 +342,11 @@ export function useAudioGroupCarveAssignment({
       // timeline's group-pointer button) name clips the way the document does,
       // because that is the only space `resolveAudioGroups` reads back.
       const wanted = new Set(clipIds);
-      const elements = expandedElements.filter((item) => {
+      const elements = timelineElements.filter((item) => {
         const domId = runtimeAudioId(item);
         return domId !== null && wanted.has(domId);
       });
+      if (elements.length === wanted.size) assertAudioGroupEditable(checkEditable, elements);
       try {
         // Loud, not silent: an unresolved id used to leave `elements` short,
         // `createAudioGroupAndAssignMembers` returning early with no write, and
@@ -314,7 +367,6 @@ export function useAudioGroupCarveAssignment({
           previewIframe: previewIframeRef.current,
           writeProjectFile,
           recordEdit,
-          domEditSaveTimestampRef,
           pendingTimelineEditPathRef,
         });
       } catch (error) {
@@ -331,15 +383,15 @@ export function useAudioGroupCarveAssignment({
     },
     [
       activeCompPath,
-      expandedElements,
+      timelineElements,
       previewIframeRef,
       writeProjectFile,
       recordEdit,
-      domEditSaveTimestampRef,
       pendingTimelineEditPathRef,
       isRecordingRef,
       showToast,
       projectIdRef,
+      checkEditable,
     ],
   );
 }

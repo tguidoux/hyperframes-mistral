@@ -20,7 +20,15 @@
  */
 
 import { strict as assert } from "node:assert";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +39,8 @@ import { createRenderJob, executeRenderJob } from "./services/renderOrchestrator
 const moduleDir = dirname(fileURLToPath(import.meta.url));
 const FIXTURE_DIR = resolve(moduleDir, "../tests/transparency-regression");
 const FIXTURE_SRC = join(FIXTURE_DIR, "src");
+const ROOT_BG_FIXTURE_DIR = resolve(moduleDir, "../tests/transparency-regression-root-bg");
+const ROOT_BG_FIXTURE_SRC = join(ROOT_BG_FIXTURE_DIR, "src");
 const SHADER_FIXTURE_DIR = resolve(moduleDir, "../tests/page-side-shader-compositor-render-compat");
 const SHADER_FIXTURE_SRC = join(SHADER_FIXTURE_DIR, "src");
 const SHADER_GOLDEN = join(SHADER_FIXTURE_DIR, "output", "output.mp4");
@@ -43,6 +53,10 @@ const TRANSPARENT_X = 10; // expected fully transparent
 const TRANSPARENT_Y = 10;
 const OPAQUE_X = 100; // inside the 50–150 red card
 const OPAQUE_Y = 100;
+// Root-bg fixture: same canvas and red card, but the composition root paints rgb(0,0,255) full-frame,
+// so (10,10) must decode opaque blue in alpha output.
+const ROOT_BG_X = 10;
+const ROOT_BG_Y = 10;
 
 function pixelOffset(x: number, y: number, width: number): number {
   return (y * width + x) * 4;
@@ -52,7 +66,7 @@ function assertAlphaPixel(
   png: { data: Uint8Array; width: number; height: number },
   x: number,
   y: number,
-  expectAlpha: "transparent" | "opaque-red",
+  expectAlpha: "transparent" | "opaque-red" | "opaque-blue",
   label: string,
 ): void {
   assert.equal(png.width, WIDTH, `${label}: width mismatch`);
@@ -68,23 +82,25 @@ function assertAlphaPixel(
       0,
       `${label}: pixel (${x},${y}) expected fully transparent (alpha=0), got rgba(${r},${g},${b},${a})`,
     );
-  } else {
-    assert.equal(
-      a,
-      255,
-      `${label}: pixel (${x},${y}) expected fully opaque (alpha=255), got rgba(${r},${g},${b},${a})`,
-    );
+    return;
+  }
+  assert.equal(
+    a,
+    255,
+    `${label}: pixel (${x},${y}) expected fully opaque (alpha=255), got rgba(${r},${g},${b},${a})`,
+  );
+  const expectRed = expectAlpha === "opaque-red";
+  const dominantName = expectRed ? "red" : "blue";
+  const dominantValue = expectRed ? r : b;
+  const otherChannels = expectRed ? { green: g, blue: b } : { red: r, green: g };
+  assert.ok(
+    typeof dominantValue === "number" && dominantValue >= 240,
+    `${label}: pixel (${x},${y}) expected ${dominantName} >= 240, got rgba(${r},${g},${b},${a})`,
+  );
+  for (const [name, value] of Object.entries(otherChannels)) {
     assert.ok(
-      typeof r === "number" && r >= 240,
-      `${label}: pixel (${x},${y}) expected red >= 240, got rgba(${r},${g},${b},${a})`,
-    );
-    assert.ok(
-      typeof g === "number" && g <= 30,
-      `${label}: pixel (${x},${y}) expected green <= 30, got rgba(${r},${g},${b},${a})`,
-    );
-    assert.ok(
-      typeof b === "number" && b <= 30,
-      `${label}: pixel (${x},${y}) expected blue <= 30, got rgba(${r},${g},${b},${a})`,
+      typeof value === "number" && value <= 30,
+      `${label}: pixel (${x},${y}) expected ${name} <= 30, got rgba(${r},${g},${b},${a})`,
     );
   }
 }
@@ -160,6 +176,46 @@ async function extractFrameAtIndex(
   }
 }
 
+async function extractFirstFrameFromMov(movPath: string, outPng: string): Promise<void> {
+  const result = await runFfmpeg(
+    ["-y", "-i", movPath, "-frames:v", "1", "-pix_fmt", "rgba", "-update", "1", outPng],
+    { timeout: 60_000 },
+  );
+  if (!result.success) {
+    throw new Error(
+      `ffmpeg failed extracting frame 0 from ${movPath}: ${result.stderr.slice(-400)}`,
+    );
+  }
+}
+
+async function runMovCheck(workRoot: string): Promise<void> {
+  console.log("\n[mov] rendering transparency-regression …");
+  const outDir = join(workRoot, "mov");
+  mkdirSync(outDir, { recursive: true });
+  const outPath = join(outDir, "out.mov");
+
+  const job = createRenderJob({
+    fps: FPS,
+    quality: "standard",
+    format: "mov",
+    workers: 2,
+  });
+
+  await executeRenderJob(job, FIXTURE_SRC, outPath);
+  assert.equal(job.status, "complete", `mov render did not complete: status=${job.status}`);
+  assert.ok(existsSync(outPath), `mov output not written to ${outPath}`);
+  const size = statSync(outPath).size;
+  assert.ok(size > 0, `mov output ${outPath} is empty`);
+  console.log(`[mov] rendered ${outPath} (${size} bytes)`);
+
+  const framePng = join(outDir, "frame-0.png");
+  await extractFirstFrameFromMov(outPath, framePng);
+  const decoded = decodePng(readFileSync(framePng));
+  assertAlphaPixel(decoded, TRANSPARENT_X, TRANSPARENT_Y, "transparent", "mov");
+  assertAlphaPixel(decoded, OPAQUE_X, OPAQUE_Y, "opaque-red", "mov");
+  console.log("[mov] PASS: transparent + opaque-red pixels verified");
+}
+
 async function runWebmCheck(workRoot: string): Promise<void> {
   console.log("\n[webm] rendering transparency-regression …");
   const outDir = join(workRoot, "webm");
@@ -175,7 +231,7 @@ async function runWebmCheck(workRoot: string): Promise<void> {
   await executeRenderJob(job, FIXTURE_SRC, outPath);
   assert.equal(job.status, "complete", `webm render did not complete: status=${job.status}`);
   assert.ok(existsSync(outPath), `webm output not written to ${outPath}`);
-  const size = (await import("node:fs")).statSync(outPath).size;
+  const size = statSync(outPath).size;
   assert.ok(size > 0, `webm output ${outPath} is empty`);
   console.log(`[webm] rendered ${outPath} (${size} bytes)`);
 
@@ -184,7 +240,70 @@ async function runWebmCheck(workRoot: string): Promise<void> {
   const decoded = decodePng(readFileSync(framePng));
   assertAlphaPixel(decoded, TRANSPARENT_X, TRANSPARENT_Y, "transparent", "webm");
   assertAlphaPixel(decoded, OPAQUE_X, OPAQUE_Y, "opaque-red", "webm");
-  console.log("[webm] PASS — transparent + opaque-red pixels verified");
+  console.log("[webm] PASS: transparent + opaque-red pixels verified");
+}
+
+async function runWebmParallelCheck(workRoot: string): Promise<void> {
+  console.log("\n[webm-parallel] rendering transparency-regression (2 workers, parallel stream) …");
+  const outDir = join(workRoot, "webm-parallel");
+  mkdirSync(outDir, { recursive: true });
+  const outPath = join(outDir, "out.webm");
+
+  const prevFlag = process.env.HF_CAPTURE_PARALLEL_STREAM;
+  process.env.HF_CAPTURE_PARALLEL_STREAM = "true";
+  try {
+    const job = createRenderJob({
+      fps: FPS,
+      quality: "draft",
+      format: "webm",
+      workers: 2,
+    });
+
+    await executeRenderJob(job, FIXTURE_SRC, outPath);
+    assert.equal(
+      job.status,
+      "complete",
+      `webm-parallel render did not complete: status=${job.status}`,
+    );
+    assert.ok(existsSync(outPath), `webm-parallel output not written to ${outPath}`);
+    const size = statSync(outPath).size;
+    assert.ok(size > 0, `webm-parallel output ${outPath} is empty`);
+    console.log(`[webm-parallel] rendered ${outPath} (${size} bytes)`);
+
+    const framePng = join(outDir, "frame-0.png");
+    await extractFirstFrameFromWebm(outPath, framePng);
+    const decoded = decodePng(readFileSync(framePng));
+    assertAlphaPixel(decoded, TRANSPARENT_X, TRANSPARENT_Y, "transparent", "webm-parallel");
+    assertAlphaPixel(decoded, OPAQUE_X, OPAQUE_Y, "opaque-red", "webm-parallel");
+    console.log("[webm-parallel] PASS: transparent + opaque-red pixels verified");
+  } finally {
+    if (prevFlag === undefined) delete process.env.HF_CAPTURE_PARALLEL_STREAM;
+    else process.env.HF_CAPTURE_PARALLEL_STREAM = prevFlag;
+  }
+}
+
+async function runRootBackgroundCheck(workRoot: string): Promise<void> {
+  console.log("\n[root-bg] rendering transparency-regression-root-bg …");
+  const outDir = join(workRoot, "root-bg");
+  mkdirSync(outDir, { recursive: true });
+  const outPath = join(outDir, "out.webm");
+
+  const job = createRenderJob({
+    fps: FPS,
+    quality: "draft",
+    format: "webm",
+  });
+
+  await executeRenderJob(job, ROOT_BG_FIXTURE_SRC, outPath);
+  assert.equal(job.status, "complete", `root-bg render did not complete: status=${job.status}`);
+  assert.ok(existsSync(outPath), `root-bg output not written to ${outPath}`);
+
+  const framePng = join(outDir, "frame-0.png");
+  await extractFirstFrameFromWebm(outPath, framePng);
+  const decoded = decodePng(readFileSync(framePng));
+  assertAlphaPixel(decoded, ROOT_BG_X, ROOT_BG_Y, "opaque-blue", "root-bg");
+  assertAlphaPixel(decoded, OPAQUE_X, OPAQUE_Y, "opaque-red", "root-bg");
+  console.log("[root-bg] PASS: composition root background preserved in alpha output");
 }
 
 async function runGifCheck(workRoot: string): Promise<void> {
@@ -203,7 +322,7 @@ async function runGifCheck(workRoot: string): Promise<void> {
   await executeRenderJob(job, FIXTURE_SRC, outPath);
   assert.equal(job.status, "complete", `gif render did not complete: status=${job.status}`);
   assert.ok(existsSync(outPath), `gif output not written to ${outPath}`);
-  const size = (await import("node:fs")).statSync(outPath).size;
+  const size = statSync(outPath).size;
   assert.ok(size > 0, `gif output ${outPath} is empty`);
   console.log(`[gif] rendered ${outPath} (${size} bytes)`);
 
@@ -212,7 +331,7 @@ async function runGifCheck(workRoot: string): Promise<void> {
   const decoded = decodePng(readFileSync(framePng));
   assertAlphaPixel(decoded, TRANSPARENT_X, TRANSPARENT_Y, "transparent", "gif");
   assertAlphaPixel(decoded, OPAQUE_X, OPAQUE_Y, "opaque-red", "gif");
-  console.log("[gif] PASS — transparent + opaque-red pixels verified");
+  console.log("[gif] PASS: transparent + opaque-red pixels verified");
 }
 
 async function runGifShaderTransitionCheck(workRoot: string): Promise<void> {
@@ -255,7 +374,7 @@ async function runGifShaderTransitionCheck(workRoot: string): Promise<void> {
     `gif shader transition expected >=20 dB against the golden, got ${transitionPsnr.toFixed(2)} dB`,
   );
   console.log(
-    `[gif-shader] PASS — control ${beforePsnr.toFixed(2)} dB, transition ${transitionPsnr.toFixed(2)} dB`,
+    `[gif-shader] PASS: control ${beforePsnr.toFixed(2)} dB, transition ${transitionPsnr.toFixed(2)} dB`,
   );
 }
 
@@ -299,12 +418,15 @@ async function runPngSequenceCheck(workRoot: string): Promise<void> {
   const decoded = decodePng(readFileSync(join(outDir, firstFrame)));
   assertAlphaPixel(decoded, TRANSPARENT_X, TRANSPARENT_Y, "transparent", "png-sequence");
   assertAlphaPixel(decoded, OPAQUE_X, OPAQUE_Y, "opaque-red", "png-sequence");
-  console.log("[png-sequence] PASS — transparent + opaque-red pixels verified");
+  console.log("[png-sequence] PASS: transparent + opaque-red pixels verified");
 }
 
 async function main(): Promise<void> {
   if (!existsSync(FIXTURE_SRC)) {
     throw new Error(`Fixture missing: ${FIXTURE_SRC}`);
+  }
+  if (!existsSync(ROOT_BG_FIXTURE_SRC)) {
+    throw new Error(`Fixture missing: ${ROOT_BG_FIXTURE_SRC}`);
   }
   if (!existsSync(SHADER_FIXTURE_SRC) || !existsSync(SHADER_GOLDEN)) {
     throw new Error(`Shader fixture or golden missing: ${SHADER_FIXTURE_DIR}`);
@@ -314,7 +436,10 @@ async function main(): Promise<void> {
   console.log(`work dir: ${workRoot}${keepWork ? " (KEEP_TEMP=1)" : ""}`);
 
   try {
+    await runMovCheck(workRoot);
     await runWebmCheck(workRoot);
+    await runWebmParallelCheck(workRoot);
+    await runRootBackgroundCheck(workRoot);
     await runGifCheck(workRoot);
     await runGifShaderTransitionCheck(workRoot);
     await runPngSequenceCheck(workRoot);

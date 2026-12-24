@@ -11,7 +11,7 @@
  *  Phase 1 (seek wrapper, runs inside page.evaluate):
  *    - Runs original GSAP seek to position the timeline
  *    - If inside a transition window, clones FROM/TO scene elements into
- *      layoutsubtree staging canvases
+ *      html-in-canvas staging canvases
  *    - Sets window.__hf_page_composite_pending with transition metadata
  *    - Returns immediately (seek resolves)
  *
@@ -28,6 +28,8 @@
  * drawElementImage) without depending on requestAnimationFrame for paint.
  */
 
+import { markCaptureCanvas, markCaptured } from "@hyperframes/core/html-in-canvas";
+import { revealClip } from "@hyperframes/core/runtime/clip-reveal";
 import {
   createContext,
   setupQuad,
@@ -38,7 +40,7 @@ import {
   type AccentColors,
 } from "./webgl.js";
 import { getFragSource, type ShaderName } from "./shaders/registry.js";
-import { isHtmlInCanvasCaptureSupported } from "./capture.js";
+import { captureForm } from "./capture.js";
 
 interface PageCompositeTransitionConfig {
   time: number;
@@ -76,39 +78,66 @@ interface ResolvedTransition {
 export const PAGE_COMPOSITOR_CANVAS_ID = "__hf-page-side-compositor";
 export const PAGE_COMPOSITOR_BUILD_CANARY = "__hf_page_compositor_v1__";
 
-export interface ClonePinStyle {
-  left: string;
-  top: string;
-  width: string;
-  height: string;
+/** Wraps a scene clone in childless copies of its ancestors below `<body>`, so inherited styles,
+ *  scoped selectors and ancestor effects apply as they do live. */
+function stageWithAncestors(
+  scene: HTMLElement,
+  clone: HTMLElement,
+): { root: HTMLElement; liveRoot: HTMLElement; pairs: Array<[Element, Element]> } {
+  const liveDescendants = scene.querySelectorAll("*");
+  const cloneDescendants = clone.querySelectorAll("*");
+  const pairs: Array<[Element, Element]> = [[scene, clone]];
+  liveDescendants.forEach((el, n) => pairs.push([el, cloneDescendants[n]!]));
+  let root = clone;
+  let liveRoot = scene;
+  for (
+    let el = scene.parentElement;
+    el && el !== document.body && el !== document.documentElement;
+    el = el.parentElement
+  ) {
+    const shell = el.cloneNode(false) as HTMLElement;
+    shell.appendChild(root);
+    pairs.push([el, shell]);
+    root = shell;
+    liveRoot = el;
+  }
+  return { root, liveRoot, pairs };
 }
 
-/**
- * Style values to pin a cloned scene root to the box its source measured
- * WHILE STILL LIVE in the document — never the composition's full pixel size.
- * A live-document `getBoundingClientRect()` already resolves `inset:0` (and
- * any authored explicit width/height) correctly against the real ancestor
- * chain; reapplying that exact box to the clone fixes the 0x0 collapse a
- * detached `inset:0` clone would otherwise have inside the staging canvas's
- * layout subtree, without ever overriding an author's own sizing.
- */
-export function clonePinStyleFor(rect: {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}): ClonePinStyle {
-  return {
-    left: `${rect.left}px`,
-    top: `${rect.top}px`,
-    width: `${rect.width}px`,
-    height: `${rect.height}px`,
+/** Pauses each copied CSS animation at its live counterpart's time instead of restarting it;
+ *  one with no live counterpart has finished live, so it is cancelled. */
+function holdAnimations(liveRoot: Element, copyRoot: Element, pairs: Array<[Element, Element]>) {
+  const slot = new Map<Element, number>();
+  pairs.forEach(([live, copy], n) => {
+    slot.set(live, n);
+    slot.set(copy, n);
+  });
+  const keyOf = (a: Animation): string | null => {
+    if (!("animationName" in a)) return null;
+    const effect = a.effect as KeyframeEffect;
+    return `${slot.get(effect.target!)}|${effect.pseudoElement ?? ""}|${(a as CSSAnimation).animationName}`;
   };
+  const liveTimes = new Map<string, CSSNumberish | null>();
+  for (const a of liveRoot.getAnimations({ subtree: true })) {
+    const key = keyOf(a);
+    if (key) liveTimes.set(key, a.currentTime);
+  }
+  for (const a of copyRoot.getAnimations({ subtree: true })) {
+    const key = keyOf(a);
+    if (!key) continue;
+    const time = liveTimes.get(key);
+    if (time === undefined) {
+      a.cancel();
+    } else {
+      a.pause();
+      a.currentTime = time;
+    }
+  }
 }
 
 export function isPageSideCompositingSupported(): boolean {
   if (typeof window === "undefined" || typeof document === "undefined") return false;
-  if (!isHtmlInCanvasCaptureSupported()) return false;
+  if (!captureForm()) return false;
   const probe = document.createElement("canvas");
   const gl = probe.getContext("webgl") || probe.getContext("experimental-webgl");
   if (!gl) return false;
@@ -116,11 +145,13 @@ export function isPageSideCompositingSupported(): boolean {
   return true;
 }
 
+// fallow-ignore-next-line complexity
 export function installPageSideCompositor(options: PageCompositorInstallOptions): boolean {
   if (typeof window === "undefined") return false;
   (window as unknown as { __HF_PAGE_COMPOSITOR_CANARY__?: string }).__HF_PAGE_COMPOSITOR_CANARY__ =
     PAGE_COMPOSITOR_BUILD_CANARY;
-  if (!isPageSideCompositingSupported()) {
+  const form = captureForm();
+  if (!form || !isPageSideCompositingSupported()) {
     // eslint-disable-next-line no-console
     console.warn(
       "[HyperShader] page-side compositing requested but drawElementImage/WebGL is not " +
@@ -198,18 +229,14 @@ export function installPageSideCompositor(options: PageCompositorInstallOptions)
     drawElementImage: (el: Element, x: number, y: number, w: number, h: number) => void;
   };
 
-  interface StagingCanvas extends HTMLCanvasElement {
-    layoutSubtree?: boolean;
-  }
-
   // Persistent staging canvases — children are swapped per transition frame.
   // Kept in the DOM so the compositor paints them on the next frame.
-  const fromStaging = document.createElement("canvas") as StagingCanvas;
-  const toStaging = document.createElement("canvas") as StagingCanvas;
+  const fromStaging = document.createElement("canvas");
+  const toStaging = document.createElement("canvas");
   for (const s of [fromStaging, toStaging]) {
     s.width = width;
     s.height = height;
-    s.setAttribute("layoutsubtree", "");
+    markCaptureCanvas(s, form);
     s.style.cssText =
       "position:fixed;top:0;left:0;width:" +
       width +
@@ -219,21 +246,16 @@ export function installPageSideCompositor(options: PageCompositorInstallOptions)
     document.body.appendChild(s);
   }
 
+  const stageCopy = (staging: HTMLCanvasElement, frame: HTMLElement): void => {
+    markCaptured(frame, form);
+    staging.appendChild(frame);
+  };
+
   function findActive(time: number): ResolvedTransition | null {
     for (const t of resolved) {
       if (time >= t.time && time <= t.time + t.duration) return t;
     }
     return null;
-  }
-
-  // Scene on screen at a non-transition time: after the last transition whose
-  // window has passed. Full transitions list so the index matches scene order.
-  function settledSceneIdAt(time: number): string | undefined {
-    let idx = 0;
-    for (const t of transitions) {
-      if (time >= t.time + (t.duration ?? defaultDuration)) idx += 1;
-    }
-    return scenes[Math.min(idx, scenes.length - 1)];
   }
 
   let currentActive: ResolvedTransition | null = null;
@@ -249,6 +271,7 @@ export function installPageSideCompositor(options: PageCompositorInstallOptions)
   // injection so cloneNode picks up <img> replacements for <video> elements.
   // Awaits decode on cloned data-URI images so drawElementImage reads
   // the current frame, not a stale paint cache entry.
+  // fallow-ignore-next-line complexity
   async function prepareComposite(): Promise<boolean> {
     const active = currentActive;
     if (!active) {
@@ -262,44 +285,32 @@ export function installPageSideCompositor(options: PageCompositorInstallOptions)
       pWin.__hf_page_composite_pending = false;
       return false;
     }
-    // Measure each scene's rendered box WHILE STILL LIVE — a scene root sized
-    // only by `position:absolute; inset:0` resolves to 0x0 once cloned into
-    // the staging canvas's layout subtree (no containing-block dimensions
-    // there), and the transition textures blank out (wild report: explicit
-    // 1080x1920 anchors fixed both transitions). The live document already
-    // resolves inset:0 (and any authored explicit width/height) correctly
-    // against the real ancestor chain, so pinning the clone to THIS measured
-    // box fixes the collapse without ever overriding an author's own sizing.
-    const fromPin = clonePinStyleFor(fromEl.getBoundingClientRect());
-    const toPin = clonePinStyleFor(toEl.getBoundingClientRect());
-
     while (fromStaging.firstChild) fromStaging.removeChild(fromStaging.firstChild);
     while (toStaging.firstChild) toStaging.removeChild(toStaging.firstChild);
-    const fromClone = fromEl.cloneNode(true) as HTMLElement;
-    const toClone = toEl.cloneNode(true) as HTMLElement;
-    fromStaging.appendChild(fromClone);
-    toStaging.appendChild(toClone);
 
     // cloneNode copies the GSAP opacity-fade (opacity:0 / hidden data-start), and
     // Chrome won't paint hidden elements — drawElementImage then throws "No cached
     // paint record" and the shader degrades to a hard cut. The shader blends from
     // full-opacity textures via u_progress, so force the clones visible. Cf.
     // forceSceneVisibleInClone (html2canvas path).
-    for (const [clone, pin] of [
-      [fromClone, fromPin],
-      [toClone, toPin],
+    for (const [live, staging] of [
+      [fromEl, fromStaging],
+      [toEl, toStaging],
     ] as const) {
+      const clone = live.cloneNode(true) as HTMLElement;
       clone.style.opacity = "1";
-      clone.style.visibility = "visible";
-      clone.style.position = "absolute";
-      clone.style.left = pin.left;
-      clone.style.top = pin.top;
-      clone.style.width = pin.width;
-      clone.style.height = pin.height;
+      revealClip(clone);
       clone.querySelectorAll<HTMLElement>("[data-start]").forEach((el) => {
         el.style.opacity = "1";
-        el.style.visibility = "visible";
+        revealClip(el);
       });
+      const { root, liveRoot, pairs } = stageWithAncestors(live, clone);
+      // A full-frame box gives the copies a sized containing block to lay out against.
+      const frame = document.createElement("div");
+      frame.style.cssText = `position:absolute;left:0;top:0;width:${width}px;height:${height}px;margin:0;`;
+      frame.appendChild(root);
+      stageCopy(staging, frame);
+      holdAnimations(liveRoot, root, pairs);
     }
 
     // Decode any data-URI images in clones so the browser has current
@@ -319,6 +330,7 @@ export function installPageSideCompositor(options: PageCompositorInstallOptions)
 
   // Phase 2b: drawElementImage from painted clones + shader composite.
   // Called after micro-screenshot forces the browser to paint the clones.
+  // fallow-ignore-next-line complexity
   function resolveComposite(): boolean {
     const active = currentActive;
     if (!active) {
@@ -340,23 +352,29 @@ export function installPageSideCompositor(options: PageCompositorInstallOptions)
       return false;
     }
 
+    const staged = [
+      [fromCtx, fromChild],
+      [toCtx, toChild],
+    ] as const;
     try {
-      fromCtx.fillStyle = options.bgColor;
-      fromCtx.fillRect(0, 0, width, height);
-      fromCtx.drawElementImage(fromChild, 0, 0, width, height);
-
-      toCtx.fillStyle = options.bgColor;
-      toCtx.fillRect(0, 0, width, height);
-      toCtx.drawElementImage(toChild, 0, 0, width, height);
+      for (const [ctx, child] of staged) {
+        ctx.fillStyle = options.bgColor;
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawElementImage(child, 0, 0, width, height);
+      }
+      uploadTextureSource(gl as WebGLRenderingContext, fromTex, fromStaging);
+      uploadTextureSource(gl as WebGLRenderingContext, toTex, toStaging);
     } catch (err) {
       // eslint-disable-next-line no-console
-      console.warn("[HyperShader] page-side compositor: drawElementImage failed:", err);
+      console.warn("[HyperShader] page-side compositor: scene capture failed:", err);
+      glCanvas.style.display = "none";
       pWin.__hf_page_composite_pending = false;
       return false;
+    } finally {
+      // The staging canvases sit behind the page, so a bitmap left on them would show
+      // through any transparent area of the composition for the rest of the film.
+      for (const [ctx] of staged) ctx.clearRect(0, 0, width, height);
     }
-
-    uploadTextureSource(gl as WebGLRenderingContext, fromTex, fromStaging);
-    uploadTextureSource(gl as WebGLRenderingContext, toTex, toStaging);
 
     try {
       renderShader(
@@ -401,14 +419,6 @@ export function installPageSideCompositor(options: PageCompositorInstallOptions)
         pWin.__hf_page_composite_pending = false;
         while (fromStaging.firstChild) fromStaging.removeChild(fromStaging.firstChild);
         while (toStaging.firstChild) toStaging.removeChild(toStaging.firstChild);
-        // Live-page screenshot parity with the layered path's forceVisible: the
-        // core clip runtime hides the final scene a beat before the comp ends, so
-        // un-hide the settled scene (others stay at opacity 0).
-        const settledId = settledSceneIdAt(time);
-        const settled = settledId ? document.getElementById(settledId) : null;
-        if (settled instanceof HTMLElement && settled.style.visibility === "hidden") {
-          settled.style.visibility = "visible";
-        }
         return result;
       }
       currentActive = active;

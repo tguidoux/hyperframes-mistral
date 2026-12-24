@@ -3,6 +3,7 @@ import type { ArcPathSegment, GsapAnimation } from "@hyperframes/parsers/gsap-pa
 import type { DomEditSelection } from "./domEditing";
 import type { ImportedFontAsset } from "./fontAssets";
 import type { GsapAnimationEditCallbacks } from "./gsapAnimationCallbacks";
+import type { CommitDomAttributeBatch } from "../../hooks/domEditCommitTypes";
 
 export interface BackgroundRemovalProgress {
   status: "processing" | "complete" | "failed";
@@ -53,21 +54,22 @@ export interface PropertyPanelProps {
    *  of the two writes or leave them half-applied. Falls back to sequential
    *  `onSetAttribute` calls where omitted. */
   onSetAttributes?: (selection: DomEditSelection, attrs: Record<string, string>) => Promise<void>;
-  onSetAttributeLive: (
-    attr: string,
-    value: string | null,
-    onSettled?: (ok: boolean) => void,
-  ) => void | Promise<void>;
+  onSetAttributeLive: (attr: string, value: string | null) => void | Promise<void>;
   /** Persists without reloading the preview, but re-reads the selection after —
    *  for attributes the runtime applies to the live graph itself, where a reload
    *  would only interrupt playback, and where the panel still has to see the
    *  value it just wrote to compute the next edit from. */
-  onSetAttributeQuiet?: (attr: string, value: string | null) => void | Promise<void>;
+  onSetAttributeQuiet: (
+    attr: string,
+    value: string | null,
+    onSettled?: (ok: boolean) => void,
+  ) => void | Promise<void>;
   onApplyColorGradingScope?: (
     scope: "source-file" | "project",
     value: string | null,
   ) => Promise<{ changedFiles: number; changedElements: number }>;
   onSetHtmlAttribute: (attr: string, value: string | null) => void | Promise<void>;
+  onSetAttributeBatch: CommitDomAttributeBatch;
   onRemoveBackground?: (
     inputPath: string,
     options: {
@@ -79,12 +81,16 @@ export interface PropertyPanelProps {
   onSetManualOffset: (
     element: DomEditSelection,
     next: { x: number; y: number },
-  ) => void | Promise<void>;
+    route?: { plainTranslate: boolean },
+  ) => void | Promise<void | import("../../utils/previewFeatureUsage").GeometryCommitResult>;
   onSetManualSize: (
     element: DomEditSelection,
     next: { width: number; height: number },
-  ) => void | Promise<void>;
-  onSetManualRotation: (element: DomEditSelection, next: { angle: number }) => void | Promise<void>;
+  ) => void | Promise<void | import("../../utils/previewFeatureUsage").GeometryCommitResult>;
+  onSetManualRotation: (
+    element: DomEditSelection,
+    next: { angle: number },
+  ) => void | Promise<void | import("../../utils/previewFeatureUsage").GeometryCommitResult>;
   onSetText: (value: string, fieldKey?: string) => void;
   onSetTextFieldStyle: (fieldKey: string, property: string, value: string) => void;
   onPreviewTextFieldStyle?: (fieldKey: string, property: string, value: string) => void;

@@ -81,7 +81,7 @@ describe("FlatColorGradingAccessory", () => {
     const dot = host.querySelector('[data-flat-grade-status-dot="true"]');
     expect(dot).not.toBeNull();
     expect(dot?.getAttribute("title")).toBe("Shader active");
-    expect(dot?.className).toContain("bg-emerald-400");
+    expect(dot?.className).toContain("bg-accent");
     act(() => root.unmount());
   });
 
@@ -208,6 +208,39 @@ describe("FlatColorGradingAccessory", () => {
     act(() => compareButton.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })));
     expect(commitCompare).toHaveBeenNthCalledWith(1, true);
     act(() => window.dispatchEvent(new Event("blur")));
+    expect(commitCompare).toHaveBeenNthCalledWith(2, false);
+    act(() => root.unmount());
+  });
+
+  // fails without the fix: a sealed preview taking the keyboard blurred the window and ended the hold.
+  it("keeps a hold when focus moves into a frame on the page", () => {
+    const commitCompare = vi.fn();
+    const { host, root } = renderInto(
+      <FlatColorGradingAccessory
+        state={{
+          grading: activeGrading(),
+          compareEnabled: false,
+          runtimeStatus: { state: "active", message: "Shader active" },
+          commitCompare,
+          resetGrading: vi.fn(),
+        }}
+      />,
+    );
+    const frame = document.body
+      .appendChild(document.createElement("div"))
+      .attachShadow({ mode: "open" })
+      .appendChild(document.createElement("iframe"));
+    const compareButton = host.querySelector<HTMLButtonElement>(
+      '[aria-label="Hold to show original"]',
+    );
+    if (!compareButton) throw new Error("expected a compare button");
+    act(() => compareButton.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })));
+    act(() => {
+      frame.focus();
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(commitCompare).toHaveBeenCalledExactlyOnceWith(true);
+    act(() => window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true })));
     expect(commitCompare).toHaveBeenNthCalledWith(2, false);
     act(() => root.unmount());
   });

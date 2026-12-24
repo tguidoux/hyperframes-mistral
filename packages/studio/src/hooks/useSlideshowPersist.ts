@@ -1,22 +1,18 @@
-import { useCallback, type MutableRefObject } from "react";
+import { useMemo } from "react";
 import type { Composition } from "@hyperframes/sdk";
 import type { SlideshowManifest } from "@hyperframes/core/slideshow";
-import type { EditHistoryKind } from "../utils/editHistory";
 import type { PublishSdkSession } from "../utils/sdkCutover";
 import { persistSlideshowManifest } from "../utils/setSlideshowManifest";
+import type { RecordEditInput } from "../utils/studioFileHistory";
+import { openTrackedStudioEdit } from "../utils/studioPendingEdits";
 
 export interface UseSlideshowPersistParams {
   sdkSession: Composition | null;
   activeCompPath: string | null;
   readProjectFile: (path: string) => Promise<string>;
   writeProjectFile: (path: string, content: string) => Promise<void>;
-  recordEdit: (entry: {
-    label: string;
-    kind: EditHistoryKind;
-    files: Record<string, { before: string; after: string }>;
-  }) => Promise<void>;
+  recordEdit: (entry: RecordEditInput) => Promise<void>;
   reloadPreview: () => void;
-  domEditSaveTimestampRef: MutableRefObject<number>;
   /** Publish a fully persisted candidate SDK session. */
   publishSdkSession?: PublishSdkSession;
   /**
@@ -35,30 +31,30 @@ export function useSlideshowPersist({
   writeProjectFile,
   recordEdit,
   reloadPreview,
-  domEditSaveTimestampRef,
   publishSdkSession,
   coalesceKey,
 }: UseSlideshowPersistParams): (manifest: SlideshowManifest) => Promise<void> {
-  return useCallback(
-    async (manifest: SlideshowManifest) => {
-      if (!sdkSession) return;
-      const path = activeCompPath ?? "index.html";
-      const originalContent = await readProjectFile(path);
-      await persistSlideshowManifest({
-        manifest,
-        originalContent,
-        targetPath: path,
-        deps: {
-          editHistory: { recordEdit },
-          writeProjectFile,
-          reloadPreview,
-          domEditSaveTimestampRef,
-          readProjectFile,
-          publishSession: publishSdkSession,
-        },
-        coalesceKey,
-      });
-    },
+  return useMemo(
+    () => (manifest: SlideshowManifest) =>
+      openTrackedStudioEdit(async (editIds) => {
+        if (!sdkSession) return;
+        const path = activeCompPath ?? "index.html";
+        const originalContent = await readProjectFile(path);
+        await persistSlideshowManifest({
+          manifest,
+          originalContent,
+          targetPath: path,
+          deps: {
+            editHistory: { recordEdit },
+            writeProjectFile,
+            reloadPreview,
+            readProjectFile,
+            publishSession: publishSdkSession,
+          },
+          coalesceKey,
+          editIds,
+        });
+      }),
     [
       sdkSession,
       activeCompPath,
@@ -66,7 +62,6 @@ export function useSlideshowPersist({
       writeProjectFile,
       recordEdit,
       reloadPreview,
-      domEditSaveTimestampRef,
       publishSdkSession,
       coalesceKey,
     ],

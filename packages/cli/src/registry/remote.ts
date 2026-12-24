@@ -1,3 +1,9 @@
+import { readBoundedRegistryFile } from "./boundedFile.js";
+import { describeCauseChain } from "../utils/networkFailure.js";
+import { publishRegistryFile, registryRoot } from "./publication.js";
+import { fetchRegistryHttps, registryHttpsUrl, registryPathUrl } from "./transport.js";
+import { readBoundedResponse, type DownloadByteBudget } from "../capture/readBoundedResponse.js";
+import { validRegistryName, validRegistryManifest, validRegistryItem } from "./validation.js";
 /**
  * Remote Registry Fetching
  *
@@ -12,9 +18,12 @@
  * `<type-dir>` comes from ITEM_TYPE_DIRS in @hyperframes/core.
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { homedir } from "node:os";
+import { createHash } from "node:crypto";
+import {
+  privateCacheFile,
+  privateCacheFolder,
+  type PrivateCacheFolder,
+} from "../utils/privateCacheFolder.js";
 import {
   ITEM_TYPE_DIRS,
   type FileTarget,
@@ -26,23 +35,55 @@ import {
 export const DEFAULT_REGISTRY_URL =
   "https://raw.githubusercontent.com/heygen-com/hyperframes/main/registry";
 
+/** Whether `registry` is the public registry or a folder in it, read the way a fetch reads it. */
+export function isPublicRegistry(registry: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(registry);
+  } catch {
+    return false;
+  }
+  const leavesFolderOnHost = url.pathname.includes("%");
+  if (url.username || url.password || url.search || url.hash || leavesFolderOnHost) return false;
+  const href = url.href.replace(/\/+$/, "");
+  return href === DEFAULT_REGISTRY_URL || href.startsWith(`${DEFAULT_REGISTRY_URL}/`);
+}
+
+// A hosted asset named by its full SHA-256 says what its bytes are; older, shorter names say nothing.
+const HOSTED_BY_DIGEST =
+  /^https:\/\/static\.heygen\.ai\/hyperframes-oss\/registry-assets\/([0-9a-f]{64})\.[a-z0-9]+$/;
+
 const FETCH_TIMEOUT_MS = 10_000;
+const MAX_MANIFEST_BYTES = 10 * 1024 * 1024;
 
 // ── Caching ─────────────────────────────────────────────────────────────────
 // 24h TTL on manifest fetches so the interactive picker stays snappy offline.
 // Item files aren't cached — they're written straight to destDir on install.
 
-const CACHE_DIR = join(homedir(), ".hyperframes", "cache");
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const CLOCK_SLACK_MS = 5 * 60 * 1000;
 
 interface CacheEntry<T> {
   fetchedAt: number;
+  source?: string;
   data: T;
 }
 
-function cachePath(baseUrl: string, key: string): string {
+const cacheFolder = (create = false) =>
+  privateCacheFolder("registry", { fallback: "cache", create });
+
+interface CacheFile {
+  folder: PrivateCacheFolder;
+  name: string;
+}
+
+// The slug alone maps different URLs to one name; the digest and recorded source keep registries apart.
+function cachePath(baseUrl: string, key: string, create = false): CacheFile | undefined {
+  const folder = cacheFolder(create);
+  if (!folder) return undefined;
   const slug = baseUrl.replace(/[^a-zA-Z0-9]/g, "_");
-  return join(CACHE_DIR, `${slug}__${key}.json`);
+  const digest = createHash("sha256").update(baseUrl).digest("hex").slice(0, 16);
+  return { folder, name: `${slug}-${digest}__${key}.json` };
 }
 
 /**
@@ -54,17 +95,27 @@ function cachePath(baseUrl: string, key: string): string {
  * host reported the entire catalog as unreachable and sent authors off to
  * hand-write what they already had on disk.
  */
-function readCacheEntry<T>(path: string): CacheEntry<T> | undefined {
+function readCacheEntry<T>(
+  file: CacheFile | undefined,
+  source: string,
+  validate: (value: unknown) => value is T,
+): CacheEntry<T> | undefined {
+  const path = file && privateCacheFile(file.folder, file.name);
+  if (!path) return undefined;
   try {
-    const entry = JSON.parse(readFileSync(path, "utf-8")) as CacheEntry<T>;
-    if (typeof entry.fetchedAt !== "number") return undefined;
+    const entry = JSON.parse(
+      readBoundedRegistryFile(path, MAX_MANIFEST_BYTES).toString("utf8"),
+    ) as CacheEntry<unknown>;
+    if (!entry || typeof entry.fetchedAt !== "number" || !Number.isFinite(entry.fetchedAt))
+      return undefined;
+    if (entry.source !== source) return undefined;
     // The callers now test the entry rather than the payload, so an empty
     // payload would satisfy them: `null` data would short-circuit the fetch
     // and be handed back as a RegistryItem. Rejecting it here keeps the miss
     // failing toward "go ask the network" rather than toward "the catalog is
     // empty", which is the whole point of the change around it.
-    if (entry.data === undefined || entry.data === null) return undefined;
-    return entry;
+    if (!validate(entry.data)) return undefined;
+    return { fetchedAt: entry.fetchedAt, data: entry.data };
   } catch {
     // Missing file or corrupt JSON → cache miss.
     return undefined;
@@ -72,14 +123,16 @@ function readCacheEntry<T>(path: string): CacheEntry<T> | undefined {
 }
 
 function isFresh<T>(entry: CacheEntry<T>): boolean {
-  return Date.now() - entry.fetchedAt <= CACHE_TTL_MS;
+  const age = Date.now() - entry.fetchedAt;
+  return age >= -CLOCK_SLACK_MS && age <= CACHE_TTL_MS;
 }
 
-function writeCache<T>(path: string, data: T): void {
+function writeCache<T>(file: CacheFile | undefined, source: string, data: T): void {
+  if (!file) return;
   try {
-    mkdirSync(dirname(path), { recursive: true });
-    const entry: CacheEntry<T> = { fetchedAt: Date.now(), data };
-    writeFileSync(path, JSON.stringify(entry), "utf-8");
+    const root = registryRoot(file.folder.dir);
+    const entry: CacheEntry<T> = { fetchedAt: Date.now(), source, data };
+    publishRegistryFile(root, file.name, JSON.stringify(entry));
   } catch {
     // Cache writes are opportunistic. A read-only home directory or sandboxed
     // environment should not make the registry appear unreachable.
@@ -88,12 +141,20 @@ function writeCache<T>(path: string, data: T): void {
 
 // ── Fetchers ────────────────────────────────────────────────────────────────
 
-async function fetchJson<T>(url: string): Promise<T> {
-  const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+async function fetchJson<T>(
+  url: string,
+  validate: (value: unknown) => value is T,
+  publicOnly = false,
+): Promise<T> {
+  const res = await fetchRegistryHttps(url, AbortSignal.timeout(FETCH_TIMEOUT_MS), publicOnly);
   if (!res.ok) {
     throw new Error(`Registry fetch failed: ${url} — HTTP ${res.status}`);
   }
-  return (await res.json()) as T;
+  const bytes = await readBoundedResponse(res, MAX_MANIFEST_BYTES);
+  if (!bytes) throw new Error("Registry manifest exceeds download limit");
+  const data: unknown = JSON.parse(bytes.toString("utf8"));
+  if (!validate(data)) throw new Error("Invalid registry manifest");
+  return data;
 }
 
 /**
@@ -106,26 +167,34 @@ async function fetchJson<T>(url: string): Promise<T> {
  * because "check for something newer" and "rather have nothing than this" are
  * different requests and only the first one is ever made.
  */
-export async function fetchRegistryManifest(
+export const fetchRegistryManifest = (
   baseUrl: string = DEFAULT_REGISTRY_URL,
-  options?: { skipCache?: boolean },
-): Promise<RegistryManifest | undefined> {
-  const cacheFile = cachePath(baseUrl, "registry");
-  const cached = readCacheEntry<RegistryManifest>(cacheFile);
+  options?: { skipCache?: boolean; publicOnly?: boolean },
+): Promise<RegistryManifest | undefined> =>
+  readRegistryManifest(baseUrl, options).catch(() => undefined);
+
+/** The manifest as fetchRegistryManifest gives it, but unreachable and never cached throws why, never undefined. */
+export async function readRegistryManifest(
+  baseUrl: string = DEFAULT_REGISTRY_URL,
+  options?: { skipCache?: boolean; publicOnly?: boolean },
+): Promise<RegistryManifest> {
+  const url = registryPathUrl(baseUrl, "registry.json");
+  const cached = readCacheEntry(cachePath(baseUrl, "registry"), baseUrl, validRegistryManifest);
   if (!options?.skipCache && cached && isFresh(cached)) return cached.data;
 
   try {
-    const manifest = await fetchJson<RegistryManifest>(`${baseUrl}/registry.json`);
-    writeCache(cacheFile, manifest);
+    const manifest = await fetchJson(url, validRegistryManifest, options?.publicOnly);
+    writeCache(cachePath(baseUrl, "registry", true), baseUrl, manifest);
     return manifest;
-  } catch {
-    return cached?.data;
+  } catch (err) {
+    if (cached) return cached.data;
+    throw new Error(`The registry could not be read: ${describeCauseChain(err)}`, { cause: err });
   }
 }
 
 /**
  * Fetch a single item's `registry-item.json` manifest. Same freshness policy as
- * the top-level manifest: fresh from cache, else revalidate, else serve stale.
+ * the top-level manifest: fresh unless skipCache, else revalidate, else serve stale.
  * Throws on network failure only when nothing was ever cached for this item
  * (callers decide whether to degrade gracefully).
  */
@@ -133,47 +202,27 @@ export async function fetchItemManifest(
   name: string,
   type: ItemType,
   baseUrl: string = DEFAULT_REGISTRY_URL,
+  options?: { skipCache?: boolean; cacheOnly?: boolean; publicOnly?: boolean },
 ): Promise<RegistryItem> {
+  if (!validRegistryName(name) || !Object.hasOwn(ITEM_TYPE_DIRS, type))
+    throw new Error("Invalid registry item name or type");
   const dir = ITEM_TYPE_DIRS[type];
-  const cacheFile = cachePath(baseUrl, `${dir}__${name}`);
-  const cached = readCacheEntry<RegistryItem>(cacheFile);
-  if (cached && isFresh(cached)) return cached.data;
+  const validate = (value: unknown): value is RegistryItem => validRegistryItem(value, name, type);
+  const url = registryPathUrl(baseUrl, dir, name, "registry-item.json");
+  const cacheKey = `${dir}__${name}`;
+  const cached = readCacheEntry(cachePath(baseUrl, cacheKey), baseUrl, validate);
+  if (cached && (options?.cacheOnly || (!options?.skipCache && isFresh(cached))))
+    return cached.data;
+  if (options?.cacheOnly) throw new Error("not fetched after an earlier registry timeout");
 
-  const url = `${baseUrl}/${dir}/${name}/registry-item.json`;
   try {
-    const item = await fetchJson<RegistryItem>(url);
-    writeCache(cacheFile, item);
+    const item = await fetchJson(url, validate, options?.publicOnly);
+    writeCache(cachePath(baseUrl, cacheKey, true), baseUrl, item);
     return item;
   } catch (err) {
     if (cached) return cached.data;
     throw err;
   }
-}
-
-/**
- * Flatten an error and its `cause` chain into one readable line.
- *
- * `fetch failed` on its own is useless. `fetch failed (self-signed certificate
- * in certificate chain)` tells the reader exactly which knob to turn, and that
- * string only exists one or two levels down the chain.
- */
-export function describeCauseChain(err: unknown): string {
-  const parts: string[] = [];
-  let current: unknown = err;
-  const seen = new Set<unknown>();
-  while (current instanceof Error && !seen.has(current)) {
-    seen.add(current);
-    const code = (current as { code?: unknown }).code;
-    const text =
-      code && !current.message.includes(String(code))
-        ? `${current.message} [${String(code)}]`
-        : current.message;
-    if (text && !parts.includes(text)) parts.push(text);
-    current = current.cause;
-  }
-  if (parts.length === 0) return String(err);
-  const [head, ...rest] = parts;
-  return rest.length ? `${head} (${rest.join("; ")})` : head!;
 }
 
 /**
@@ -200,11 +249,12 @@ function isRetryableTransport(err: unknown): boolean {
  * the whole command, which is a bad trade for two extra attempts costing under
  * a second when the network is healthy.
  */
-async function fetchWithRetry(url: string, attempts = 3): Promise<Response> {
+async function fetchWithRetry(url: string, publicOnly: boolean, attempts = 3): Promise<Response> {
   let lastErr: unknown;
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      return await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      return await fetchRegistryHttps(url, signal, publicOnly);
     } catch (err) {
       lastErr = err;
       if (attempt === attempts || !isRetryableTransport(err)) break;
@@ -217,23 +267,52 @@ async function fetchWithRetry(url: string, attempts = 3): Promise<Response> {
 }
 
 /**
- * Download a single file referenced by an item to a local destination.
- * Caller is responsible for target-path validation (see installer.ts).
+ * Where a file's bytes actually live.
+ *
+ * Most files sit beside their manifest in the registry, so the URL is the base
+ * plus the item's directory plus `file.path`. A file that declares `url` is
+ * hosted elsewhere — binary assets go to a CDN so the registry stays text-only
+ * — and is fetched from there verbatim.
+ *
+ * Only `https://` is honoured. Anything else (`http://`, `file://`, a bare
+ * hostname) is a mistake in a manifest a user did not write, and silently
+ * treating it as a relative path would produce a nonsense URL and a 404 no one
+ * can read, so it is rejected where the manifest is at fault.
+ */
+export function assetSourceUrl(
+  item: RegistryItem,
+  file: FileTarget,
+  baseUrl: string = DEFAULT_REGISTRY_URL,
+): string {
+  if (file.url === undefined) {
+    return registryPathUrl(baseUrl, ITEM_TYPE_DIRS[item.type], item.name, file.path);
+  }
+  if (!file.url.startsWith("https://")) {
+    throw new Error(
+      `Unsafe file.url "${file.url}" for "${item.name}/${file.path}": must be an absolute https:// URL.`,
+    );
+  }
+  return registryHttpsUrl(file.url).href;
+}
+
+/**
+ * Read bounded item bytes; the installer owns transforms and safe publication.
  */
 export async function fetchItemFile(
   item: RegistryItem,
   file: FileTarget,
-  destPath: string,
   baseUrl: string = DEFAULT_REGISTRY_URL,
-): Promise<void> {
+  budget: DownloadByteBudget = { remainingBytes: 512 * 1024 * 1024 },
+  publicOnly = false,
+): Promise<Buffer> {
   // Reject path-traversal in file.path (mirrors assertSafeTarget for file.target).
   if (/(^|[/\\])\.\.([/\\]|$)/.test(file.path)) {
     throw new Error(`Unsafe file.path "${file.path}": path segments may not contain "..".`);
   }
-  const url = `${baseUrl}/${ITEM_TYPE_DIRS[item.type]}/${item.name}/${file.path}`;
+  const url = assetSourceUrl(item, file, baseUrl);
   let res: Response;
   try {
-    res = await fetchWithRetry(url);
+    res = await fetchWithRetry(url, publicOnly);
   } catch (err) {
     // undici throws a bare "fetch failed" and buries the real reason in
     // `cause`, sometimes a level deeper again. That is where the diagnosis
@@ -245,7 +324,11 @@ export async function fetchItemFile(
   if (!res.ok) {
     throw new Error(`File fetch failed: ${url} — HTTP ${res.status}`);
   }
-  const buf = new Uint8Array(await res.arrayBuffer());
-  mkdirSync(dirname(destPath), { recursive: true });
-  writeFileSync(destPath, buf);
+  const bytes = await readBoundedResponse(res, 128 * 1024 * 1024, budget);
+  if (!bytes) throw new Error("Registry file exceeds download budget");
+  const named = HOSTED_BY_DIGEST.exec(url)?.[1];
+  if (named && createHash("sha256").update(bytes).digest("hex") !== named) {
+    throw new Error(`File fetch failed: ${url} — the bytes do not match the digest in its name`);
+  }
+  return bytes;
 }

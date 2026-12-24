@@ -5,11 +5,15 @@
  * existing `hooks/domSelectionTestHarness.ts` convention.
  */
 
+import { isHtmlElement } from "@hyperframes/core/runtime/dom-realm";
 import { expect } from "vitest";
 import type { DomEditSelection } from "../components/editor/domEditingTypes";
+import type { PreviewElement } from "../player/lib/previewElements";
 import type { ToolFailure, ToolResult } from "./toolResult";
+import type { StudioLookSnapshot } from "./tools/lookTools";
 import type { SelectionToolDeps } from "./tools/selectionTools";
-import { mintElementHandle } from "./handles";
+import type { StudioAgentToolsDeps } from "./useStudioAgentTools";
+import { mintElementHandle, resolveElementHandle, type PreviewTargets } from "./handles";
 import type { TargetedWriteDeps } from "./writeCoordinator";
 
 /**
@@ -29,11 +33,30 @@ export function previewDoc(html: string): Document {
 export function previewElement(html: string, id: string): HTMLElement {
   const doc = previewDoc(html);
   const element = doc.getElementById(id);
-  const HTMLElementCtor = doc.defaultView?.HTMLElement;
-  if (!HTMLElementCtor || !(element instanceof HTMLElementCtor)) {
+  if (!isHtmlElement(element)) {
     throw new Error(`expected preview element #${id}`);
   }
   return element;
+}
+
+export function liveTarget(target: HTMLElement | PreviewElement): HTMLElement {
+  if (!isHtmlElement(target)) throw new Error("expected a live preview element");
+  return target;
+}
+
+export function documentPreview(getDocument: () => Document | null): PreviewTargets {
+  return {
+    load: getDocument,
+    find: async (handle) => {
+      const doc = getDocument();
+      return doc ? resolveElementHandle(doc, handle) : undefined;
+    },
+  };
+}
+
+export async function readElementNow(selection: DomEditSelection) {
+  const { x, y, width, height } = selection.element.getBoundingClientRect();
+  return { box: { x, y, width, height }, text: selection.element.textContent };
 }
 
 export function selectionFor(
@@ -83,10 +106,10 @@ export function selectionFor(
 
 export function selectionToolDeps(overrides: Partial<SelectionToolDeps> = {}): SelectionToolDeps {
   return {
-    getPreviewDocument: () => null,
+    preview: documentPreview(() => null),
     getCompositionPath: () => "index.html",
     getProjectId: () => "project-a",
-    buildSelection: async (element) => selectionFor(element),
+    buildSelection: async (element) => selectionFor(liveTarget(element)),
     applySelection: () => undefined,
     requestSeek: () => undefined,
     readPlayhead: () => ({ currentTime: 0, duration: 10, isPlaying: false }),
@@ -107,9 +130,10 @@ export function sourceHandle(domId: string, projectId = "project-a"): string {
 
 export function targetedWriteDeps(selection: DomEditSelection): TargetedWriteDeps {
   return {
-    getPreviewDocument: () => selection.element.ownerDocument,
+    preview: documentPreview(() => selection.element.ownerDocument),
     getProjectId: () => "project-a",
     getWriteBlockedReason: () => null,
+    readNow: readElementNow,
     buildSelection: async () => selection,
     applySelection: () => undefined,
   };
@@ -125,4 +149,58 @@ export function expectFailure(result: ToolResult<unknown>): ToolFailure {
   expect(result.ok, `expected failure, got ${JSON.stringify(result)}`).toBe(false);
   if (result.ok) throw new Error("unreachable");
   return result;
+}
+
+/** A Studio snapshot with nothing in it; override only what the test is about. */
+export function lookSnapshot(overrides: Partial<StudioLookSnapshot> = {}): StudioLookSnapshot {
+  return {
+    projectId: "demo",
+    compositionPath: "index.html",
+    currentTime: 0,
+    duration: 10,
+    isPlaying: false,
+    elements: [],
+    scene: { status: "ready", items: [], drillInItem: null },
+    selection: null,
+    selectionAnimationCount: 0,
+    history: { canUndo: false, canRedo: false, undoLabel: null, redoLabel: null },
+    ...overrides,
+  };
+}
+
+/** Full `useStudioAgentTools` deps with inert defaults; override only what the test is about. */
+export function studioAgentToolsDeps(
+  overrides: Partial<StudioAgentToolsDeps> = {},
+): StudioAgentToolsDeps {
+  return {
+    getSnapshot: () => lookSnapshot(),
+    preview: documentPreview(() => null),
+    buildSelection: async () => null,
+    applySelection: () => undefined,
+    requestSeek: () => undefined,
+    readPlayhead: () => ({ currentTime: 0, duration: 10, isPlaying: false }),
+    getProjectId: () => "demo",
+    getCompositionPath: () => "index.html",
+    probeFrame: async () => ({ ok: true, status: 200 }),
+    wait: async () => undefined,
+    getCurrentSelection: () => null,
+    getWriteBlockedReason: () => null,
+    setText: async () => ({ ok: true }),
+    setStyle: async () => ({ ok: true }),
+    readNow: async () => ({ box: { x: 0, y: 0, width: 100, height: 50 }, text: null }),
+    moveTo: async () => undefined,
+    resizeTo: async () => undefined,
+    rotateTo: async () => undefined,
+    addAnimation: async () => true,
+    updateAnimation: async () => true,
+    addKeyframe: async () => undefined,
+    deleteAnimation: async () => true,
+    getAnimationsForSelection: async () => [],
+    getGsapDiagnostics: () => ({
+      animations: [],
+      multipleTimelines: false,
+      unsupportedTimelinePattern: false,
+    }),
+    ...overrides,
+  };
 }

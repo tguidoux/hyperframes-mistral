@@ -4,12 +4,16 @@
  * from here without creating circular dependencies.
  */
 
-import type { RuntimeTimelineClipIdentity } from "@hyperframes/core";
+import type {
+  RuntimeTimelineClipIdentity,
+  PausedVideoFrameProvider,
+  PreviewSourceFacts,
+} from "@hyperframes/core";
 
 export interface PlaybackAdapter {
   play: () => void;
   pause: () => void;
-  seek: (time: number, options?: { keepPlaying?: boolean }) => void;
+  seek: (time: number, options?: { keepPlaying?: boolean; settled?: boolean }) => void;
   getTime: () => number;
   getDuration: () => number;
   isPlaying: () => boolean;
@@ -32,14 +36,19 @@ export interface TimelineLike {
   time: () => number;
   duration: () => number;
   isActive: () => boolean;
+  labels?: Record<string, number>;
+  getLabels?: () => Record<string, number>;
 }
 
 export interface ClipManifestClip extends RuntimeTimelineClipIdentity {
+  text?: unknown;
   zIndex?: number;
   stackingContextId?: string | null;
   compositionAncestors?: string[];
   playbackStart?: number;
   playbackRate?: number;
+  transitionLabel?: string;
+  timelineDuration?: number | null;
 }
 
 export interface ClipManifest {
@@ -56,8 +65,18 @@ export interface ClipManifest {
 }
 
 export type IframeWindow = Window & {
+  __HF_MEDIA_SOURCE_FACTS__?: Record<string, PreviewSourceFacts>;
   __player?: RuntimePlaybackAdapter;
+  __playerReady?: boolean;
   __timeline?: TimelineLike;
   __timelines?: Record<string, TimelineLike>;
   __clipManifest?: ClipManifest;
+  __hfWaitForSeekCompletion?: (options?: { offScreenCopies?: boolean }) => Promise<void>;
+  /** Declared runtime-side in core's window.d.ts, which this package cannot see.
+   *  Every member stays optional and is optional-called, so a runtime that
+   *  predates the hook degrades to a no-op instead of throwing. */
+  __hf?: {
+    setPausedVideoFrameProvider?: (provider: PausedVideoFrameProvider | null) => void;
+    setLoopStart?: (seconds: number | null) => void;
+  };
 };

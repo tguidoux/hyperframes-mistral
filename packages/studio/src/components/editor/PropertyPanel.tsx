@@ -1,17 +1,17 @@
+import { useGsapSnapshotVersion } from "../../hooks/gsapFrameSnapshot";
 import { scopedElementKey } from "../../hooks/gsapKeyframeCacheHelpers";
 import { memo, useMemo, useRef, useState } from "react";
 import { Move } from "../../icons/SystemIcons";
 import { InspectorHeaderActions } from "./InspectorHeaderActions";
 import { useStudioShellContext } from "../../contexts/StudioContext";
-import { readStudioBoxSize, readStudioPathOffset, readStudioRotation } from "./manualEdits";
+import { readStudioBoxSize } from "./manualEdits";
+import { readMoveOffset, readShownRotation } from "./plainTranslate";
 import {
-  buildElementInfoText,
   EMPTY_STYLES,
   formatPxMetricValue,
   parsePxMetricValue,
   RESPONSIVE_GRID,
   readGsapRuntimeValuesForPanel,
-  readGsapBorderRadiusForPanel,
   isSelectedElementHidden,
   selectionIdentityKey,
 } from "./propertyPanelHelpers";
@@ -35,8 +35,14 @@ import { TimingSection } from "./propertyPanelTimingSection";
 import { type PropertyPanelProps } from "./propertyPanelHelpers";
 import { GestureRecordPanelButton } from "./GestureRecordControl";
 import { PropertyPanelEmptyState } from "./PropertyPanelEmptyState";
+import {
+  readElementInfoText,
+  readGsapBorderRadiusForPanel,
+  useAnswered,
+} from "./propertyPanelSealedReads";
 import { DesignPanelInputProvider } from "../../contexts/DesignPanelInputContext";
 import { isAudioDomElement } from "../../utils/timelineInspector";
+import { useManualEditDisabledFlags } from "./previewReadOnlyContext";
 
 // Re-export helpers that external consumers import from this module
 export {
@@ -56,7 +62,6 @@ export {
 export const PropertyPanel = memo(function PropertyPanel(props: PropertyPanelProps) {
   const {
     projectId,
-    projectDir,
     assets,
     element,
     multiSelectCount = 0,
@@ -68,10 +73,8 @@ export const PropertyPanel = memo(function PropertyPanel(props: PropertyPanelPro
     onUngroup,
     onSetStyle,
     onSetAttribute,
-    onSetAttributeLive,
+    onSetAttributeQuiet,
     onApplyColorGradingScope,
-    onSetHtmlAttribute,
-    onRemoveBackground,
     onSetManualOffset,
     onSetManualSize,
     onSetManualRotation,
@@ -120,23 +123,12 @@ export const PropertyPanel = memo(function PropertyPanel(props: PropertyPanelPro
   const selectedElementId = usePlayerStore((s) => s.selectedElementId);
   const selectedElementHidden = isSelectedElementHidden(timelineElements, selectedElementId);
   const visibilityToggleLabel = selectedElementHidden ? "Show element" : "Hide element";
-  /**
-   * An audio element gets no hide control here.
-   *
-   * On an audio track "hidden" and "muted" are not similar operations, they are
-   * the SAME operation with two names (groups doc §2.1) — which is why the
-   * timeline's eye became the mute rather than growing a sibling. A second copy
-   * in the panel, still called "Hide element", is precisely the thing that step
-   * removed: "Two controls that silence a track, sitting next to each other,
-   * differing only in a distinction the author cannot see." An
-   * `<hf-audio-group>` has no visual to hide at all, and its mute lives on its
-   * own row.
-   */
+  // Audio gets no visibility toggle in this classic panel; the timeline and the flat panel offer it as a mute.
   const audioSelection = isAudioDomElement(element?.element);
   // Live during playback, the store's when paused — see the hook. Shared with the
   // audio FX panel, which follows the playhead for the same reason: a value the
   // timeline drives has to be shown moving, not frozen at what the attribute says.
-  const currentTime = useLivePlayheadTime();
+  const currentTime = useLivePlayheadTime(Boolean(element));
   const cacheElementKey = element?.id ?? element?.selector ?? "";
   const cacheEntry = usePlayerStore((s) => s.keyframeCache.get(cacheElementKey));
 
@@ -146,22 +138,29 @@ export const PropertyPanel = memo(function PropertyPanel(props: PropertyPanelPro
       gsapAnimations?.[0]?.id ??
       null)
     : null;
+  const sealedReads = useGsapSnapshotVersion();
   const gsapRuntimeValues = useMemo(
     () =>
       element
         ? readGsapRuntimeValuesForPanel(gsapAnimIdForMemo, gsapAnimations, element, iframeRef)
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps -- iframeRef is stable; currentTime drives re-reads during playback
-    [gsapAnimIdForMemo, gsapAnimations, element, currentTime],
+    [gsapAnimIdForMemo, gsapAnimations, element, currentTime, sealedReads],
   );
-  const gsapBorderRadius = useMemo(
+  const borderRadiusRead = useMemo(
     () =>
       element
-        ? readGsapBorderRadiusForPanel(gsapRuntimeValues, gsapAnimations, element, iframeRef)
+        ? readGsapBorderRadiusForPanel(
+            gsapRuntimeValues,
+            gsapAnimations,
+            element,
+            iframeRef.current,
+          )
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [gsapRuntimeValues, gsapAnimations, element, currentTime],
   );
+  const gsapBorderRadius = useAnswered(borderRadiusRead, element);
   // The 3D Transform panel should be reachable on ANY element, not only ones GSAP is
   // already animating — otherwise you can't add depth/rotation to a fresh static
   // element (the panel never appears, the classic chicken-and-egg). Default to
@@ -175,6 +174,10 @@ export const PropertyPanel = memo(function PropertyPanel(props: PropertyPanelPro
     scale: 1,
     transformPerspective: 0,
   };
+  // Unconditional like the hooks above: must not sit behind the `!element` return below.
+  const manualOffset = element ? readMoveOffset(element.element) : { x: 0, y: 0 };
+  const { manualOffsetEditingDisabled, manualSizeEditingDisabled, manualRotationEditingDisabled } =
+    useManualEditDisabledFlags(element?.capabilities, manualOffset);
 
   if (!element) {
     return (
@@ -189,16 +192,12 @@ export const PropertyPanel = memo(function PropertyPanel(props: PropertyPanelPro
     );
   }
 
-  const manualOffsetEditingDisabled = !element.capabilities.canApplyManualOffset;
-  const manualSizeEditingDisabled = !element.capabilities.canApplyManualSize;
-  const manualRotationEditingDisabled = !element.capabilities.canApplyManualRotation;
   const sourceLabel = element.id ? `#${element.id}` : (element.selector ?? "");
   // Capabilities are already resolved on the selection; recompute only sections,
   // feeding the live GSAP tween count (arrives on the gsapAnimations prop, not the
   // selection) so the Timing section shows for pure-GSAP elements with no data-start.
   const sections = resolveEditingSections(domEditSelectionToFacts(element, gsapAnimations.length));
   const showEditableSections = element.capabilities.canEditStyles && sections.style;
-  const manualOffset = readStudioPathOffset(element.element);
   const manualSize = readStudioBoxSize(element.element);
   const resolvedWidth =
     manualSize.width > 0
@@ -208,8 +207,7 @@ export const PropertyPanel = memo(function PropertyPanel(props: PropertyPanelPro
     manualSize.height > 0
       ? manualSize.height
       : (parsePxMetricValue(styles.height ?? "") ?? element.boundingBox.height);
-
-  const manualRotation = readStudioRotation(element.element);
+  const manualRotation = readShownRotation(element.element);
 
   const elStart = Number.parseFloat(element?.dataAttributes?.start ?? "0") || 0;
   const elDuration = Number.parseFloat(element?.dataAttributes?.duration ?? "1") || 0;
@@ -247,19 +245,18 @@ export const PropertyPanel = memo(function PropertyPanel(props: PropertyPanelPro
   const displayR = gsapRuntimeValues?.rotation ?? manualRotation.angle;
 
   const handleCopyElementInfo = () => {
-    const text = buildElementInfoText(element, sourceLabel, gsapAnimations, previewIframeRef);
     // Claim the copy only once the write actually lands — a denied clipboard
     // permission otherwise reports a copy that never happened.
-    navigator.clipboard
-      .writeText(text)
+    void readElementInfoText(element, sourceLabel, gsapAnimations, previewIframeRef?.current)
+      .then((text) => navigator.clipboard.writeText(text))
       .then(() => {
-        showToast(`Copied element info for ${element.label} — paste into any AI agent`, "info");
+        showToast(`Copied element info for ${element.label}. Paste it into any AI agent`, "info");
         setClipboardCopied(true);
         clearTimeout(clipboardTimerRef.current);
         clipboardTimerRef.current = setTimeout(() => setClipboardCopied(false), 1500);
       })
       .catch(() => {
-        showToast("Couldn't copy to the clipboard — check browser permissions", "error");
+        showToast("Couldn't copy to the clipboard. Check browser permissions", "error");
       });
   };
 
@@ -368,22 +365,12 @@ export const PropertyPanel = memo(function PropertyPanel(props: PropertyPanelPro
             assets={assets}
             previewIframeRef={previewIframeRef}
             onImportAssets={onImportAssets}
-            onSetAttributeLive={onSetAttributeLive}
+            onSetAttributeQuiet={onSetAttributeQuiet}
             onApplyScope={onApplyColorGradingScope}
           />
         )}
 
-        {sections.media && (
-          <MediaSection
-            projectDir={projectDir}
-            element={element}
-            styles={styles}
-            onSetStyle={onSetStyle}
-            onSetAttribute={onSetAttribute}
-            onSetHtmlAttribute={onSetHtmlAttribute}
-            onRemoveBackground={onRemoveBackground}
-          />
-        )}
+        {sections.media && <MediaSection {...props} element={element} styles={styles} />}
 
         {sections.layout && (
           <Section title="Layout" icon={<Move size={15} />}>
@@ -588,6 +575,7 @@ export const PropertyPanel = memo(function PropertyPanel(props: PropertyPanelPro
             styles={styles}
             assets={assets}
             onSetStyle={onSetStyle}
+            onSetHtmlAttribute={props.onSetHtmlAttribute}
             onImportAssets={onImportAssets}
             gsapBorderRadius={gsapBorderRadius}
           />

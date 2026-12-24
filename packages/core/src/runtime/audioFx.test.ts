@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
-import { attachElementFxChain } from "./audioFx.js";
+import { attachElementFxChain, type FxAttributes } from "./audioFx.js";
 import { defaultAudioFxParams, HF_AUDIO_FX, HF_AUDIO_FX_ATTR } from "../audioFx.js";
 
 /**
@@ -271,9 +271,7 @@ describe("attachElementFxChain", () => {
           return new SchedNode();
         }
       }
-      // A gain stage, because its dB-to-linear mapping is what makes the
-      // scheduler emit a value curve instead of a ramp — and a curve is what a
-      // `.value` write may not land inside.
+      // A gain stage, because its dB-to-linear mapping makes the scheduler sample the segment.
       const chainWith = (freq: number) => ({
         version: 1,
         nodes: [
@@ -282,7 +280,6 @@ describe("attachElementFxChain", () => {
         ],
       });
       const node = audioEl(chainWith(1000));
-      // A bent segment, so the scheduler emits a curve rather than a ramp.
       node.setAttribute(
         "data-automation",
         JSON.stringify({
@@ -397,24 +394,23 @@ describe("attachElementFxChain", () => {
   describe("a rate change mid-playback", () => {
     /** Records what was booked and when, without the browser's overlap rules. */
     class TimedParam {
-      curves: { time: number; duration: number }[] = [];
-      ramps: number[] = [];
+      spans: { time: number; end?: number }[] = [];
       value = 0;
-      setValueAtTime(v: number): void {
+      setValueAtTime(v: number, t: number): void {
         this.value = v;
+        if (this.spans.at(-1)?.end === undefined) this.spans.pop();
+        this.spans.push({ time: t });
       }
       linearRampToValueAtTime(v: number, t: number): void {
-        this.ramps.push(t);
         this.value = v;
-      }
-      setValueCurveAtTime(_v: Float32Array, time: number, duration: number): void {
-        this.curves.push({ time, duration });
+        const span = this.spans.at(-1);
+        if (span) span.end = t;
       }
       cancelScheduledValues(): void {}
-      cancelAndHoldAtTime(): void {}
-      /** The last span booked, however the scheduler chose to express it. */
+      /** The last span booked: a set and the ramps that follow it. */
       last(): { time: number; duration: number } | undefined {
-        return this.curves.at(-1);
+        const span = this.spans.filter((s) => s.end !== undefined).at(-1);
+        return span && { time: span.time, duration: (span.end ?? span.time) - span.time };
       }
     }
 
@@ -435,7 +431,7 @@ describe("attachElementFxChain", () => {
       ],
     });
 
-    const build = () => {
+    const build = (attrs?: FxAttributes) => {
       const clock = { currentTime: 0 };
       const made: { frequency: TimedParam }[] = [];
       class TimedNode extends Node {
@@ -461,6 +457,7 @@ describe("attachElementFxChain", () => {
         new Node() as never,
         new Node() as never,
         { scheduledAt: 0, elapsed: 0, rate: 1 },
+        attrs,
       );
       return { clock, node, handle, param: () => made[0]?.frequency as unknown as TimedParam };
     };
@@ -493,6 +490,14 @@ describe("attachElementFxChain", () => {
       node.setAttribute("data-automation", lane);
       await new Promise((r) => setTimeout(r, 0));
       expect(param().last()).toEqual({ time: 4, duration: 1 });
+    });
+
+    it("books no lane for a chain told its element carries none (the master bus)", () => {
+      // The root's `data-automation` belongs to the composition, not to the bus.
+      const { param } = build({ automation: null });
+      expect(param().last()).toBeUndefined();
+      const { param: ownParam } = build();
+      expect(ownParam().last()).toEqual({ time: 0, duration: 8 });
     });
 
     it("ignores a rate that is not a rate", () => {
@@ -642,6 +647,38 @@ describe("attachElementFxChain", () => {
         const filter = worklets.biquads[0];
         expect(filter, "the carve's filter was never built").toBeTruthy();
         expect(filter!.gain.scheduled).toBe(true);
+      } finally {
+        (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = original;
+      }
+    });
+
+    it("clears a limiter's state for a new pass, not when the same pass is re-timed", async () => {
+      const messages: unknown[] = [];
+      class RecordingWorkletStub extends WorkletNodeStub {
+        override port = { postMessage: (...sent: unknown[]) => void messages.push(...sent) };
+      }
+      const original = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+      (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = RecordingWorkletStub;
+      try {
+        const node = document.createElement("audio");
+        node.setAttribute(
+          "data-fx-chain",
+          JSON.stringify({ version: 1, nodes: [{ type: "truepeak", id: "n1", params: {} }] }),
+        );
+        document.body.append(node);
+        const timing = { scheduledAt: 0, elapsed: 0, rate: 1 };
+        const fx = attachElementFxChain(
+          new WorkletCtx() as unknown as BaseAudioContext,
+          node,
+          new Node() as never,
+          new Node() as never,
+          timing,
+        );
+        await settle();
+        fx?.retime({ scheduledAt: 1, elapsed: 0.9, rate: 1.03 });
+        expect(messages).not.toContainEqual({ __hfReset: true });
+        fx?.reanchor(timing);
+        expect(messages).toContainEqual({ __hfReset: true });
       } finally {
         (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = original;
       }

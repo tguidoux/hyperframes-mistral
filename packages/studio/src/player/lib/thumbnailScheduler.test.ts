@@ -136,6 +136,54 @@ describe("ThumbnailScheduler", () => {
     });
   });
 
+  // fails without the fix: the preview poster rendered for the next open took the free slot beside a card's
+  // thumbnail, and the clip thumbnail asked for a moment later waited for the card's render to end.
+  it("starts work nobody reads only when its bucket is idle, so what is asked for next does not wait behind it", async () => {
+    const scheduler = new ThumbnailScheduler(
+      resolveTimelineViewportBudgets({ concurrentCompositionFetches: 2 }),
+    );
+    const card = deferred<ThumbnailLoadedResult>();
+    const clip = deferred<ThumbnailLoadedResult>();
+    const starts: string[] = [];
+    const load = (name: string, pending?: ReturnType<typeof deferred<ThumbnailLoadedResult>>) =>
+      vi.fn(() => {
+        starts.push(name);
+        return pending?.promise ?? Promise.resolve(result(name));
+      });
+    const composition = { kind: "composition" } as const;
+    const poster = request("poster", load("poster"), "overscan", {
+      ...composition,
+      discardWhenReleased: true,
+    });
+
+    scheduler.acquire(request("card", load("card", card), "visible", composition), vi.fn());
+    scheduler.acquire(poster, vi.fn());
+    await flush();
+    expect(starts).toEqual(["card"]);
+    scheduler.acquire(request("clip", load("clip", clip), "visible", composition), vi.fn());
+    await flush();
+    expect(starts).toEqual(["card", "clip"]);
+
+    card.resolve(result("card"));
+    await flush();
+    expect(starts).toEqual(["card", "clip"]);
+    clip.resolve(result("clip"));
+    await vi.waitFor(() => {
+      expect(starts).toEqual(["card", "clip", "poster"]);
+    });
+  });
+
+  it("starts work nobody reads at once in an idle bucket", async () => {
+    const scheduler = new ThumbnailScheduler();
+    const load = vi.fn(async () => result("poster"));
+    scheduler.acquire(
+      request("poster", load, "overscan", { kind: "composition", discardWhenReleased: true }),
+      vi.fn(),
+    );
+    await flush();
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
   it("suspends new rich work while scrolling but lets posters proceed", async () => {
     const scheduler = new ThumbnailScheduler();
     const richLoad = vi.fn(async () => result("rich"));
@@ -151,6 +199,86 @@ describe("ThumbnailScheduler", () => {
     scheduler.setScrolling(false);
     await flush();
     expect(richLoad).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts no visible or overscan video decode while the preview plays, but still a scrub's", async () => {
+    const scheduler = new ThumbnailScheduler();
+    const starts: string[] = [];
+    const load = (name: string) =>
+      vi.fn(async () => {
+        starts.push(name);
+        return result(name);
+      });
+    const video = { kind: "video" as const };
+    scheduler.setPlaybackActive(true);
+
+    const visible = scheduler.acquire(
+      request("visible", load("visible"), "visible", video),
+      vi.fn(),
+    );
+    scheduler.acquire(request("overscan", load("overscan"), "overscan", video), vi.fn());
+    scheduler.acquire(request("scrub", load("scrub"), "interaction", video), vi.fn());
+    scheduler.acquire(request("image", load("image"), "visible"), vi.fn());
+    await flush();
+    expect(starts).toEqual(["scrub", "image"]);
+
+    visible.updatePriority("interaction");
+    await flush();
+    expect(starts).toEqual(["scrub", "image", "visible"]);
+  });
+
+  it("drains the video decodes it held once playback pauses", async () => {
+    const scheduler = new ThumbnailScheduler();
+    const starts: string[] = [];
+    const load = (name: string) =>
+      vi.fn(async () => {
+        starts.push(name);
+        return result(name);
+      });
+    scheduler.setPlaybackActive(true);
+    scheduler.acquire(request("visible", load("visible"), "visible", { kind: "video" }), vi.fn());
+    scheduler.acquire(
+      request("overscan", load("overscan"), "overscan", { kind: "video" }),
+      vi.fn(),
+    );
+    await flush();
+    expect(starts).toEqual([]);
+
+    scheduler.setPlaybackActive(false);
+    await vi.waitFor(() => expect(starts).toEqual(["visible", "overscan"]));
+  });
+
+  it("holds composition renders while the preview reloads and re-runs the ones it preempted", async () => {
+    const scheduler = new ThumbnailScheduler();
+    const signals: AbortSignal[] = [];
+    const composition = vi.fn((signal: AbortSignal) => {
+      signals.push(signal);
+      return new Promise<ThumbnailLoadedResult>((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        if (signals.length > 1) resolve(result("scene"));
+      });
+    });
+    const image = vi.fn(async () => result("still"));
+    const scene = request("scene", composition, "visible", { kind: "composition" });
+    const still = request("still", image);
+
+    scheduler.acquire(scene, vi.fn());
+    expect(composition).toHaveBeenCalledTimes(1);
+    scheduler.setPreviewReloading(true);
+    await flush();
+    expect(signals[0]?.aborted).toBe(true);
+    expect(scheduler.getSnapshot(scene)).toEqual({ status: "queued" });
+    scheduler.acquire(still, vi.fn());
+    expect(image).toHaveBeenCalledTimes(1);
+    expect(composition).toHaveBeenCalledTimes(1);
+
+    scheduler.setPreviewReloading(false);
+    await flush();
+    expect(composition).toHaveBeenCalledTimes(2);
+    expect(scheduler.getSnapshot(scene)).toMatchObject({
+      status: "ready",
+      value: { url: "scene" },
+    });
   });
 
   it("aborts queued and active jobs after the final release", async () => {
@@ -184,6 +312,41 @@ describe("ThumbnailScheduler", () => {
     active.reject(new DOMException("aborted", "AbortError"));
     await flush();
     expect(scheduler.getDiagnostics()).toMatchObject({ queued: 0, active: 0, leases: 0 });
+  });
+
+  it("starts nothing that a release later in the same batch drops", async () => {
+    const scheduler = new ThumbnailScheduler(
+      resolveTimelineViewportBudgets({ concurrentVideoDecodes: 1 }),
+    );
+    const video = (key: string, load: ThumbnailRequest["load"]) =>
+      scheduler.acquire(request(key, load, "visible", { kind: "video" }), vi.fn());
+    const activeLease = video("active", () => deferred<ThumbnailLoadedResult>().promise);
+    const droppedLoad = vi.fn(async () => result("dropped"));
+    const droppedLease = video("dropped", droppedLoad);
+    const keptLoad = vi.fn(async () => result("kept"));
+    video("kept", keptLoad);
+
+    // A timeline jump unmounts its clips in one commit, the loading one first.
+    activeLease.release();
+    droppedLease.release();
+    await flush();
+    expect(droppedLoad).not.toHaveBeenCalled();
+    expect(keptLoad).toHaveBeenCalledTimes(1);
+  });
+
+  it("frees an aborted job's slot at once, even when its loader ignores the abort", async () => {
+    const scheduler = new ThumbnailScheduler(
+      resolveTimelineViewportBudgets({ concurrentVideoDecodes: 1 }),
+    );
+    const stuck = deferred<ThumbnailLoadedResult>();
+    const lease = scheduler.acquire(
+      request("stuck", () => stuck.promise, "visible", { kind: "video" }),
+      vi.fn(),
+    );
+    lease.release();
+    const nextLoad = vi.fn(async () => result("next"));
+    scheduler.acquire(request("next", nextLoad, "visible", { kind: "video" }), vi.fn());
+    expect(nextLoad).toHaveBeenCalledTimes(1);
   });
 
   it("disposes a late result exactly once after its final lease releases", async () => {
@@ -268,6 +431,8 @@ describe("ThumbnailScheduler", () => {
     await vi.advanceTimersByTimeAsync(11);
     await flush();
     expect(signal?.aborted).toBe(true);
+    // Said apart from a cancel: a job that timed out without progress failed its source.
+    expect(signal?.reason).toMatchObject({ name: "TimeoutError" });
     expect(nextLoad).toHaveBeenCalledTimes(1);
     expect(scheduler.getSnapshot(hungRequest).status).toBe("error");
 

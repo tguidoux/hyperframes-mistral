@@ -6,6 +6,7 @@
  *  - startRAFLoop     — the forward tick: advance liveTime, honour in/out loop
  *                       points + loopEnabled, and pause + sync the store at the end.
  *  - stopRAFLoop      — cancel the forward tick.
+ *  - stopPlayhead     — put the playhead and the edit time where an adapter is.
  *  - stopReverseLoop  — cancel the reverse-shuttle tick (owned by the parent hook).
  *
  * Called unconditionally at the top level of useTimelinePlayer so its useCallback
@@ -13,6 +14,10 @@
  */
 
 import { useCallback } from "react";
+import { useMountEffect } from "../../hooks/useMountEffect";
+import { onFrameStopped } from "../lib/bridgePlayback";
+import { setFrameLoopStart } from "../lib/previewChannel";
+import { clampToDuration } from "../lib/time";
 import { liveTime, usePlayerStore } from "../store/playerStore";
 import type { PlaybackAdapter } from "../lib/playbackTypes";
 
@@ -22,12 +27,14 @@ interface UseTimelinePlayerLoopParams {
   getAdapter: () => PlaybackAdapter | null;
   setCurrentTime: (v: number) => void;
   setIsPlaying: (v: boolean) => void;
+  iframeRef: React.RefObject<HTMLIFrameElement | null>;
 }
 
 interface UseTimelinePlayerLoopResult {
   startRAFLoop: () => void;
   stopRAFLoop: () => void;
   stopReverseLoop: () => void;
+  stopPlayhead: (adapter: PlaybackAdapter) => void;
 }
 
 export function useTimelinePlayerLoop({
@@ -36,6 +43,7 @@ export function useTimelinePlayerLoop({
   getAdapter,
   setCurrentTime,
   setIsPlaying,
+  iframeRef,
 }: UseTimelinePlayerLoopParams): UseTimelinePlayerLoopResult {
   const stopReverseLoop = useCallback(() => {
     cancelAnimationFrame(reverseRafRef.current);
@@ -55,8 +63,10 @@ export function useTimelinePlayerLoop({
         const rawLoopStart = inPoint !== null ? inPoint : 0;
         const loopEnd = rawLoopStart < rawLoopEnd ? rawLoopEnd : dur;
         const loopStart = rawLoopStart < rawLoopEnd ? rawLoopStart : 0;
+        const looping = usePlayerStore.getState().loopEnabled && dur > 0;
+        if (iframeRef.current) setFrameLoopStart(iframeRef.current, looping ? loopStart : null);
         if (time >= loopEnd) {
-          if (usePlayerStore.getState().loopEnabled && dur > 0) {
+          if (looping && !usePlayerStore.getState().playLocked) {
             // keepPlaying skips the adapter's implicit pause; play() below is then a no-op.
             adapter.seek(loopStart, { keepPlaying: true });
             liveTime.notify(loopStart);
@@ -75,11 +85,27 @@ export function useTimelinePlayerLoop({
       rafRef.current = requestAnimationFrame(tick);
     };
     rafRef.current = requestAnimationFrame(tick);
-  }, [rafRef, getAdapter, setCurrentTime, setIsPlaying]);
+  }, [rafRef, getAdapter, setCurrentTime, setIsPlaying, iframeRef]);
 
   const stopRAFLoop = useCallback(() => {
     cancelAnimationFrame(rafRef.current);
   }, [rafRef]);
 
-  return { startRAFLoop, stopRAFLoop, stopReverseLoop };
+  const stopPlayhead = useCallback(
+    (adapter: PlaybackAdapter) => {
+      const time = clampToDuration(adapter.getTime(), adapter.getDuration());
+      liveTime.notify(time);
+      setCurrentTime(time); // sync store so Split/Delete have accurate time
+    },
+    [setCurrentTime],
+  );
+  useMountEffect(() =>
+    onFrameStopped((iframe) => {
+      const stopped = iframe === iframeRef.current && !usePlayerStore.getState().isPlaying;
+      const adapter = stopped ? getAdapter() : null;
+      if (adapter) stopPlayhead(adapter);
+    }),
+  );
+
+  return { startRAFLoop, stopRAFLoop, stopReverseLoop, stopPlayhead };
 }

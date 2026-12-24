@@ -23,11 +23,11 @@ function renderInto(node: React.ReactElement) {
 }
 
 describe("PropertyPanelEmptyState — flat empty", () => {
-  it("shows the cursor glyph, headline, and the two shortcut rows", () => {
+  it("says how to select, and offers no action that needs a selection", () => {
     const { host, root } = renderInto(<PropertyPanelEmptyState flat multiSelectCount={0} />);
-    expect(host.textContent).toContain("Nothing selected");
-    expect(host.textContent).toContain("Record a gesture");
-    expect(host.textContent).toContain("Describe a change to the agent");
+    expect(host.textContent).toBe(
+      "Nothing selectedClick any element on the canvas to edit it, or drag to select several.",
+    );
     act(() => root.unmount());
   });
 });
@@ -96,9 +96,8 @@ describe("PropertyPanelEmptyState — flat multi-select", () => {
       />,
     );
     expect(host.querySelector('[data-flat-multiselect-group="true"]')).toBeNull();
-    // Hiding is visibility, and `data-hidden` on audio is what MUTES it — the
-    // timeline withholds the eye on an audio track for that reason, and this
-    // panel was the way back to the same write.
+    // Hiding is visibility, and `data-hidden` on audio is what mutes it; the
+    // timeline owns that write as a mute.
     expect(host.querySelector('[data-flat-multiselect-hide-all="true"]')).toBeNull();
     // The list still names what is selected; only the actions go.
     expect(host.textContent).toContain("2 elements selected");

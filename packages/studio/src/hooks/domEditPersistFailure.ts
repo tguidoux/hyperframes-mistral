@@ -1,5 +1,9 @@
 import type { DomEditSelection } from "../components/editor/domEditing";
-import { StudioSaveHttpError } from "../utils/studioSaveDiagnostics";
+import {
+  StudioSaveHttpError,
+  toastFailure,
+  type StudioToastFailure,
+} from "../utils/studioSaveDiagnostics";
 import type { PatchOperation } from "../utils/sourcePatcher";
 
 export class DomEditPersistUnresolvableError extends Error {
@@ -16,6 +20,15 @@ export class DomEditPersistUnsafeValueError extends Error {
     super(message);
     this.name = "DomEditPersistUnsafeValueError";
     this.alreadyToasted = options.alreadyToasted ?? false;
+  }
+}
+
+export class DomEditPersistPreparedWriteError extends Error {
+  readonly alreadyToasted = true;
+
+  constructor(targetPath: string) {
+    super(`The edit saved but its follow-up write to ${targetPath} did not`);
+    this.name = "DomEditPersistPreparedWriteError";
   }
 }
 
@@ -46,11 +59,20 @@ function getSelectionLabel(selection: DomEditPersistFailureSelection): string {
   return selection.label || selection.selector || selection.id || "this element";
 }
 
+export function wasAlreadyToasted(error: unknown): boolean {
+  return (
+    (error instanceof DomEditPersistUnsafeValueError ||
+      error instanceof DomEditPersistPreparedWriteError ||
+      error instanceof StudioSaveHttpError) &&
+    error.alreadyToasted
+  );
+}
+
 export function reportDomEditPersistFailure(
   selection: DomEditPersistFailureSelection,
   operations: PatchOperation[],
   error: unknown,
-  showToast: (message: string, tone?: "error" | "info") => void,
+  showToast: (message: string, tone?: "error" | "info", failure?: StudioToastFailure) => void,
 ): void {
   const detail = getErrorDetail(error);
   console.warn("[Studio] DOM edit persist failed", {
@@ -59,14 +81,13 @@ export function reportDomEditPersistFailure(
     error: detail,
   });
 
-  const wasAlreadyToasted =
-    (error instanceof DomEditPersistUnsafeValueError || error instanceof StudioSaveHttpError) &&
-    error.alreadyToasted;
-  if (wasAlreadyToasted) {
-    return;
-  }
+  if (wasAlreadyToasted(error)) return;
 
-  showToast(`Couldn't save "${getSelectionLabel(selection)}": ${detail}`, "error");
+  showToast(
+    `Couldn't save "${getSelectionLabel(selection)}": ${detail}`,
+    "error",
+    toastFailure("element", error),
+  );
 }
 
 export function warnDomEditPersistNoOp(

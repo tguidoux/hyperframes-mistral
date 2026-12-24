@@ -16,11 +16,22 @@
 // submodule so Windows builds don't emit backslash-separated paths (or worse,
 // drive-letter-prefixed artifacts from `resolve("/", ...)`).
 import { posix } from "path";
+import { cssUrlMatches, replaceMatches } from "./cssUrlScans.js";
+import { rewriteSrcsetUrls } from "./srcset.js";
 const { join, resolve, dirname } = posix;
 
-import { CSS_URL_RE, PATH_ATTRS, isNonRelativeUrl } from "./assetPaths.js";
+import {
+  PATH_ATTRS,
+  isNonRelativeUrl,
+  splitUrlSuffix,
+  decodeWellFormedEscapes,
+  encodeUrlPath,
+} from "./assetPaths.js";
 
 const isAbsoluteOrSpecial = isNonRelativeUrl;
+
+/** Gets the length a rebased path added over the authored one. */
+export type ChargeRebase = (addedBytes: number) => void;
 
 /**
  * Returns true only for paths that traverse up with `../`.
@@ -52,12 +63,6 @@ function needsRewrite(val: string): boolean {
  */
 export type AssetExists = (projectRelativePath: string) => boolean;
 
-/** Split `foo.png?v=2#frag` into its path and its `?`/`#` suffix. */
-function splitPathSuffix(value: string): [string, string] {
-  const marker = value.search(/[?#]/);
-  return marker === -1 ? [value, ""] : [value.slice(0, marker), value.slice(marker)];
-}
-
 /**
  * Rewrite a single relative path from a sub-composition's context to the
  * project root context.
@@ -72,20 +77,23 @@ export function rewriteAssetPath(
   compSrcPath: string,
   relativePath: string,
   assetExists?: AssetExists,
+  charge?: ChargeRebase,
 ): string {
   if (isAbsoluteOrSpecial(relativePath)) return relativePath;
   const compDir = dirname(compSrcPath);
   if (!compDir || compDir === ".") return relativePath;
-  if (!needsRewrite(relativePath)) {
-    if (!assetExists) return relativePath;
-    const [filePart, suffix] = splitPathSuffix(relativePath);
-    if (!filePart) return relativePath;
-    const sibling = resolve("/", join(compDir, filePart)).slice(1);
-    return assetExists(sibling) ? sibling + suffix : relativePath;
-  }
-  const resolved = join(compDir, relativePath);
-  const normalized = resolve("/", resolved).slice(1);
-  return normalized;
+  const { basePath, suffix } = splitUrlSuffix(relativePath);
+  const slashed = basePath.replace(/\\/g, "/");
+  if (!slashed || slashed.startsWith("/")) return relativePath;
+  const filePath = decodeWellFormedEscapes(slashed);
+  const siblingOf = (name: string) => resolve("/", join(compDir, name)).slice(1);
+  const sibling = needsRewrite(filePath)
+    ? siblingOf(filePath)
+    : [filePath, slashed].map(siblingOf).find((name) => assetExists?.(name));
+  if (sibling === undefined) return relativePath;
+  const rebased = encodeUrlPath(sibling) + suffix;
+  charge?.(rebased.length - relativePath.length);
+  return rebased;
 }
 
 /**
@@ -104,15 +112,22 @@ export function rewriteAssetPaths<T>(
   getAttr: (el: T, attr: string) => string | null | undefined,
   setAttr: (el: T, attr: string, value: string) => void,
   assetExists?: AssetExists,
+  charge?: ChargeRebase,
 ): void {
   for (const el of elements) {
     for (const attr of PATH_ATTRS) {
       const val = (getAttr(el, attr) || "").trim();
-      const rewritten = rewriteAssetPath(compSrcPath, val, assetExists);
+      const rewritten = rewriteAssetPath(compSrcPath, val, assetExists, charge);
       if (rewritten !== val) {
         setAttr(el, attr, rewritten);
       }
     }
+    const srcset = getAttr(el, "srcset");
+    if (!srcset) continue;
+    const rewritten = rewriteSrcsetUrls(srcset, (url) =>
+      rewriteAssetPath(compSrcPath, url, assetExists, charge),
+    );
+    if (rewritten !== srcset) setAttr(el, "srcset", rewritten);
   }
 }
 
@@ -125,6 +140,7 @@ export function rewriteInlineStyleAssetUrls<T>(
   getStyle: (el: T) => string | null | undefined,
   setStyle: (el: T, value: string) => void,
   assetExists?: AssetExists,
+  charge?: ChargeRebase,
 ): void {
   const compDir = dirname(compSrcPath);
   if (!compDir || compDir === ".") return;
@@ -132,7 +148,7 @@ export function rewriteInlineStyleAssetUrls<T>(
   for (const el of elements) {
     const style = getStyle(el);
     if (!style) continue;
-    const rewritten = rewriteCssAssetUrls(style, compSrcPath, assetExists);
+    const rewritten = rewriteCssAssetUrls(style, compSrcPath, assetExists, charge);
     if (rewritten !== style) {
       setStyle(el, rewritten);
     }
@@ -147,11 +163,12 @@ export function rewriteCssAssetUrls(
   cssText: string,
   compSrcPath: string,
   assetExists?: AssetExists,
+  charge?: ChargeRebase,
 ): string {
   if (!cssText) return cssText;
-  return cssText.replace(CSS_URL_RE, (full, quote: string, rawUrl: string) => {
+  return replaceMatches(cssText, cssUrlMatches(cssText), (full, quote, rawUrl) => {
     const urlValue = (rawUrl || "").trim();
-    const rewritten = rewriteAssetPath(compSrcPath, urlValue, assetExists);
+    const rewritten = rewriteAssetPath(compSrcPath, urlValue, assetExists, charge);
     if (rewritten === urlValue) return full;
     return `url(${quote || ""}${rewritten}${quote || ""})`;
   });

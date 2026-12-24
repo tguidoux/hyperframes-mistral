@@ -1,35 +1,36 @@
 ---
 title: "Background Emphasis Type"
 description: "Oversized low-contrast background word drifting slowly behind the subject — typography as texture"
+mode: "frame"
 ---
 
+import { CatalogDetail, CatalogSlot } from "/snippets/catalog-detail.jsx";
 import { InstallCommand } from "/snippets/install-command.jsx";
 
-<iframe
-  className="w-full aspect-video rounded-xl border-0 bg-zinc-100 dark:bg-zinc-800"
-  title="mk-emphasis-type preview"
-  loading="lazy"
-  srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;overflow:hidden;background:transparent}hyperframes-player{display:block;width:100%;height:100%}</style><script src="https://cdn.jsdelivr.net/npm/@hyperframes/player@latest/dist/hyperframes-player.global.js"><\/script></head><body><script>fetch("/public/catalog/components/mk-emphasis-type.json").then(function(r){return r.json()}).then(function(d){var p=document.createElement("hyperframes-player");p.setAttribute("srcdoc",d.html);p.setAttribute("controls","");p.setAttribute("autoplay","");p.setAttribute("loop","");p.setAttribute("muted","");p.setAttribute("poster","https://static.heygen.ai/hyperframes-oss/docs/images/catalog/components/mk-emphasis-type.png");document.body.appendChild(p)});<\/script></body></html>`}
-/>
+<div className="hf-ve-static-head not-prose">
+  <h1>Background Emphasis Type</h1>
+  <p>Oversized low-contrast background word drifting slowly behind the subject — typography as texture</p>
+  <div className="mt-4 flex flex-wrap items-center gap-3">
+    <a href="https://hyperframes.studio/agent?send=1&amp;src=docs-component-mk-emphasis-type&amp;prompt=Make%20a%20video%20with%20the%20Background%20Emphasis%20Type%20component" className="inline-flex items-center rounded-full bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-500 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200">Use this in Studio, free →</a>
+    <span className="text-sm text-zinc-600 dark:text-zinc-400">Opens Studio with this component in the prompt · no credit card</span>
+  </div>
+</div>
 
-## Install
+<CatalogDetail
+  previewSrc="/public/catalog/components/mk-emphasis-type.json"
+  compositionId="mk-emphasis-type"
+  compositionSrc="compositions/components/mk-emphasis-type.html"
+  title="Background Emphasis Type"
+  variables={[]}
+  meta={{"category":"Typography & Text","badge":"Stable","codeLines":97}}
+  attribution={{"path":"registry/components/mk-emphasis-type","tags":["typography","text-treatment","minimal"]}}
+  hasCode
+  rawUrl="https://raw.githubusercontent.com/heygen-com/hyperframes/main/registry/components/mk-emphasis-type/mk-emphasis-type.html"
+>
 
-<InstallCommand command="npx hyperframes add mk-emphasis-type" item="mk-emphasis-type" />
+<CatalogSlot slot="code">
 
-That writes one file: `compositions/components/mk-emphasis-type.html`.
-
-## Paste it into your composition
-
-Open `compositions/components/mk-emphasis-type.html` and copy what is inside into your own composition.
-
-A component has no size or duration of its own. It takes both from the composition
-you paste it into.
-
-## Source
-
-<Accordion title={`mk-emphasis-type.html`}>
-
-```html
+```html mk-emphasis-type.html
 <!doctype html>
 <html lang="en">
   <head>
@@ -129,7 +130,26 @@ you paste it into.
 </html>
 ```
 
-</Accordion>
+</CatalogSlot>
+
+<CatalogSlot slot="install">
+
+<InstallCommand command="npx hyperframes add mk-emphasis-type" item="mk-emphasis-type" />
+
+That writes one file: `compositions/components/mk-emphasis-type.html`.
+
+</CatalogSlot>
+
+</CatalogDetail>
+
+<div data-static-slot="docs" className="prose prose-gray dark:prose-invert">
+
+## Paste it into your composition
+
+Open `compositions/components/mk-emphasis-type.html` and copy what is inside into your own composition.
+
+A component has no size or duration of its own. It takes both from the composition
+you paste it into.
 
 {/* hf:generated-footer */}
 
@@ -138,5 +158,7 @@ Tagged `typography` `text-treatment` `minimal`.
 ## Related topics
 
 - [Browse the complete Catalog](/catalog)
-- [Add assets and Catalog items in Studio](/studio/assets-and-blocks)
-- [Build a richer composition](/go-further)
+- [Add assets and Catalog items in the browser editor](/studio/assets-and-blocks)
+- [Put blocks together into one video](/concepts/compositions)
+
+</div>

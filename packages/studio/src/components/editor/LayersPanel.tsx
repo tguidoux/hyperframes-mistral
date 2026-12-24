@@ -1,18 +1,37 @@
+import { useLivePreviewIframe } from "../../player/store/previewIframeStore";
+import { onPreviewContentReplaced, onPreviewRestoredInPlace } from "../../player/sceneSwap";
 import { memo, useState, useCallback, useEffect, useRef } from "react";
 import {
   collectDomEditLayerItems,
   getDomEditLayerKey,
+  liveLayerElement,
+  readHfId,
   resolveDomEditSelection,
   type DomEditLayerItem,
 } from "./domEditing";
-import { useStudioPlaybackContext, useStudioShellContext } from "../../contexts/StudioContext";
+import {
+  useStudioPlaybackContextOptional,
+  useStudioShellContextOptional,
+  type StudioPlaybackValue,
+  type StudioShellValue,
+} from "../../contexts/StudioContext";
 import { useDomEditContext } from "../../contexts/DomEditContext";
 import { usePlayerStore, liveTime } from "../../player";
 import {
   findMatchingTimelineElementId,
   resolveTimelineSelectionSeekTime,
 } from "../../utils/studioHelpers";
-import { Layers } from "../../icons/SystemIcons";
+import {
+  Film,
+  Folder,
+  ImageIcon,
+  Layers,
+  Music,
+  Square,
+  Type,
+  Vector,
+} from "../../icons/SystemIcons";
+import { isCompositionHost, layerKindOf } from "./layerKind";
 import { useLayerDrag, isLayerDraggable, type LayerReorderEvent } from "./useLayerDrag";
 import { getVisibleLayers, sortLayersByZIndex } from "./layersPanelSort";
 import { deriveTimelineStoreKey } from "../../player/lib/timelineElementHelpers";
@@ -22,42 +41,30 @@ import { zReorderCoalesceKey } from "../../hooks/useElementLifecycleOps";
 import { useLayerReorderTimelineMirror } from "../nle/useCanvasZOrderTimelineMirror";
 import { runZLaneGesture } from "../nle/zLaneGesture";
 import { useLayerRevealOverride } from "./useLayerRevealOverride";
+import { previewFrameOpaque } from "../../player/lib/previewChannel";
+import { describePreviewElements, editPreviewElement } from "../../player/lib/previewElements";
+import {
+  collectPreviewLayerRows,
+  layerDataAttribute,
+  previewStackingFamily,
+} from "./previewLayers";
+import { resolvePreviewSelection, selectionDataAttribute } from "./previewSelection";
 
 // Rows this panel renders before it stops. A display budget, not a document limit.
 const LAYERS_PANEL_MAX_ROWS = 80;
 
-const TAG_ICONS: Record<string, string> = {
-  video: "Vi",
-  audio: "Au",
-  img: "Im",
-  svg: "Sv",
-  canvas: "Cn",
-  div: "Di",
-  section: "Se",
-  span: "Sp",
-  p: "P",
-  h1: "H1",
-  h2: "H2",
-  h3: "H3",
-  h4: "H4",
-  h5: "H5",
-  h6: "H6",
-  a: "A",
-  button: "Bt",
-  ul: "Ul",
-  ol: "Ol",
-  li: "Li",
-  style: "St",
-  template: "Te",
-};
+const [CARET, ICON, GAP] = [16, 20, 6];
+const CHILD_INDENT = CARET + GAP + ICON + GAP;
 
-function getTagBadge(tagName: string): string {
-  return TAG_ICONS[tagName] ?? tagName.slice(0, 2).toUpperCase();
-}
-
-function isCompositionHost(el: HTMLElement): boolean {
-  return el.hasAttribute("data-composition-src") || el.hasAttribute("data-composition-file");
-}
+const KIND_ICON = {
+  image: ImageIcon,
+  video: Film,
+  audio: Music,
+  vector: Vector,
+  group: Folder,
+  text: Type,
+  shape: Square,
+} as const;
 
 /**
  * A trailing-rAF + cooldown throttle: `invoke` runs `run` at most once per
@@ -91,11 +98,47 @@ interface CollapsedState {
   [key: string]: boolean;
 }
 
+/** Studio state the panel reads; passed by hosts outside Studio's providers. Keep previewIframeRef stable;
+ * a host with its own player calls announcePreviewDocumentLoaded on each new page, or bumps refreshKey. */
+export type LayersPanelHost = Pick<
+  StudioShellValue,
+  "previewIframeRef" | "activeCompPath" | "showToast"
+> &
+  Pick<StudioPlaybackValue, "timelineElements" | "isPlaying"> &
+  Partial<Pick<StudioPlaybackValue, "refreshKey" | "compositionLoading">>;
+
+function useLayersPanelHost(host: LayersPanelHost | undefined): LayersPanelHost {
+  const shell = useStudioShellContextOptional();
+  const playback = useStudioPlaybackContextOptional();
+  if (host) return host;
+  if (!shell || !playback) {
+    throw new Error("LayersPanel needs a host prop outside Studio's shell and playback providers");
+  }
+  return { ...shell, ...playback };
+}
+
 // fallow-ignore-next-line complexity
-export const LayersPanel = memo(function LayersPanel() {
-  const { previewIframeRef, activeCompPath, showToast } = useStudioShellContext();
-  const { refreshKey, compositionLoading, timelineElements, isPlaying } =
-    useStudioPlaybackContext();
+const layerTimelineKey = (
+  l: Pick<DomEditLayerItem, "id" | "element" | "selector" | "selectorIndex" | "sourceFile">,
+) =>
+  deriveTimelineStoreKey({
+    domId: l.id,
+    hfId: readHfId(l.element),
+    selector: l.selector,
+    selectorIndex: l.selectorIndex,
+    sourceFile: l.sourceFile,
+  });
+
+export const LayersPanel = memo(function LayersPanel({ host }: { host?: LayersPanelHost }) {
+  const {
+    previewIframeRef,
+    activeCompPath,
+    showToast,
+    refreshKey,
+    compositionLoading,
+    timelineElements,
+    isPlaying,
+  } = useLayersPanelHost(host);
   const currentTime = usePlayerStore((s) => s.currentTime);
   // Flashless z commits (canvas menu, timeline lane-drag z-sync) mutate iframe
   // z-indexes with no reload and no refreshKey bump — while paused, nothing
@@ -122,9 +165,27 @@ export const LayersPanel = memo(function LayersPanel() {
 
   const isMasterView = !activeCompPath || activeCompPath === "index.html";
 
+  const livePreviewIframe = useLivePreviewIframe();
+  // The opaque read in flight; `again` holds a refresh that arrived meanwhile, run once it settles.
+  const opaqueRead = useRef<{ again: boolean } | null>(null);
   const collectLayers = useCallback(() => {
     const iframe = previewIframeRef.current;
     if (!iframe) return;
+    if (previewFrameOpaque(iframe)) {
+      if (opaqueRead.current) return void (opaqueRead.current.again = true);
+      const read = { again: false };
+      opaqueRead.current = read;
+      const scope = { activeCompositionPath: activeCompPath, activeGroupElement };
+      void collectPreviewLayerRows(iframe, scope, LAYERS_PANEL_MAX_ROWS).then((reply) => {
+        if (opaqueRead.current !== read) return;
+        opaqueRead.current = null;
+        // A reload took the drilled-into group; leave it as same-origin does below.
+        if (reply?.missingGroup) return setActiveGroupElement(null);
+        if (reply) setLayers(sortLayersByZIndex(reply.items));
+        if (read.again) collectLayers();
+      });
+      return;
+    }
     let doc: Document | null = null;
     try {
       doc = iframe.contentDocument;
@@ -151,8 +212,9 @@ export const LayersPanel = memo(function LayersPanel() {
   }, [previewIframeRef, activeCompPath, isMasterView, activeGroupElement, setActiveGroupElement]);
 
   useEffect(() => {
+    opaqueRead.current = null;
     collectLayers();
-  }, [collectLayers, refreshKey, zEditVersion]);
+  }, [collectLayers, refreshKey, zEditVersion, livePreviewIframe]);
 
   useEffect(() => {
     const iframe = previewIframeRef.current;
@@ -161,53 +223,46 @@ export const LayersPanel = memo(function LayersPanel() {
       prevDocVersionRef.current += 1;
       collectLayers();
     };
-    iframe.addEventListener("load", handleLoad);
-    return () => iframe.removeEventListener("load", handleLoad);
-  }, [previewIframeRef, collectLayers]);
+    const stops = [
+      onPreviewContentReplaced(iframe, handleLoad),
+      onPreviewRestoredInPlace(iframe, collectLayers),
+    ];
+    return () => stops.forEach((stop) => stop());
+  }, [previewIframeRef, livePreviewIframe, collectLayers]);
 
   useEffect(() => {
-    if (!compositionLoading) {
-      const timer = setTimeout(collectLayers, 100);
-      return () => clearTimeout(timer);
-    }
+    if (compositionLoading) return;
+    const timer = setTimeout(collectLayers, 100);
+    return () => clearTimeout(timer);
   }, [compositionLoading, collectLayers]);
-
-  // Subscribe to liveTime so the panel refreshes during scrubbing.
-  // liveTime bypasses React state (no re-renders per frame), so a plain
-  // usePlayerStore(s => s.currentTime) subscription never fires while the
-  // RAF loop is running.  Throttle with a trailing rAF + 100 ms cooldown to
-  // avoid a collectLayers call on every animation frame.
+  const wasPlayingRef = useRef(isPlaying);
   useEffect(() => {
+    if (wasPlayingRef.current && !isPlaying) collectLayers();
+    wasPlayingRef.current = isPlaying;
+    if (isPlaying) return;
     const throttle = createRafThrottle(collectLayers, 100);
-    const unsubscribe = liveTime.subscribe(throttle.invoke);
+    const stop = liveTime.subscribe(throttle.invoke);
     return () => {
-      unsubscribe();
+      stop();
       throttle.cancel();
     };
-  }, [collectLayers]);
+  }, [collectLayers, isPlaying]);
 
   const resolveSelection = useCallback(
-    (layer: DomEditLayerItem) => {
-      // Re-find the element from the live DOM — layer.element may be stale
-      // after soft reload (which replaces scripts without reloading the iframe).
-      let el = layer.element;
-      if (!el.isConnected) {
-        const iframe = previewIframeRef.current;
-        const doc = iframe?.contentDocument;
-        if (doc) {
-          const found =
-            (layer.id ? doc.getElementById(layer.id) : null) ??
-            (layer.hfId ? doc.querySelector(`[data-hf-id="${CSS.escape(layer.hfId)}"]`) : null) ??
-            doc.getElementById(layer.key);
-          if (found instanceof HTMLElement) el = found;
-        }
-      }
-      return resolveDomEditSelection(el, {
+    async (layer: DomEditLayerItem) => {
+      const iframe = previewIframeRef.current;
+      const options = {
         activeCompositionPath: activeCompPath,
         isMasterView,
         preferClipAncestor: false,
         activeGroupElement,
-      });
+      };
+      if (layer.preview && iframe) {
+        const [described] = (await describePreviewElements(iframe, [layer.preview.handle])) ?? [];
+        return described ? resolvePreviewSelection(iframe, described, options) : null;
+      }
+      const el = liveLayerElement(layer, iframe?.contentDocument, activeCompPath);
+      return resolveDomEditSelection(el, options);
     },
     [activeCompPath, isMasterView, previewIframeRef, activeGroupElement],
   );
@@ -217,7 +272,8 @@ export const LayersPanel = memo(function LayersPanel() {
       const selection = await resolveSelection(layer);
       if (!selection) return;
 
-      let matchedId = findMatchingTimelineElementId(selection, timelineElements);
+      const scope = activeCompPath || "index.html";
+      let matchedId = findMatchingTimelineElementId(selection, timelineElements, scope);
 
       if (!matchedId) {
         const sourceFile = selection.sourceFile ?? "index.html";
@@ -242,7 +298,7 @@ export const LayersPanel = memo(function LayersPanel() {
         }
       }
     },
-    [currentTime, resolveSelection, timelineElements],
+    [activeCompPath, currentTime, resolveSelection, timelineElements],
   );
 
   const handleSelectLayer = useCallback(
@@ -264,7 +320,7 @@ export const LayersPanel = memo(function LayersPanel() {
   const handleLayerDoubleClick = useCallback(
     async (layer: DomEditLayerItem) => {
       const selection = await resolveSelection(layer);
-      if (selection?.element.hasAttribute("data-hf-group")) {
+      if (selection && selectionDataAttribute(selection, "data-hf-group") !== null) {
         setActiveGroupElement(selection.element);
       } else {
         await handleSelectLayer(layer);
@@ -291,22 +347,17 @@ export const LayersPanel = memo(function LayersPanel() {
   }, []);
 
   // fallow-ignore-next-line complexity
-  const handleReorder = useCallback(
-    (event: LayerReorderEvent) => {
-      const { siblingLayers, fromIndex, toIndex } = event;
-      const reordered = [...siblingLayers];
-      const [moved] = reordered.splice(fromIndex, 1);
-      reordered.splice(toIndex, 0, moved);
-
-      // Panel order is top-first (sortLayersByZIndex: z desc, later-DOM-first),
-      // so the desired RENDER order (bottom→top) is the reverse. The minimal
-      // resolver (shared with the canvas z-menu) then writes one between-z
-      // value when a strict gap exists, band-safe renumber otherwise — instead
-      // of the old computeReorderZValues stamp of every sibling.
-      const desiredBottomToTop = [...reordered].reverse();
+  const commitReorder = useCallback(
+    (
+      siblingLayers: DomEditLayerItem[],
+      moved: DomEditLayerItem,
+      desiredBottomToTop: DomEditLayerItem[],
+      family?: NonNullable<Awaited<ReturnType<typeof previewStackingFamily>>>,
+    ) => {
       const patches = resolveZOrderReposition(
         moved.element,
         desiredBottomToTop.map((l) => l.element),
+        family?.entries,
       );
       if (!patches || patches.length === 0) return; // paint order unchanged
 
@@ -326,49 +377,38 @@ export const LayersPanel = memo(function LayersPanel() {
         // node, exactly like the canvas menu's siblingZIndexEntry. Un-targetable
         // nodes get a live-only style write (reverts on reload).
         const layer = layerByElement.get(patch.element);
-        const id = layer?.id ?? (patch.element.id || undefined);
-        const selector = layer?.selector ?? buildStableSelector(patch.element);
+        const sealed = family?.identities.get(patch.element);
+        const id = layer?.id ?? (sealed ? sealed.id : patch.element.id || undefined);
+        const selector =
+          layer?.selector ?? (sealed ? sealed.selector : buildStableSelector(patch.element));
         if (!id && !selector) {
-          patch.element.style.zIndex = String(patch.zIndex);
+          const zIndex = String(patch.zIndex);
+          const iframe = previewIframeRef.current;
+          if (!sealed) patch.element.style.zIndex = zIndex;
+          else if (iframe)
+            editPreviewElement(iframe, sealed.handle, { styles: [["z-index", zIndex]] });
           continue;
         }
-        const sourceFile = layer?.sourceFile ?? moved.sourceFile;
-        entries.push({
+        const sourceFile = layer?.sourceFile ?? sealed?.sourceFile ?? moved.sourceFile;
+        const selectorIndex = layer?.selectorIndex ?? sealed?.selectorIndex;
+        const entry = {
           element: patch.element,
           zIndex: patch.zIndex,
           id,
           selector,
-          selectorIndex: layer?.selectorIndex,
+          selectorIndex,
           sourceFile,
-          key: deriveTimelineStoreKey({
-            domId: id,
-            selector,
-            selectorIndex: layer?.selectorIndex,
-            sourceFile,
-          }),
-        });
+        };
+        entries.push({ ...entry, key: layerTimelineKey(entry) });
       }
       if (entries.length === 0) return;
 
       // ONE undo entry for the whole gesture: the z persist and the timeline
       // lane mirror below share this per-gesture-unique key (same contract as
-      // the canvas menu's wiring in PreviewOverlays).
+      // the canvas menu's wiring in ConnectedDomEditOverlay).
       const coalesceKey = zReorderCoalesceKey(entries, "layer-drag");
-      const desiredOrderKeys = desiredBottomToTop.map(
-        (l) =>
-          deriveTimelineStoreKey({
-            domId: l.id,
-            selector: l.selector,
-            selectorIndex: l.selectorIndex,
-            sourceFile: l.sourceFile,
-          }) ?? null,
-      );
-      const movedKey = deriveTimelineStoreKey({
-        domId: moved.id,
-        selector: moved.selector,
-        selectorIndex: moved.selectorIndex,
-        sourceFile: moved.sourceFile,
-      });
+      const desiredOrderKeys = desiredBottomToTop.map((l) => layerTimelineKey(l) ?? null);
+      const movedKey = layerTimelineKey(moved);
       // One serialized z→lane transaction (shared queue with the canvas
       // z-order menu): the mirror runs only after a DURABLE z persist, and
       // rapid successive gestures cannot interleave phases — see
@@ -379,7 +419,25 @@ export const LayersPanel = memo(function LayersPanel() {
           mirrorLayerReorderToTimeline({ selectionKey: movedKey, desiredOrderKeys, coalesceKey }),
       }).catch(() => undefined);
     },
-    [handleDomZIndexReorderCommit, mirrorLayerReorderToTimeline],
+    [handleDomZIndexReorderCommit, mirrorLayerReorderToTimeline, previewIframeRef],
+  );
+
+  const handleReorder = useCallback(
+    (event: LayerReorderEvent) => {
+      const { siblingLayers, fromIndex, toIndex } = event;
+      const reordered = [...siblingLayers];
+      const [moved] = reordered.splice(fromIndex, 1);
+      reordered.splice(toIndex, 0, moved);
+      // Panel order is top-first (z desc, later-DOM-first): render order is its reverse.
+      const desiredBottomToTop = [...reordered].reverse();
+      const iframe = previewIframeRef.current;
+      if (!moved.preview || !iframe) return commitReorder(siblingLayers, moved, desiredBottomToTop);
+      void previewStackingFamily(iframe, moved.preview.handle, activeCompPath).then((family) => {
+        if (family?.locked) return showToast("This layer can't be reordered", "info");
+        if (family) commitReorder(siblingLayers, moved, desiredBottomToTop, family);
+      });
+    },
+    [commitReorder, previewIframeRef, activeCompPath, showToast],
   );
 
   const selectedKey = domEditSelection ? getDomEditLayerKey(domEditSelection) : null;
@@ -422,7 +480,7 @@ export const LayersPanel = memo(function LayersPanel() {
       </div>
       <div
         ref={scrollContainerRef}
-        className="relative min-h-0 flex-1 overflow-y-auto py-1"
+        className="relative min-h-0 flex-1 select-none overflow-y-auto py-1"
         onPointerMove={handleContainerPointerMove}
         onPointerUp={handleContainerPointerUp}
         onPointerCancel={handleContainerPointerUp}
@@ -431,7 +489,7 @@ export const LayersPanel = memo(function LayersPanel() {
           <button
             type="button"
             onClick={() => setActiveGroupElement(null)}
-            className="flex w-full items-center gap-1.5 px-2 py-1 text-left text-[11px] text-panel-text-3 hover:bg-panel-hover/40 hover:text-panel-text-1"
+            className="mx-1 flex w-[calc(100%-0.5rem)] items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] text-panel-text-3 hover:bg-panel-hover/40 hover:text-panel-text-1"
           >
             <span aria-hidden="true">←</span>
             <span className="truncate">
@@ -445,7 +503,18 @@ export const LayersPanel = memo(function LayersPanel() {
           const draggable = isLayerDraggable(layer);
           const isCollapsed = collapsed[layer.key] ?? false;
           const hasChildren = layer.childCount > 0;
-          const isCompHost = isCompositionHost(layer.element);
+          const isCompHost = layer.preview
+            ? layerDataAttribute(layer, "data-composition-src") !== null ||
+              layerDataAttribute(layer, "data-composition-file") !== null
+            : isCompositionHost(layer.element);
+          const kind = layer.preview?.kind ?? layerKindOf(layer.element, hasChildren);
+          const KindIcon = KIND_ICON[kind];
+          const kindName = kind[0].toUpperCase() + kind.slice(1);
+          const hint = draggable
+            ? layerDataAttribute(layer, "data-hf-group") !== null
+              ? "Double-click to enter group"
+              : undefined
+            : "This layer can't be reordered";
 
           return (
             <div
@@ -463,21 +532,15 @@ export const LayersPanel = memo(function LayersPanel() {
                   handleSelectLayer(layer);
                 }
               }}
-              className={`group flex w-full items-center gap-1.5 px-2 py-1 text-left transition-colors ${
+              className={`group mx-1 flex items-center gap-1.5 rounded-md px-2 py-1 text-left transition-colors ${
                 isDragged
                   ? "opacity-40"
                   : selected
-                    ? "bg-panel-accent/14 text-panel-accent"
+                    ? "bg-panel-accent/14 text-accent-ink"
                     : "text-panel-text-2 hover:bg-panel-hover/40 hover:text-panel-text-1"
               } ${dragKey ? "cursor-grabbing" : "cursor-pointer"}`}
-              style={{ paddingLeft: 8 + layer.depth * 16 }}
-              title={
-                draggable
-                  ? layer.element.hasAttribute("data-hf-group")
-                    ? "Double-click to enter group"
-                    : undefined
-                  : "This layer can't be reordered"
-              }
+              style={{ paddingLeft: 8 + layer.depth * CHILD_INDENT }}
+              title={hint}
             >
               {hasChildren ? (
                 <button
@@ -485,7 +548,7 @@ export const LayersPanel = memo(function LayersPanel() {
                   onClick={(e) => toggleCollapse(layer.key, e)}
                   aria-expanded={!isCollapsed}
                   aria-label={isCollapsed ? "Expand children" : "Collapse children"}
-                  className="relative flex h-4 w-4 flex-shrink-0 items-center justify-center rounded text-neutral-500 hover:text-neutral-300 before:absolute before:-inset-1.5 before:content-['']"
+                  className="relative flex h-4 w-4 shrink-0 items-center justify-center rounded-sm text-neutral-500 hover:text-neutral-300 before:absolute before:-inset-1.5 before:content-['']"
                 >
                   <svg
                     width="8"
@@ -497,19 +560,19 @@ export const LayersPanel = memo(function LayersPanel() {
                     <path d="M2 1l4 3-4 3z" />
                   </svg>
                 </button>
-              ) : (
-                <span className="w-4 flex-shrink-0" />
-              )}
+              ) : null}
               <span
-                className={`flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-[8px] font-bold uppercase ${
+                data-layer-kind={kind}
+                title={hint ? `${kindName} · ${hint}` : kindName}
+                className={`flex h-5 w-5 shrink-0 items-center justify-center rounded ${
                   selected
-                    ? "bg-panel-accent/18 text-panel-accent"
+                    ? "bg-panel-accent/18 text-accent-ink"
                     : isCompHost
-                      ? "bg-panel-accent/40 text-panel-accent"
+                      ? "bg-on text-accent-ink"
                       : "bg-panel-hover text-panel-text-4"
                 }`}
               >
-                {getTagBadge(layer.tagName)}
+                <KindIcon size={12} />
               </span>
               <span className="min-w-0 flex-1 truncate text-[11px]">{layer.label}</span>
               {hasChildren && (

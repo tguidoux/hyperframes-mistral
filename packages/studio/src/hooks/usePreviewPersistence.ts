@@ -4,34 +4,50 @@ import {
   installStudioManualEditSeekReapply,
   reapplyPositionEditsAfterSeek,
 } from "../components/editor/manualEdits";
+import {
+  afterStudioManualEditGestures,
+  isStudioManualEditGestureLiveIn,
+} from "../components/editor/manualEditGesture";
 import { STUDIO_MOTION_PATH } from "../components/editor/studioMotion";
-import type { EditHistoryKind } from "../utils/editHistory";
-import { createDomEditSaveQueue, type DomEditSaveDrainResult } from "../utils/domEditSaveQueue";
+import { gestureDocumentOf } from "../components/editor/previewSelection";
+import { markScenesStale } from "../player/sceneSwap";
+import {
+  createDomEditSaveQueue,
+  type DomEditSaveDrainResult,
+  type DomEditSaveQueueOpenEvent,
+} from "../utils/domEditSaveQueue";
 import {
   flushStudioPendingEdits,
+  hasStudioPendingEdits,
+  studioEditPutBack,
   type StudioPendingEditsDrainResult,
 } from "../utils/studioPendingEdits";
 import { trackStudioEvent } from "../utils/studioTelemetry";
-import { applyUndoRestoreToPreview, type UndoRestoreFile } from "../utils/gsapUndoRestore";
+import {
+  applyUndoRestoreToPreview,
+  readUndoNestedFiles,
+  showRestoreInPlace,
+  type RestoreFiles,
+} from "../utils/gsapUndoRestore";
+import { settleNestedReads } from "../utils/gsapSoftReload";
+import { readProjectFileContent } from "../utils/studioFileHistory";
 import { usePlayerStore } from "../player";
-import { syncStoredAutomationFromPreview } from "../player/lib/automationStoreSync";
+import {
+  syncStoredAutomationFromFrame,
+  syncStoredAutomationFromPreview,
+} from "../player/lib/automationStoreSync";
+import type { RecordEditInput } from "../utils/studioFileHistory";
 
 /** The restore payload the undo/redo preview-sync consumes (from the history store). */
 interface HistoryPreviewRestore {
   paths?: string[];
-  files?: Record<string, UndoRestoreFile>;
+  files?: RestoreFiles;
+  revision?: number;
 }
 
 // ── Types ──
 
-interface RecordEditInput {
-  label: string;
-  kind: EditHistoryKind;
-  coalesceKey?: string;
-  files: Record<string, { before: string; after: string }>;
-}
-
-interface UsePreviewPersistenceParams {
+export interface UsePreviewPersistenceParams {
   showToast: (message: string, tone?: "error" | "info") => void;
   readOptionalProjectFile: (path: string) => Promise<string>;
   writeProjectFile: (path: string, content: string) => Promise<void>;
@@ -40,6 +56,18 @@ interface UsePreviewPersistenceParams {
   activeCompPathRef: React.MutableRefObject<string | null>;
   /** Called to reload the preview after undo/redo or external file changes. */
   reloadPreview: () => void;
+}
+
+function saveQueuePaused(event: DomEditSaveQueueOpenEvent): string {
+  trackStudioEvent("save_queue_paused", {
+    source: "dom_edit",
+    ...event.errorCodes,
+    status_code: event.statusCode,
+    consecutive_failures: event.consecutiveFailures,
+  });
+  return event.statusCode === 409
+    ? "Save paused: this file changed elsewhere. Reload and review the latest version before reapplying your edit."
+    : "Auto-save is paused. Check your connection.";
 }
 
 function readIframeDocument(iframe: HTMLIFrameElement): Document | null {
@@ -72,8 +100,10 @@ export async function drainStudioSaveQueues(
   waitForDomQueue: () => Promise<DomEditSaveDrainResult>,
 ): Promise<StudioPendingEditsDrainResult | DomEditSaveDrainResult> {
   const pending = await flushPendingFields();
-  if (pending.status !== "clean") return pending;
-  return waitForDomQueue();
+  if (pending.status === "clean") return waitForDomQueue();
+  if (pending.status !== "failed" || !studioEditPutBack(pending.error)) return pending;
+  const queue = await waitForDomQueue();
+  return queue.status === "clean" ? pending : queue;
 }
 
 // fallow-ignore-next-line complexity
@@ -95,6 +125,11 @@ async function clearLegacyStudioMotionFile(
 }
 
 // ── Hook ──
+
+const projectFileReader = (projectId: string | null) => (path: string) =>
+  projectId
+    ? readProjectFileContent(projectId, path)
+    : Promise.reject(new Error("No project is open to read nested files from."));
 
 export function usePreviewPersistence({
   showToast,
@@ -120,18 +155,9 @@ export function usePreviewPersistence({
   if (!domEditSaveQueueRef.current) {
     domEditSaveQueueRef.current = createDomEditSaveQueue({
       onOpen: (event) => {
-        const message =
-          event.statusCode === 409
-            ? "Save paused: this file changed elsewhere. Reload and review the latest version before reapplying your edit."
-            : "Auto-save is paused. Check your connection.";
+        const message = saveQueuePaused(event);
         setDomEditSaveQueuePaused(message);
         showToastRef.current(message, "error");
-        trackStudioEvent("save_queue_paused", {
-          source: "dom_edit",
-          error_message: event.errorMessage,
-          status_code: event.statusCode,
-          consecutive_failures: event.consecutiveFailures,
-        });
       },
       onReset: () => {
         setDomEditSaveQueuePaused(null);
@@ -155,6 +181,12 @@ export function usePreviewPersistence({
     const result = await drainPendingDomEditSaves();
     if (result.status !== "clean") throw result.error;
   }, [drainPendingDomEditSaves]);
+
+  const settlePendingEdits = useCallback(async (): Promise<void> => {
+    const queued = domEditSaveQueueRef.current?.waitForIdle();
+    await flushStudioPendingEdits({ onlyCurrent: true });
+    await queued;
+  }, []);
 
   const resetDomEditSaveQueueBreaker = useCallback(() => {
     domEditSaveQueueRef.current?.reset();
@@ -187,6 +219,12 @@ export function usePreviewPersistence({
 
   // ── Sync preview after undo/redo ──
 
+  // Undo never repaints under a live gesture; the preview reloads once the last one ends.
+  const heldPreviewDoc = useCallback(() => {
+    const doc = gestureDocumentOf(previewIframeRef.current);
+    return doc && isStudioManualEditGestureLiveIn(doc) ? doc : null;
+  }, [previewIframeRef]);
+
   const syncHistoryPreviewAfterApply = useCallback(
     async (restore: HistoryPreviewRestore) => {
       // Prefer an in-place soft reload for a soft-reloadable restore (the change
@@ -196,32 +234,64 @@ export function usePreviewPersistence({
       // attributes onto the live DOM and re-runs the timeline at the SAME playhead,
       // falling back to reloadPreview for anything structural (split/delete undo),
       // multi-file, sub-comp, or a permanent soft-reload failure.
+      const nestedFiles = await settleNestedReads(
+        readUndoNestedFiles(
+          previewIframeRef.current,
+          activeCompPathRef.current,
+          restore.files,
+          projectFileReader(usePlayerStore.getState().timelineProjectId),
+        ),
+      );
+      const held = heldPreviewDoc();
+      if (held) {
+        const paths = restore.paths ?? Object.keys(restore.files ?? {});
+        afterStudioManualEditGestures(held, () => {
+          markScenesStale(previewIframeRef.current, paths);
+          reloadPreview();
+        });
+        return;
+      }
       const strategy = applyUndoRestoreToPreview(
         previewIframeRef.current,
         activeCompPathRef.current,
         restore.files,
         usePlayerStore.getState().currentTime,
         reloadPreview,
+        nestedFiles,
+        restore.revision,
       );
-      if (strategy === "full") {
-        const player = usePlayerStore.getState();
-        player.setElements([]);
-        player.setSelectedElementId(null);
-        player.setTimelineReady(false);
-        return;
-      }
+      if (strategy === "full") return;
       // A soft restore patched the reverted attributes onto the live preview, but the
       // player store keeps its own copy and that copy is what the automation lanes
       // draw — so without this an undone envelope edit stayed invisible until a
-      // reload. The full path above clears the store and waits for discovery instead.
-      syncStoredAutomationFromPreview(previewIframeRef.current?.contentDocument ?? null);
+      // reload. The full path above waits for the reloaded preview to report instead.
+      syncStoredAutomationFromFrame(previewIframeRef.current);
     },
-    [previewIframeRef, activeCompPathRef, reloadPreview],
+    [previewIframeRef, activeCompPathRef, reloadPreview, heldPreviewDoc],
+  );
+
+  // A restore the server has not confirmed yet: in place now, or not at all. A GSAP script re-run is not
+  // synchronous, and a pending save would land under it.
+  const showHistoryRestoreNow = useCallback(
+    (files: RestoreFiles): (() => void) | null => {
+      if (!domEditSaveQueueRef.current?.isIdle() || hasStudioPendingEdits() || heldPreviewDoc())
+        return null;
+      const iframe = previewIframeRef.current;
+      const now = () => usePlayerStore.getState().currentTime;
+      const putBack = showRestoreInPlace(iframe, activeCompPathRef.current, files, now());
+      if (!putBack) return null;
+      return () => {
+        if (!heldPreviewDoc() && putBack(now()))
+          syncStoredAutomationFromPreview(iframe?.contentDocument ?? null);
+        else void syncHistoryPreviewAfterApply({ paths: Object.keys(files) });
+      };
+    },
+    [previewIframeRef, activeCompPathRef, syncHistoryPreviewAfterApply, heldPreviewDoc],
   );
 
   // ── Migrate legacy studio-motion.json ──
   // Projects that used the old JSON-file approach may still have a populated
-  // `.hyperframes/studio-motion.json`. The studio no longer reads from it, but
+  // studio-motion.json in the project's .hyperframes folder. The studio no longer reads it, but
   // the legacy render-script injection in `preview.ts` / `vite.studioMotion.ts`
   // could still fire alongside the new seek-reapply runtime. Empty the file so
   // the legacy codepath no-ops.
@@ -236,10 +306,12 @@ export function usePreviewPersistence({
     queueDomEditSave,
     drainPendingDomEditSaves,
     waitForPendingDomEditSaves,
+    settlePendingEdits,
     domEditSaveQueuePaused,
     resetDomEditSaveQueueBreaker,
     applyCurrentStudioManualEditsToPreview,
     applyStudioManualEditsToPreview,
     syncHistoryPreviewAfterApply,
+    showHistoryRestoreNow,
   };
 }

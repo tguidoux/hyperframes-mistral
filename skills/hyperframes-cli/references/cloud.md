@@ -41,15 +41,15 @@ npx hyperframes doctor    # checks and reports what's missing
 
 ## Render options
 
-| Flag                   | Default                     | Meaning                                                                                                                        |
-| ---------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `--fps`                | `30`                        | Frames per second, 1–240.                                                                                                      |
-| `--quality`            | `standard`                  | `draft`, `standard`, or `high` (affects CRF/encoding preset).                                                                  |
-| `--format`             | `mp4`                       | `mp4`, `webm`, or `mov` (webm/mov carry alpha).                                                                                |
-| `--resolution`         | `1080p`                     | `1080p` or `4k`.                                                                                                               |
-| `--aspect-ratio`       | auto                        | `16:9`, `9:16`, or `1:1`. Auto from a local project's `data-width`/`data-height`.                                              |
-| `--composition` / `-c` | `index.html`                | Entry HTML file.                                                                                                               |
-| `--output` / `-o`      | `renders/output.mp4`        | Output destination.                                                                                                            |
+| Flag                   | Default              | Meaning                                                                           |
+| ---------------------- | -------------------- | --------------------------------------------------------------------------------- |
+| `--fps`                | `30`                 | Frames per second, 1–240.                                                         |
+| `--quality`            | `standard`           | `draft`, `standard`, or `high` (affects CRF/encoding preset).                     |
+| `--format`             | `mp4`                | `mp4`, `webm`, or `mov` (webm/mov carry alpha).                                   |
+| `--resolution`         | `1080p`              | `1080p` or `4k`.                                                                  |
+| `--aspect-ratio`       | auto                 | `16:9`, `9:16`, or `1:1`. Auto from a local project's `data-width`/`data-height`. |
+| `--composition` / `-c` | `index.html`         | Entry HTML file.                                                                  |
+| `--output` / `-o`      | `renders/output.mp4` | Output destination.                                                               |
 
 ```bash
 npx hyperframes render . \
@@ -61,7 +61,7 @@ npx hyperframes render --quality high --fps 60
 
 ## Templates and variables
 
-Local rendering supports [composition variables](../../hyperframes-core/references/variables-and-media.md#variables): declare `data-composition-variables` on the composition, then fill them at render time.
+Local rendering supports [composition variables](../../hyperframes/references/format.md#variables): declare `data-composition-variables` on the composition, then fill them at render time.
 
 ```bash
 npx hyperframes render --variables '{"title":"Q4 Recap","theme":"dark"}'

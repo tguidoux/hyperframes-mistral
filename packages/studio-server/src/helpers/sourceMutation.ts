@@ -1,16 +1,35 @@
-import { parseHTML } from "linkedom";
+import { terminalText } from "@hyperframes/core/terminal-text";
+import { replacementTimelineAssetId } from "@hyperframes/core/timeline-asset-id";
+import { parseHTML } from "@hyperframes/parsers/linkedom";
+import { removeElementWithGsapCascade } from "@hyperframes/parsers";
 import postcss from "postcss";
+import { parseCss } from "@hyperframes/parsers/postcss";
 import selectorParser from "postcss-selector-parser";
 import { isAllowedHtmlAttribute, isSafeAttributeValue } from "@hyperframes/core/html-attr-safety";
-import { sanitizeRichTextChildren } from "@hyperframes/core/rich-text-sanitize";
+import { replaceRichText } from "@hyperframes/core/rich-text-sanitize";
 import {
-  EXCLUDED_TAGS,
+  assignHfIds,
   ensureHfIds,
+  isNonContentElement,
   mintHfId,
   walkCompositionDescendants,
 } from "@hyperframes/parsers/hf-ids";
-import { readClipTiming, writeClipTiming } from "@hyperframes/core/composition-contract";
+import { writeClipTiming } from "@hyperframes/core/composition-contract";
+import { relinkSplitHalves } from "@hyperframes/core/media-link";
+import {
+  applySplit,
+  nextUniqueId,
+  planSplit,
+  type SplitRefusal as CoreSplitRefusal,
+} from "@hyperframes/core/clip-split";
+
+export { nextUniqueId };
 import { parseStyleDecls, patchStyleAttrString } from "./sourceStyleMutation.js";
+import {
+  holdsCompositionRoot,
+  mountsComposition,
+  type HoldsCompositionRootOptions,
+} from "@hyperframes/parsers/sub-composition-validity";
 
 export interface SourceMutationTarget {
   id?: string | null;
@@ -19,44 +38,72 @@ export interface SourceMutationTarget {
   selectorIndex?: number;
 }
 
-function parseSourceDocument(source: string): { document: Document; wrappedFragment: boolean } {
+const pinnedInSource = new WeakMap<Document, ReadonlySet<string>>();
+
+export function parseSourceDocument(raw: string): {
+  document: Document;
+  wrappedFragment: boolean;
+} {
+  const source = ensureHfIds(raw);
   const hasDocumentShell = /<!doctype|<html[\s>]/i.test(source);
-  if (hasDocumentShell) {
-    return { document: parseHTML(source).document, wrappedFragment: false };
-  }
-  return {
-    document: parseHTML(`<!DOCTYPE html><html><head></head><body>${source}</body></html>`).document,
-    wrappedFragment: true,
-  };
+  const document = hasDocumentShell
+    ? parseHTML(source).document
+    : parseHTML(`<!DOCTYPE html><html><head></head><body>${source}</body></html>`).document;
+  pinnedInSource.set(
+    document,
+    new Set(Array.from(raw.matchAll(/\bdata-hf-id\s*=\s*["']?([^"'\s>]+)/gi), (m) => m[1]!)),
+  );
+  return { document, wrappedFragment: !hasDocumentShell };
 }
 
-function duplicateCssRulesForId(document: Document, originalId: string, newId: string): void {
-  const idToken = `#${originalId}`;
-  const transform = selectorParser((selectors) => {
-    selectors.walkIds((node) => {
-      if (node.value === originalId) node.value = newId;
-    });
-  });
+export function serializeSourceDocument(page: {
+  document: Document;
+  wrappedFragment: boolean;
+}): string {
+  return page.wrappedFragment ? page.document.body.innerHTML || "" : page.document.toString();
+}
+
+/** New elements get their data-hf-id, and the page's ids count as in its source, as if parsed again. */
+function settleSourceDocument(document: Document): void {
+  if (document.body) assignHfIds(document.body);
+  const ids = querySelectorAllWithTemplates(document, "[data-hf-id]").map(
+    (el) => el.getAttribute("data-hf-id") ?? "",
+  );
+  pinnedInSource.set(document, new Set(ids));
+}
+
+/** Drops the rules that style `id` alone (every selector in the list names it), in each style sheet of the page. */
+function dropCssRulesForId(document: Document, id: string): void {
+  const idToken = `#${id}`;
+  const namesId = (selector: string) => {
+    let found = false;
+    selectorParser((selectors) => {
+      selectors.walkIds((node) => {
+        // an id inside :not() excludes the element, so the rule styles the others
+        let up = node.parent;
+        while (up && !(up.type === "pseudo" && up.value === ":not")) up = up.parent as typeof up;
+        if (node.value === id && !up) found = true;
+      });
+    }).processSync(selector);
+    return found;
+  };
   for (const styleEl of document.querySelectorAll("style")) {
     const css = styleEl.textContent ?? "";
+    if (!css.includes(idToken)) continue;
     let root: postcss.Root;
     try {
-      root = postcss.parse(css);
+      root = parseCss(css);
     } catch {
       continue;
     }
-    const clones: postcss.Rule[] = [];
+    let dropped = false;
     root.walkRules((rule) => {
-      if (!rule.selector.includes(idToken)) return;
-      const newSelector = transform.processSync(rule.selector);
-      if (newSelector === rule.selector) return;
-      const clone = rule.clone({ selector: newSelector });
-      clones.push(clone);
+      if (rule.selectors.length > 0 && rule.selectors.every(namesId)) {
+        rule.remove();
+        dropped = true;
+      }
     });
-    if (clones.length > 0) {
-      for (const c of clones) root.append(c);
-      styleEl.textContent = root.toString();
-    }
+    if (dropped) styleEl.textContent = root.toString();
   }
 }
 
@@ -82,7 +129,7 @@ function querySelectorAllWithTemplates(root: Document | Element, selector: strin
 // backslashes first, then double-quotes. Keeps a malformed/hostile value from
 // breaking out of the `[data-hf-id="…"]` selector once callers beyond the
 // internal mint contract (R2+ user flows) pass values here.
-function escapeCssAttrValue(value: string): string {
+export function escapeCssAttrValue(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
@@ -97,7 +144,7 @@ function findByHfId(document: Document, hfId: string): Element | null {
       // id drift. Don't silently patch an arbitrary one — surface it.
       // eslint-disable-next-line no-console
       console.warn(
-        `sourceMutation: data-hf-id "${hfId}" matched ${matches.length} elements; using the first. ids must be unique per document.`,
+        `sourceMutation: data-hf-id "${terminalText(hfId)}" matched ${matches.length} elements; using the first. ids must be unique per document.`,
       );
     }
     return matches[0] ?? null;
@@ -107,33 +154,72 @@ function findByHfId(document: Document, hfId: string): Element | null {
   }
 }
 
-function findTargetElement(document: Document, target: SourceMutationTarget): Element | null {
+export function findTargetElement(
+  document: Document,
+  target: SourceMutationTarget,
+): Element | null {
   if (target.hfId) {
     const el = findByHfId(document, target.hfId);
     if (el) return el;
   }
+  const pinned = pinnedInSource.get(document);
+  const unlessPinnedElsewhere = (el: Element | null | undefined) =>
+    el && !(target.hfId && pinned?.has(el.getAttribute("data-hf-id") ?? "")) ? el : null;
 
   if (target.id) {
-    const byId = document.getElementById(target.id);
+    const byId = unlessPinnedElsewhere(document.getElementById(target.id));
     if (byId) return byId;
   }
 
   if (!target.selector) return null;
   try {
     const matches = querySelectorAllWithTemplates(document, target.selector);
-    return matches[target.selectorIndex ?? 0] ?? null;
+    return unlessPinnedElsewhere(matches[target.selectorIndex ?? 0]);
   } catch {
     return null;
   }
 }
 
-export function removeElementFromHtml(source: string, target: SourceMutationTarget): string {
-  const { document, wrappedFragment } = parseSourceDocument(source);
-  const element = findTargetElement(document, target);
-  if (!element) return source;
+/**
+ * Removes every target in one parse and one serialization. A target nested inside one already
+ * removed no longer matches, which is a normal outcome rather than a failure.
+ */
+export function removeElementsFromHtml(
+  source: string,
+  targets: readonly SourceMutationTarget[],
+  options?: HoldsCompositionRootOptions,
+): string {
+  const page = parseSourceDocument(source);
+  return removeElementsFromDocument(page.document, targets, options)
+    ? serializeSourceDocument(page)
+    : source;
+}
 
-  element.remove();
-  return wrappedFragment ? document.body.innerHTML || "" : document.toString();
+/** removeElementsFromHtml on a parsed page, so several edits share one parse; whether any went. */
+export function removeElementsFromDocument(
+  document: Document,
+  targets: readonly SourceMutationTarget[],
+  options?: HoldsCompositionRootOptions,
+): boolean {
+  let removed = false;
+  for (const target of targets) {
+    const element = findTargetElement(document, target);
+    if (!element || isNotALayerToRestructure(document, element, options)) continue;
+    const id = element.getAttribute("id");
+    removeElementWithGsapCascade(document, element);
+    if (id && !document.getElementById(id)) dropCssRulesForId(document, id);
+    removed = true;
+  }
+  if (removed) settleSourceDocument(document);
+  return removed;
+}
+
+export function removeElementFromHtml(
+  source: string,
+  target: SourceMutationTarget,
+  options?: HoldsCompositionRootOptions,
+): string {
+  return removeElementsFromHtml(source, [target], options);
 }
 
 export function isHTMLElement(el: Node): el is HTMLElement {
@@ -141,12 +227,35 @@ export function isHTMLElement(el: Node): el is HTMLElement {
   return HTMLEl ? el instanceof HTMLEl : el.nodeType === 1 && "style" in el;
 }
 
+export function dedupeClonedCompositionId(document: Document, clone: Element): void {
+  const compositionId = clone.getAttribute("data-composition-id");
+  if (!compositionId || mountsComposition(document, clone, compositionId)) return;
+  const usedCompositionIds = new Set(
+    querySelectorAllWithTemplates(document, "[data-composition-id]").map((node) =>
+      node.getAttribute("data-composition-id"),
+    ),
+  );
+  const base = `${compositionId}-split`;
+  let nextCompositionId = base;
+  let suffix = 2;
+  while (usedCompositionIds.has(nextCompositionId)) nextCompositionId = `${base}-${suffix++}`;
+  clone.setAttribute("data-composition-id", nextCompositionId);
+}
+
 export interface PatchOperation {
-  type: "inline-style" | "attribute" | "html-attribute" | "text-content" | "rich-text";
+  /** `ensure-id` keeps the element's id, else writes `value` made unique in this file and `takenIds`. */
+  type:
+    | "inline-style"
+    | "attribute"
+    | "html-attribute"
+    | "text-content"
+    | "rich-text"
+    | "ensure-id";
   property: string;
   value: string | null;
   childSelector?: string;
   childIndex?: number;
+  childCount?: number;
 }
 
 interface ResolvedPatchOperation {
@@ -154,10 +263,18 @@ interface ResolvedPatchOperation {
   target: HTMLElement;
 }
 
+function sameChildMeant({ childIndex, childCount }: PatchOperation, inFile: number): boolean {
+  if (childCount === undefined || childCount === inFile) return true;
+  const previewHoldsCopiesBehindIt = !childIndex && inFile === 1 && childCount > 1;
+  return previewHoldsCopiesBehindIt;
+}
+
 function resolveOperationTarget(parent: HTMLElement, op: PatchOperation): HTMLElement | null {
   if (op.childSelector === undefined) return parent;
   try {
-    const child = parent.querySelectorAll(op.childSelector)[op.childIndex ?? 0] ?? null;
+    const found = parent.querySelectorAll(op.childSelector);
+    if (!sameChildMeant(op, found.length)) return null;
+    const child = found[op.childIndex ?? 0] ?? null;
     return child && isHTMLElement(child) ? child : null;
   } catch {
     return null;
@@ -189,9 +306,23 @@ function stampNewChildIds(parent: Element): void {
   });
   for (const el of parent.querySelectorAll("*")) {
     if (el.getAttribute("data-hf-id")) continue;
-    if (EXCLUDED_TAGS.has(el.tagName.toLowerCase())) continue;
+    if (isNonContentElement(el)) continue;
     el.setAttribute("data-hf-id", mintHfId(el, assigned));
   }
+}
+
+const PAGE_SHELL_TAGS = new Set(["html", "head", "body", "title"]);
+
+function isNotALayerToRestructure(
+  document: Document,
+  el: Element,
+  options?: HoldsCompositionRootOptions,
+): boolean {
+  return (
+    isNonContentElement(el) ||
+    PAGE_SHELL_TAGS.has(el.tagName.toLowerCase()) ||
+    holdsCompositionRoot(document, el, options)
+  );
 }
 
 // fallow-ignore-next-line complexity
@@ -199,16 +330,19 @@ export function patchElementInHtml(
   source: string,
   target: SourceMutationTarget,
   operations: PatchOperation[],
-): { html: string; matched: boolean } {
+  takenIds?: ReadonlySet<string>,
+): { html: string; matched: boolean; elementId?: string | null } {
   const { document, wrappedFragment } = parseSourceDocument(source);
   const el = findTargetElement(document, target);
   if (!el || !isHTMLElement(el)) return { html: source, matched: false };
+  if (isNonContentElement(el)) return { html: source, matched: false };
   const htmlEl = el;
+  const originalHtml = wrappedFragment ? document.body.innerHTML || "" : document.toString();
 
   const resolved: ResolvedPatchOperation[] = [];
   for (const op of operations) {
     const opTarget = resolveOperationTarget(htmlEl, op);
-    if (!opTarget) return { html: source, matched: false };
+    if (!opTarget || isNonContentElement(opTarget)) return { html: source, matched: false };
     resolved.push({ op, target: opTarget });
   }
 
@@ -229,6 +363,7 @@ export function patchElementInHtml(
         {
           const fullAttr = op.property.startsWith("data-") ? op.property : `data-${op.property}`;
           if (op.value != null) {
+            if (!isSafeAttributeValue(fullAttr, op.value)) break;
             opTarget.setAttribute(fullAttr, op.value);
           } else {
             opTarget.removeAttribute(fullAttr);
@@ -239,15 +374,23 @@ export function patchElementInHtml(
         if (!isAllowedHtmlAttribute(op.property)) break;
         if (op.value != null) {
           if (!isSafeAttributeValue(op.property, op.value)) break;
+          const replacementId =
+            op.property === "src" ? replacementTimelineAssetId(document, opTarget, op.value) : null;
+          if (replacementId !== null) opTarget.setAttribute("id", replacementId);
           opTarget.setAttribute(op.property, op.value);
         } else {
           opTarget.removeAttribute(op.property);
         }
         break;
+      case "ensure-id":
+        if (opTarget.getAttribute("id") || !op.value) break;
+        opTarget.setAttribute("id", nextUniqueId(document, op.value, takenIds));
+        break;
       case "text-content":
         if (op.value != null) {
           const inner = opTarget.children.length === 1 ? opTarget.firstElementChild : null;
-          const textTarget = inner && isHTMLElement(inner) ? inner : opTarget;
+          const textTarget =
+            inner && isHTMLElement(inner) && !isNonContentElement(inner) ? inner : opTarget;
           textTarget.textContent = op.value;
         }
         break;
@@ -257,165 +400,96 @@ export function patchElementInHtml(
       // can actually judge, and linkedom never runs anything it parses.
       case "rich-text":
         if (op.value != null) {
-          opTarget.innerHTML = op.value;
-          sanitizeRichTextChildren(opTarget);
+          if (!replaceRichText(opTarget, op.value)) return { html: source, matched: false };
           stampNewChildIds(opTarget);
         }
         break;
     }
   }
 
-  return {
-    html: wrappedFragment ? document.body.innerHTML || "" : document.toString(),
-    matched: true,
-  };
+  const html = wrappedFragment ? document.body.innerHTML || "" : document.toString();
+  const elementId = htmlEl.getAttribute("id");
+  if (html === originalHtml) return { html: source, matched: true, elementId };
+  return { html: ensureHfIds(html), matched: true, elementId };
+}
+
+/** Whether each target exists in `source`; the document is parsed once however many targets ask. */
+export function probeElementsInSource(
+  source: string,
+  targets: readonly SourceMutationTarget[],
+): boolean[] {
+  const { document } = parseSourceDocument(source);
+  return targets.map((target) => {
+    if (!target.id && !target.hfId && !target.selector) return false;
+    const el = findTargetElement(document, target);
+    return el != null && isHTMLElement(el);
+  });
 }
 
 export function probeElementInSource(source: string, target: SourceMutationTarget): boolean {
-  if (!target.id && !target.hfId && !target.selector) return false;
-  const { document } = parseSourceDocument(source);
-  const el = findTargetElement(document, target);
-  return el != null && isHTMLElement(el);
+  return probeElementsInSource(source, [target])[0] ?? false;
 }
+
+/** Why a split changed nothing: the cut route says it, so a report names the cause and not just "rejected". */
+export type SplitRefusal = "target-not-found" | CoreSplitRefusal;
 
 export interface SplitElementResult {
   html: string;
   matched: boolean;
   newId: string | null;
+  originalId?: string | null;
+  refusal?: SplitRefusal;
+  /** Tweens the split could not divide (keyframes across the cut). */
+  skippedSelectors?: string[];
 }
 
-function resolveElementTiming(el: Element): {
-  start: number;
-  duration: number;
-} {
-  const timing = readClipTiming(el);
-  return { start: timing.start ?? 0, duration: timing.duration ?? 0 };
-}
-
-function setElementDuration(el: Element, start: number, duration: number): void {
-  writeClipTiming(el, {
-    start: Math.round(start * 1000) / 1000,
-    duration: Math.round(duration * 1000) / 1000,
-  });
-}
-
-// fallow-ignore-next-line complexity
 export function splitElementInHtml(
   source: string,
   target: SourceMutationTarget,
   splitTime: number,
-  newId: string,
+  newId: string | null,
   fallbackTiming?: {
     start: number;
     duration: number;
     playbackStart?: number;
     playbackRate?: number;
-    stampPlaybackStart?: boolean;
+    // The element's current resolved track (authored, or the runtime's
+    // positional-index fallback when unauthored). Stamped onto both halves so
+    // inserting the clone can't shift either one to a different row — see
+    // parseAuthoredTrack's fallback in core/runtime/timeline.ts.
+    track?: number;
   },
 ): SplitElementResult {
-  const { document, wrappedFragment } = parseSourceDocument(source);
+  const page = parseSourceDocument(source);
+  const split = splitElementInDocument(page.document, target, splitTime, newId, fallbackTiming);
+  return split.matched
+    ? { ...split, html: serializeSourceDocument(page) }
+    : { ...split, html: source };
+}
+
+/** splitElementInHtml on a parsed page, changed in place; a refused split leaves it as it was. */
+export function splitElementInDocument(
+  document: Document,
+  target: SourceMutationTarget,
+  splitTime: number,
+  newId: string | null,
+  fallbackTiming?: Parameters<typeof splitElementInHtml>[4],
+): Omit<SplitElementResult, "html"> {
+  const refused = (refusal: SplitRefusal) => ({ matched: false, newId: null, refusal });
   const el = findTargetElement(document, target);
-  if (!el || !isHTMLElement(el)) return { html: source, matched: false, newId: null };
-
-  const timing = resolveElementTiming(el);
-  let { start, duration } = timing;
-  // GSAP-animated elements carry their timing in the script, not in data-* attrs,
-  // so the source has no authored duration. Fall back to the store's (GSAP-derived)
-  // range — the runtime windows visibility off data-start/data-duration regardless
-  // of class, so stamping both halves below makes each half show only in its window.
-  if (duration <= 0 && fallbackTiming && fallbackTiming.duration > 0) {
-    start = fallbackTiming.start;
-    duration = fallbackTiming.duration;
-  }
-  if (duration <= 0 || splitTime <= start || splitTime >= start + duration) {
-    return { html: source, matched: false, newId: null };
-  }
-
-  if (document.getElementById(newId)) {
-    let suffix = 2;
-    const base = newId;
-    while (document.getElementById(newId)) {
-      newId = `${base}-${suffix++}`;
-    }
-  }
-
-  const firstDuration = splitTime - start;
-  const secondDuration = duration - firstDuration;
-
-  const clone = el.cloneNode(true);
-  if (!isHTMLElement(clone)) return { html: source, matched: false, newId: null };
-  clone.setAttribute("id", newId);
-  const compositionId = clone.getAttribute("data-composition-id");
-  if (compositionId) {
-    const usedCompositionIds = new Set(
-      Array.from(document.querySelectorAll("[data-composition-id]"), (node) =>
-        node.getAttribute("data-composition-id"),
-      ),
-    );
-    const base = `${compositionId}-split`;
-    let nextCompositionId = base;
-    let suffix = 2;
-    while (usedCompositionIds.has(nextCompositionId)) nextCompositionId = `${base}-${suffix++}`;
-    clone.setAttribute("data-composition-id", nextCompositionId);
-  }
-  clone.removeAttribute("data-hf-id");
-  // Descendants carry their own data-hf-id; leaving them duplicates the id of
-  // every nested node (e.g. an inner <span>), so strip them on the clone too.
-  for (const node of clone.querySelectorAll("[data-hf-id]")) node.removeAttribute("data-hf-id");
-  setElementDuration(clone, splitTime, secondDuration);
-
-  // Keep the "clip" class — the runtime uses it to control visibility
-  // based on data-start/data-duration timing.
-
-  // A split creates two views over the same media source. Even an untrimmed
-  // audio/video element needs an explicit zero in-point stamped on the first
-  // half so the second half can advance from it instead of restarting at zero.
-  const playbackStartAttr = el.hasAttribute("data-playback-start")
-    ? "data-playback-start"
-    : el.hasAttribute("data-media-start")
-      ? "data-media-start"
-      : fallbackTiming?.stampPlaybackStart
-        ? "data-playback-start"
-        : el.matches("audio, video")
-          ? "data-media-start"
-          : null;
-  if (playbackStartAttr) {
-    const currentTrim =
-      parseFloat(el.getAttribute(playbackStartAttr) ?? "") || fallbackTiming?.playbackStart || 0;
-    const rateRaw = parseFloat(el.getAttribute("data-playback-rate") ?? "");
-    const rate =
-      Number.isFinite(rateRaw) && rateRaw > 0 ? rateRaw : (fallbackTiming?.playbackRate ?? 1);
-    el.setAttribute(playbackStartAttr, String(Math.round(currentTrim * 1000) / 1000));
-    clone.setAttribute(
-      playbackStartAttr,
-      String(Math.round((currentTrim + firstDuration * rate) * 1000) / 1000),
-    );
-  }
-
-  // Duplicate CSS rules targeting the original ID so the clone inherits the same styles.
-  const originalId = el.getAttribute("id");
-  if (originalId) {
-    duplicateCssRulesForId(document, originalId, newId);
-  }
-
-  // Trim the original element's duration. A GSAP element had no data-start; stamp
-  // it so the runtime windows the first half (visibility selects on [data-start]).
-  setElementDuration(el, start, firstDuration);
-
-  // Insert clone after original
-  if (el.nextSibling) {
-    el.parentElement!.insertBefore(clone, el.nextSibling);
-  } else {
-    el.parentElement!.appendChild(clone);
-  }
-
-  const html = wrappedFragment ? document.body.innerHTML || "" : document.toString();
+  if (!el || !isHTMLElement(el) || isNotALayerToRestructure(document, el))
+    return refused("target-not-found");
+  const plan = planSplit(el, splitTime, fallbackTiming);
+  if ("refusal" in plan) return refused(plan.refusal);
+  const done = applySplit(document, plan, newId);
+  // The split owns its new nodes' stable ids. Leaving the copy unstamped makes
+  // the next preview request persist different bytes after history is recorded.
+  settleSourceDocument(document);
   return {
-    // The split owns its new nodes' stable ids. Leaving the clone unstamped makes
-    // the next preview request persist different bytes after history is recorded.
-    html: ensureHfIds(html),
     matched: true,
-    newId,
+    newId: done.newId,
+    originalId: done.originalId,
+    skippedSelectors: done.skippedSelectors,
   };
 }
 
@@ -452,6 +526,10 @@ export interface ElementRebase {
   target: SourceMutationTarget;
   left: number;
   top: number;
+  /** The member's current resolved track (authored, or the runtime's
+   * positional-index fallback). Stamped explicitly so moving it into the
+   * wrapper can't shift its computed row — same hazard split closes. */
+  track?: number;
 }
 
 function getInlineStylePx(el: Element, property: string): number {
@@ -477,14 +555,9 @@ function uniqueGroupDomId(document: Document, groupId: string): string {
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "group";
-  let id = base;
-  let n = 2;
-  while (document.getElementById(id)) {
-    id = `${base}-${n}`;
-    n += 1;
-  }
-  return id;
+      // Normalization above leaves at most one hyphen at either edge.
+      .replace(/^-|-$/g, "") || "group";
+  return nextUniqueId(document, base);
 }
 
 // fallow-ignore-next-line complexity
@@ -505,7 +578,8 @@ export function wrapElementsInHtml(
   const seen = new Set<Element>();
   for (const target of targets) {
     const el = findTargetElement(document, target);
-    if (!el || !isHTMLElement(el) || seen.has(el)) continue;
+    if (!el || !isHTMLElement(el) || isNotALayerToRestructure(document, el) || seen.has(el))
+      continue;
     seen.add(el);
     els.push(el);
   }
@@ -528,11 +602,11 @@ export function wrapElementsInHtml(
   const memberSet = new Set<Element>(els);
   const ordered = Array.from(parent.children).filter((c): c is HTMLElement => memberSet.has(c));
 
-  // Map each member to its rebased left/top (resolved against the same document).
-  const rebaseByEl = new Map<Element, { left: number; top: number }>();
+  // Map each member to its rebased left/top and track (resolved against the same document).
+  const rebaseByEl = new Map<Element, { left: number; top: number; track?: number }>();
   for (const rebase of rebases) {
     const el = findTargetElement(document, rebase.target);
-    if (el) rebaseByEl.set(el, { left: rebase.left, top: rebase.top });
+    if (el) rebaseByEl.set(el, { left: rebase.left, top: rebase.top, track: rebase.track });
   }
 
   const wrapper = document.createElement("div");
@@ -567,6 +641,7 @@ export function wrapElementsInHtml(
   for (const el of ordered) {
     const rebase = rebaseByEl.get(el);
     if (rebase) setInlineLeftTop(el, rebase.left, rebase.top);
+    if (rebase?.track != null) writeClipTiming(el, { trackIndex: Math.round(rebase.track) });
     wrapper.appendChild(el); // appendChild moves the node, preserving order
   }
 
@@ -577,37 +652,45 @@ export function wrapElementsInHtml(
   };
 }
 
-export function unwrapElementsFromHtml(
-  source: string,
-  groupTarget: SourceMutationTarget,
-): UnwrapElementsResult {
-  const { document, wrappedFragment } = parseSourceDocument(source);
-  const group = findTargetElement(document, groupTarget);
-  if (!group || !isHTMLElement(group)) return { html: source, unwrapped: false };
-  // Shape guard mirroring the wrap-side contract: only ever dissolve an actual
-  // group wrapper. A stale/desynced selection that resolves to a plain <div>
-  // would otherwise be unwrapped — rebasing its children by the parent's origin
-  // (silent corruption). Wrap enforces invariants; unwrap must too.
-  if (!group.hasAttribute("data-hf-group")) return { html: source, unwrapped: false };
+export interface UnwrapChildTrack {
+  target: SourceMutationTarget;
+  /** The child's current resolved track, same hazard and fix as wrap's members. */
+  track?: number;
+}
 
-  const parent = group.parentElement;
-  if (!parent) return { html: source, unwrapped: false };
+// Only children actually inside the group and given a resolved track qualify —
+// same hazard and fix as wrap's members, scoped to this group's own children.
+function buildChildTrackMap(
+  document: Document,
+  group: Element,
+  childTracks: UnwrapChildTrack[],
+): Map<Element, number> {
+  const trackByEl = new Map<Element, number>();
+  for (const entry of childTracks) {
+    const el = findTargetElement(document, entry.target);
+    if (el && group.contains(el) && entry.track != null) trackByEl.set(el, entry.track);
+  }
+  return trackByEl;
+}
 
-  // Undo the rebase: child absolute position = child (rebased) + wrapper origin.
-  const wLeft = getInlineStylePx(group, "left");
-  const wTop = getInlineStylePx(group, "top");
-  const groupCenter = {
-    cx: wLeft + getInlineStylePx(group, "width") / 2,
-    cy: wTop + getInlineStylePx(group, "height") / 2,
-  };
-
-  // Move children back to the wrapper's slot, preserving order.
+// Undoes the wrap-side rebase (child absolute = child rebased + wrapper
+// origin), stamps each child's resolved track where one was given, and moves
+// every child back into the parent ahead of the wrapper — preserving order.
+function relocateGroupChildren(
+  group: Element,
+  parent: Element,
+  wLeft: number,
+  wTop: number,
+  trackByEl: Map<Element, number>,
+): Array<{ id: string; cx: number; cy: number }> {
   const members: Array<{ id: string; cx: number; cy: number }> = [];
   for (const child of Array.from(group.children)) {
     if (isHTMLElement(child)) {
       const newLeft = getInlineStylePx(child, "left") + wLeft;
       const newTop = getInlineStylePx(child, "top") + wTop;
       setInlineLeftTop(child, newLeft, newTop);
+      const track = trackByEl.get(child);
+      if (track != null) writeClipTiming(child, { trackIndex: Math.round(track) });
       if (child.id) {
         members.push({
           id: child.id,
@@ -618,6 +701,38 @@ export function unwrapElementsFromHtml(
     }
     parent.insertBefore(child, group);
   }
+  return members;
+}
+
+export function unwrapElementsFromHtml(
+  source: string,
+  groupTarget: SourceMutationTarget,
+  childTracks: UnwrapChildTrack[] = [],
+): UnwrapElementsResult {
+  const { document, wrappedFragment } = parseSourceDocument(source);
+  const group = findTargetElement(document, groupTarget);
+  if (!group || !isHTMLElement(group) || isNotALayerToRestructure(document, group))
+    return { html: source, unwrapped: false };
+  // Shape guard mirroring the wrap-side contract: only ever dissolve an actual
+  // group wrapper. A stale/desynced selection that resolves to a plain <div>
+  // would otherwise be unwrapped — rebasing its children by the parent's origin
+  // (silent corruption). Wrap enforces invariants; unwrap must too.
+  if (!group.hasAttribute("data-hf-group")) return { html: source, unwrapped: false };
+
+  const parent = group.parentElement;
+  if (!parent) return { html: source, unwrapped: false };
+
+  const trackByEl = buildChildTrackMap(document, group, childTracks);
+
+  // Undo the rebase: child absolute position = child (rebased) + wrapper origin.
+  const wLeft = getInlineStylePx(group, "left");
+  const wTop = getInlineStylePx(group, "top");
+  const groupCenter = {
+    cx: wLeft + getInlineStylePx(group, "width") / 2,
+    cy: wTop + getInlineStylePx(group, "height") / 2,
+  };
+
+  const members = relocateGroupChildren(group, parent, wLeft, wTop, trackByEl);
   const groupId = group.id || undefined;
   group.remove();
 
@@ -628,4 +743,18 @@ export function unwrapElementsFromHtml(
     members,
     groupCenter,
   };
+}
+
+/** After a cut, give each linked group's right halves their own `data-link` and `data-sync-origin`. */
+export function relinkSplitHalvesInHtml(source: string, rightHalfIds: readonly string[]): string {
+  const { document, wrappedFragment } = parseSourceDocument(source);
+  const carriesPairing = (id: string) => {
+    const el = document.getElementById(id);
+    return Boolean(el?.hasAttribute("data-link") || el?.hasAttribute("data-sync-origin"));
+  };
+  if (!rightHalfIds.some(carriesPairing)) {
+    return source;
+  }
+  relinkSplitHalves(document, rightHalfIds);
+  return wrappedFragment ? document.body.innerHTML || "" : document.toString();
 }

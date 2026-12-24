@@ -3,25 +3,48 @@
 // fixtures; its branch matrix is covered by focused tests plus the live pack gate.
 // fallow-ignore-file complexity
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { isBuiltin } from "node:module";
+import ts from "typescript";
 import {
+  copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { extname, join, posix } from "node:path";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
+const PACK_CONCURRENCY = Math.min(6, Math.max(2, availableParallelism()));
 
 const ROOT = join(import.meta.dirname, "..");
 const PACKAGES_DIR = join(ROOT, "packages");
 const DEP_FIELDS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
 const RUNTIME_IMPORT_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".json", ".wasm", ".node"]);
 const PACKED_JAVASCRIPT_FILE_PATTERN = /\.(?:js|mjs|cjs)$/;
+const PACKED_CSS_FILE_PATTERN = /\.css$/;
+// A stylesheet a host embeds must not fetch from another origin: hosts with a strict font or style policy
+// (Desktop's is `font-src 'self'`) refuse the request, and every load would call out to a server.
+const REMOTE_CSS_URL_PATTERN = /(?:url\(\s*["']?|@import\s+["'])((?:https?:)?\/\/[^"')\s]+)/gi;
+const SIZE_BUDGETS_FILE = "scripts/package-size-budgets.json";
+// A budget sits 5% above the measured size; a package that shrinks 15% below
+// its budget fails until the budget follows it down, so budgets only ratchet down.
+// A few hundred bytes over the budget is not bloat: only more than 1% over fails.
+const SIZE_BUDGET_HEADROOM = 1.05;
+const SIZE_BUDGET_RATCHET = 0.85;
+const SIZE_BUDGET_TOLERANCE = 1.01;
 
 function listWorkspacePackageDirs() {
   return readdirSync(PACKAGES_DIR)
@@ -117,18 +140,31 @@ function listPackedEntrypoints(pkg) {
   return entries.filter((entry) => isPackageLocalPath(entry.path));
 }
 
-function listPackedFiles(filename) {
-  const output = execFileSync("tar", ["-tf", filename], {
-    cwd: ROOT,
-    encoding: "utf8",
-  });
-
+function parsePackedFileList(output) {
   return new Set(
     output
       .split("\n")
       .filter(Boolean)
       .map((path) => path.replace(/^package\//, "")),
   );
+}
+
+function listPackedFiles(filename) {
+  const output = execFileSync("tar", ["-tf", filename], {
+    cwd: ROOT,
+    encoding: "utf8",
+    maxBuffer: EXEC_MAX_BUFFER,
+  });
+  return parsePackedFileList(output);
+}
+
+async function listPackedFilesAsync(filename) {
+  const { stdout } = await execFileAsync("tar", ["-tf", filename], {
+    cwd: ROOT,
+    encoding: "utf8",
+    maxBuffer: EXEC_MAX_BUFFER,
+  });
+  return parsePackedFileList(stdout);
 }
 
 function stripSpecifierQuery(specifier) {
@@ -139,21 +175,32 @@ function hasExplicitRuntimeExtension(specifier) {
   return RUNTIME_IMPORT_EXTENSIONS.has(extname(stripSpecifierQuery(specifier)));
 }
 
-function listRelativeImportSpecifiers(source) {
-  const patterns = [
-    /^\s*import\s+["'](\.\.?\/[^"']+)["']/gm,
-    /^\s*(?:import|export)\b(?:(?!;)[\s\S])*?\s+from\s+["'](\.\.?\/[^"']+)["']/gm,
-    /\bimport\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/gm,
-    /\brequire\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/gm,
-  ];
+function listImportSpecifiers(source) {
+  const file = ts.createSourceFile(
+    "packed.js",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS,
+  );
   const specifiers = [];
-
-  for (const pattern of patterns) {
-    for (const match of source.matchAll(pattern)) {
-      specifiers.push({ index: match.index, specifier: match[1] });
+  const visit = (node) => {
+    let target;
+    let dynamic = false;
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) target = node.moduleSpecifier;
+    if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === "require"))
+    ) {
+      target = node.arguments[0];
+      dynamic = node.expression.kind === ts.SyntaxKind.ImportKeyword;
     }
-  }
-
+    if (target && ts.isStringLiteral(target))
+      specifiers.push({ index: node.getStart(file), specifier: target.text, dynamic });
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
   return specifiers;
 }
 
@@ -167,6 +214,87 @@ function readPackedFile(filename, file) {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
+}
+
+function withExtractedTarball(filename, run) {
+  const dir = mkdtempSync(join(tmpdir(), "hyperframes-extract-"));
+  try {
+    execFileSync("tar", ["-xzf", filename, "-C", dir], { cwd: ROOT });
+    return run(join(dir, "package"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function withExtractedTarballAsync(filename, run) {
+  const dir = mkdtempSync(join(tmpdir(), "hyperframes-extract-"));
+  try {
+    await execFileAsync("tar", ["-xzf", filename, "-C", dir], {
+      cwd: ROOT,
+      maxBuffer: EXEC_MAX_BUFFER,
+    });
+    return await run(join(dir, "package"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export function measureDirectoryBytes(dir) {
+  let total = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      total += measureDirectoryBytes(fullPath);
+    } else if (entry.isFile()) {
+      total += lstatSync(fullPath).size;
+    }
+  }
+  return total;
+}
+
+export async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  let firstError = null;
+
+  const runWorker = async () => {
+    while (firstError === null) {
+      const index = nextIndex;
+      if (index >= items.length) return;
+      nextIndex += 1;
+      try {
+        results[index] = await worker(items[index], index);
+      } catch (error) {
+        firstError ??= error;
+        return;
+      }
+    }
+  };
+
+  await Promise.allSettled(Array.from({ length: limit }, runWorker));
+  if (firstError !== null) throw firstError;
+  return results;
+}
+
+export async function runConsumerChecks(checks) {
+  const settled = await Promise.allSettled(checks.map((run) => run()));
+  const firstFailure = settled.find((entry) => entry.status === "rejected");
+  if (firstFailure) throw firstFailure.reason;
+  return settled.map((entry) => entry.value);
+}
+
+function makeFileParser(readFile) {
+  const cache = new Map();
+  return (file) => {
+    let parsed = cache.get(file);
+    if (!parsed) {
+      const source = readFile(file);
+      parsed = { source, specifiers: listImportSpecifiers(source) };
+      cache.set(file, parsed);
+    }
+    return parsed;
+  };
 }
 
 function verifyPackedEntrypoints(workspace, packedPackage, packedFiles) {
@@ -196,12 +324,15 @@ function resolvePackedRelativeImport(fromFile, specifier) {
   return posix.normalize(posix.join(posix.dirname(fromFile), stripSpecifierQuery(specifier)));
 }
 
-export function listPackedJavaScriptImportIssues(filename, packedFiles) {
+export function listPackedJavaScriptImportIssues(filename, packedFiles, io = {}) {
+  const readFile = io.readFile ?? ((file) => readPackedFile(filename, file));
+  const parseFile = io.parseFile ?? makeFileParser(readFile);
   return [...packedFiles]
     .filter((file) => PACKED_JAVASCRIPT_FILE_PATTERN.test(file))
     .flatMap((file) => {
-      const source = readPackedFile(filename, file);
-      return listRelativeImportSpecifiers(source).flatMap(({ index, specifier }) => {
+      const { source, specifiers } = parseFile(file);
+      const relative = specifiers.filter(({ specifier }) => /^\.\.?\//.test(specifier));
+      return relative.flatMap(({ index, specifier }) => {
         if (!hasExplicitRuntimeExtension(specifier)) {
           return [`${file}:${lineNumberAt(source, index)} imports ${specifier}`];
         }
@@ -216,8 +347,85 @@ export function listPackedJavaScriptImportIssues(filename, packedFiles) {
     });
 }
 
-function verifyPackedJavaScriptImports(workspace, filename, packedFiles) {
-  const importIssues = listPackedJavaScriptImportIssues(filename, packedFiles);
+const DECLARING_FIELDS = ["dependencies", "peerDependencies", "optionalDependencies"];
+
+function packageNameOf(specifier) {
+  const [scope, name] = specifier.split("/");
+  return scope.startsWith("@") ? `${scope}/${name}` : scope;
+}
+
+/** Bare static imports in the packed JavaScript that the packed manifest leaves to whatever else is installed. */
+export function listUndeclaredPackageImports(filename, packedFiles, packedPackage, io = {}) {
+  const readFile = io.readFile ?? ((file) => readPackedFile(filename, file));
+  const parseFile = io.parseFile ?? makeFileParser(readFile);
+  const fields = DECLARING_FIELDS.flatMap((field) => Object.keys(packedPackage[field] ?? {}));
+  const declared = new Set([packedPackage.name, ...fields]);
+  return [...packedFiles]
+    .filter((file) => PACKED_JAVASCRIPT_FILE_PATTERN.test(file))
+    .flatMap((file) => {
+      const { source, specifiers } = parseFile(file);
+      return specifiers
+        .filter(({ dynamic }) => !dynamic)
+        .filter(({ specifier }) => !/^(\.|\/|#|[a-z]+:)/.test(specifier) && !isBuiltin(specifier))
+        .filter(({ specifier }) => !declared.has(packageNameOf(specifier)))
+        .map(
+          ({ index, specifier }) =>
+            `${file}:${lineNumberAt(source, index)} imports ${packageNameOf(specifier)}`,
+        );
+    });
+}
+
+function verifyPackedPackageImports(workspace, filename, packedFiles, packedPackage, io) {
+  const undeclared = listUndeclaredPackageImports(filename, packedFiles, packedPackage, io);
+  if (undeclared.length > 0) {
+    throw new Error(
+      `Packed JavaScript for ${workspace} imports packages its manifest does not declare, so it works only where ` +
+        `something else installed them. Add each to dependencies, or to peerDependencies if the user brings it: ` +
+        undeclared.slice(0, 10).join(", "),
+    );
+  }
+}
+
+export function listPackedRemoteCssUrls(filename, packedFiles, io = {}) {
+  const readFile = io.readFile ?? ((file) => readPackedFile(filename, file));
+  return [...packedFiles]
+    .filter((file) => PACKED_CSS_FILE_PATTERN.test(file))
+    .flatMap((file) => {
+      const source = readFile(file);
+      return [...source.matchAll(REMOTE_CSS_URL_PATTERN)].map(
+        (match) => `${file}:${lineNumberAt(source, match.index)} loads ${match[1]}`,
+      );
+    });
+}
+
+function verifyPackedCssUrls(workspace, filename, packedFiles, io) {
+  const remote = listPackedRemoteCssUrls(filename, packedFiles, io);
+  if (remote.length > 0) {
+    throw new Error(
+      `Packed CSS for ${workspace} loads files from another server; ship them in the package or drop them: ` +
+        remote.slice(0, 10).join(", "),
+    );
+  }
+}
+
+const PACKED_TEST_FILE_PATTERN = /(?:(?:^|\/)__tests__\/.*|\.test\.[^/]+)$/;
+
+export function listPackedTestFiles(packedFiles) {
+  return [...packedFiles].filter((file) => PACKED_TEST_FILE_PATTERN.test(file)).sort();
+}
+
+function verifyNoPackedTests(workspace, packedFiles) {
+  const tests = listPackedTestFiles(packedFiles);
+  if (tests.length > 0) {
+    throw new Error(
+      `Packed ${workspace} ships ${tests.length} test files; leave them out of its "files": ` +
+        tests.slice(0, 10).join(", "),
+    );
+  }
+}
+
+function verifyPackedJavaScriptImports(workspace, filename, packedFiles, io) {
+  const importIssues = listPackedJavaScriptImportIssues(filename, packedFiles, io);
   if (importIssues.length > 0) {
     throw new Error(
       `Packed JavaScript for ${workspace} contains Node-incompatible relative imports: ` +
@@ -226,9 +434,11 @@ function verifyPackedJavaScriptImports(workspace, filename, packedFiles) {
   }
 }
 
-function parsePackJson(output, workspace) {
+export function parsePackJson(output, workspace) {
   try {
-    const parsed = JSON.parse(output);
+    // pnpm lifecycle scripts can precede the pretty-printed JSON result with stdout.
+    const start = output.search(/^[{[]/m);
+    const parsed = JSON.parse(output.slice(start));
     return Array.isArray(parsed) ? parsed : [parsed];
   } catch {
     throw new Error(`Could not parse pnpm pack JSON output for ${workspace}`);
@@ -248,21 +458,18 @@ function assertPublishedExportsMatchSource(workspace, sourcePackageJson) {
   );
 }
 
-function packWorkspace(workspace, packDir) {
-  const packOutput = execFileSync("pnpm", ["pack", "--json", "--pack-destination", packDir], {
-    cwd: join(ROOT, workspace),
-    encoding: "utf8",
-  });
-  const [{ filename }] = parsePackJson(packOutput, workspace);
+async function packWorkspaceAsync(workspace, packDir) {
+  const { stdout } = await execFileAsync(
+    "pnpm",
+    ["pack", "--json", "--pack-destination", packDir],
+    {
+      cwd: join(ROOT, workspace),
+      encoding: "utf8",
+      maxBuffer: EXEC_MAX_BUFFER,
+    },
+  );
+  const [{ filename }] = parsePackJson(stdout, workspace);
   return filename;
-}
-
-function readPackedPackage(filename) {
-  const packedPackageJson = execFileSync("tar", ["-xOf", filename, "package/package.json"], {
-    cwd: ROOT,
-    encoding: "utf8",
-  });
-  return JSON.parse(packedPackageJson);
 }
 
 export function verifyCliLicense(workspace, sourcePackage, packedPackage) {
@@ -286,14 +493,46 @@ function assertNoWorkspaceRefs(workspace, packedPackage) {
   );
 }
 
-function verifyPackedWorkspace(workspace, sourcePackage, filename) {
-  const packedPackage = readPackedPackage(filename);
-  const packedFiles = listPackedFiles(filename);
+function verifyExtractedPackage(workspace, sourcePackage, filename, packedFiles, packageDir) {
+  const readFile = (file) => readFileSync(join(packageDir, file), "utf8");
+  const io = { readFile, parseFile: makeFileParser(readFile) };
+  const packedPackage = JSON.parse(readFile("package.json"));
 
   verifyCliLicense(workspace, sourcePackage, packedPackage);
   assertNoWorkspaceRefs(workspace, packedPackage);
   verifyPackedEntrypoints(workspace, packedPackage, packedFiles);
-  verifyPackedJavaScriptImports(workspace, filename, packedFiles);
+  verifyPackedJavaScriptImports(workspace, filename, packedFiles, io);
+  verifyPackedPackageImports(workspace, filename, packedFiles, packedPackage, io);
+  verifyPackedCssUrls(workspace, filename, packedFiles, io);
+  verifyNoPackedTests(workspace, packedFiles);
+  return packedPackage;
+}
+
+export function verifyPackedWorkspace(workspace, sourcePackage, filename) {
+  const packedFiles = listPackedFiles(filename);
+  return withExtractedTarball(filename, (packageDir) =>
+    verifyExtractedPackage(workspace, sourcePackage, filename, packedFiles, packageDir),
+  );
+}
+
+async function verifyPackedWorkspaceWithSizeAsync(workspace, sourcePackage, filename) {
+  const packedFiles = await listPackedFilesAsync(filename);
+  return withExtractedTarballAsync(filename, (packageDir) => {
+    const packedPackage = verifyExtractedPackage(
+      workspace,
+      sourcePackage,
+      filename,
+      packedFiles,
+      packageDir,
+    );
+    return {
+      packedPackage,
+      sizes: {
+        packed: statSync(filename).size,
+        unpacked: measureDirectoryBytes(packageDir),
+      },
+    };
+  });
 }
 
 export function packageExportSpecifier(packageName, exportKey) {
@@ -329,6 +568,66 @@ export function renderBrowserConsumer(specifiers) {
   ].join("\n");
 }
 
+/** Name every typed export in a type-only import: a bare `import "x"` lets tsc skip unresolved targets. */
+export function renderTypeConsumer(specifiers) {
+  return `${specifiers
+    .map(
+      (specifier, index) =>
+        `import type * as packedTypes${index} from ${JSON.stringify(specifier)};`,
+    )
+    .join("\n")}\nexport {};\n`;
+}
+
+/** Strict Node ESM, with declarations checked: skipLibCheck hides unresolvable imports inside .d.ts files. */
+export const CONSUMER_TSCONFIG = {
+  compilerOptions: {
+    target: "ES2022",
+    module: "NodeNext",
+    moduleResolution: "NodeNext",
+    lib: ["ESNext", "DOM", "DOM.Iterable"],
+    types: ["node"],
+    strict: true,
+    skipLibCheck: false,
+    noEmit: true,
+  },
+  include: ["consumer.ts"],
+};
+
+/** Count tsc errors by the installed package they come from, so a failure names its owner. */
+export function countTypeErrorsByPackage(output) {
+  const counts = {};
+  for (const line of output.split("\n")) {
+    const match = /^(\S+?)\(\d+,\d+\): error TS\d+/.exec(line);
+    if (!match) continue;
+    const owner = /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(match[1])?.[1] ?? match[1];
+    counts[owner] = (counts[owner] ?? 0) + 1;
+  }
+  return counts;
+}
+
+async function typecheckPackedConsumerAsync(fixtureDir) {
+  try {
+    await execFileAsync(
+      process.execPath,
+      [join(fixtureDir, "node_modules", "typescript", "bin", "tsc")],
+      {
+        cwd: fixtureDir,
+        encoding: "utf8",
+        maxBuffer: EXEC_MAX_BUFFER,
+      },
+    );
+  } catch (error) {
+    const output = `${error.stdout ?? ""}${error.stderr ?? ""}`;
+    const counts = Object.entries(countTypeErrorsByPackage(output))
+      .map(([owner, count]) => `${owner}: ${count}`)
+      .join(", ");
+    throw new Error(
+      `Packed declarations fail a NodeNext consumer (module/moduleResolution nodenext, skipLibCheck false). ` +
+        `Errors by package: ${counts || "unknown"}\n${output.split("\n").slice(0, 20).join("\n")}`,
+    );
+  }
+}
+
 function writeConsumerFixture(packDir, packedWorkspaces) {
   const fixtureDir = join(packDir, "consumer");
   mkdirSync(fixtureDir);
@@ -350,6 +649,9 @@ function writeConsumerFixture(packDir, packedWorkspaces) {
     readFileSync(join(ROOT, "packages/studio/package.json"), "utf8"),
   );
   dependencies.vite = studioPackage.devDependencies.vite;
+  // Studio's declarations name React types; a React consumer brings these itself.
+  dependencies["@types/react"] = studioPackage.devDependencies["@types/react"];
+  dependencies["@types/react-dom"] = studioPackage.devDependencies["@types/react-dom"];
   writeFileSync(
     join(fixtureDir, "package.json"),
     JSON.stringify(
@@ -371,30 +673,11 @@ function writeConsumerFixture(packDir, packedWorkspaces) {
   );
 
   const contracts = listPackedExportContracts(packedWorkspaces);
-  const typeImports = contracts
+  const typedSpecifiers = contracts
     .filter(({ typechecked }) => typechecked)
-    .map(({ specifier }) => `import ${JSON.stringify(specifier)};`)
-    .join("\n");
-  writeFileSync(join(fixtureDir, "consumer.ts"), `${typeImports}\n`);
-  writeFileSync(
-    join(fixtureDir, "tsconfig.json"),
-    JSON.stringify(
-      {
-        compilerOptions: {
-          target: "ES2022",
-          module: "NodeNext",
-          moduleResolution: "NodeNext",
-          lib: ["ES2022", "DOM", "DOM.Iterable"],
-          strict: true,
-          skipLibCheck: true,
-          noEmit: true,
-        },
-        include: ["consumer.ts"],
-      },
-      null,
-      2,
-    ),
-  );
+    .map(({ specifier }) => specifier);
+  writeFileSync(join(fixtureDir, "consumer.ts"), renderTypeConsumer(typedSpecifiers));
+  writeFileSync(join(fixtureDir, "tsconfig.json"), JSON.stringify(CONSUMER_TSCONFIG, null, 2));
 
   const specifiers = contracts.map(({ specifier }) => specifier);
   const nodeSpecifiers = contracts
@@ -428,69 +711,257 @@ function writeConsumerFixture(packDir, packedWorkspaces) {
   return fixtureDir;
 }
 
-function verifyPackedConsumer(packDir, packedWorkspaces) {
-  const fixtureDir = writeConsumerFixture(packDir, packedWorkspaces);
-  execFileSync("bun", ["install", "--ignore-scripts"], {
-    cwd: fixtureDir,
-    encoding: "utf8",
-    stdio: "pipe",
-  });
-  execFileSync(process.execPath, [join(fixtureDir, "node_modules", "typescript", "bin", "tsc")], {
-    cwd: fixtureDir,
-    encoding: "utf8",
-    stdio: "pipe",
-  });
-  const smokeOutput = execFileSync("node", ["consumer-smoke.mjs"], {
-    cwd: fixtureDir,
-    encoding: "utf8",
-  });
-  execFileSync(join(fixtureDir, "node_modules", ".bin", "vite"), ["build"], {
-    cwd: fixtureDir,
-    encoding: "utf8",
-    stdio: "pipe",
-  });
-  const cliOutput = execFileSync(
-    join(fixtureDir, "node_modules", ".bin", "hyperframes"),
-    ["--help"],
-    {
-      cwd: fixtureDir,
-      encoding: "utf8",
-      env: { ...process.env, HYPERFRAMES_TELEMETRY_DISABLED: "1" },
-    },
+// npm lists a new version before every mirror serves its tarball, so resolving one published minutes ago
+// can 404 and fail the install. The consumer gets the third-party versions that were on npm a day ago.
+export const CONSUMER_MIN_RELEASE_AGE_SECONDS = 24 * 60 * 60;
+
+const BLOCKED_BY_AGE =
+  /No version matching "([^"]+)" found for specifier "([^"]+)" \(blocked by minimum-release-age/g;
+
+const MAX_AGE_RETRIES = 5;
+
+/** `allowed` plus the packages bun refused as too new, or null when it refused none new or names none. */
+export function ageBlockedPackages(stderr, allowed = []) {
+  const names = [...stderr.matchAll(BLOCKED_BY_AGE)].map(([, a, b]) =>
+    [a, b].find((name) => stderr.includes(`${name}@${name === a ? b : a} failed to resolve`)),
   );
-  if (!cliOutput.toLowerCase().includes("hyperframes")) {
-    throw new Error("Packed CLI help did not identify HyperFrames");
+  if (!names.length || !names.every(Boolean) || names.every((name) => allowed.includes(name))) {
+    return null;
   }
-  console.log(smokeOutput.trim());
+  return [...new Set([...allowed, ...names])];
+}
+
+export function installConsumer(dir, { args = [], env = process.env } = {}) {
+  const install = () =>
+    execFileSync(
+      "bun",
+      [
+        "install",
+        "--ignore-scripts",
+        `--minimum-release-age=${CONSUMER_MIN_RELEASE_AGE_SECONDS}`,
+        ...args,
+      ],
+      { cwd: dir, encoding: "utf8", stdio: "pipe", env },
+    );
+  // A same-day dependency bump: every version its range allows is younger than the age, and the repo
+  // installed it already, so its tarball is served. Only those packages skip the age, and each
+  // one allowed can pull in another fresh package.
+  let allowed = [];
+  for (let retries = 0; ; retries++) {
+    try {
+      install();
+      return;
+    } catch (error) {
+      const next =
+        retries < MAX_AGE_RETRIES ? ageBlockedPackages(`${error.stderr ?? ""}`, allowed) : null;
+      if (!next) throw error;
+      console.log(
+        `Consumer install: newer than the release age, allowed: ${next.filter((name) => !allowed.includes(name)).join(", ")}`,
+      );
+      allowed = next;
+      writeFileSync(
+        join(dir, "bunfig.toml"),
+        `[install]\nminimumReleaseAgeExcludes = ${JSON.stringify(allowed)}\n`,
+      );
+    }
+  }
+}
+
+async function verifyPackedConsumerAsync(packDir, packedWorkspaces) {
+  const fixtureDir = writeConsumerFixture(packDir, packedWorkspaces);
+  installConsumer(fixtureDir);
+  const [, smokeResult, , , shareCaptureResult] = await runConsumerChecks([
+    () => typecheckPackedConsumerAsync(fixtureDir),
+    () =>
+      execFileAsync("node", ["consumer-smoke.mjs"], {
+        cwd: fixtureDir,
+        encoding: "utf8",
+        maxBuffer: EXEC_MAX_BUFFER,
+      }),
+    () =>
+      execFileAsync(join(fixtureDir, "node_modules", ".bin", "vite"), ["build"], {
+        cwd: fixtureDir,
+        encoding: "utf8",
+        maxBuffer: EXEC_MAX_BUFFER,
+      }),
+    async () => {
+      const { stdout } = await execFileAsync(
+        join(fixtureDir, "node_modules", ".bin", "hyperframes"),
+        ["--help"],
+        {
+          cwd: fixtureDir,
+          encoding: "utf8",
+          maxBuffer: EXEC_MAX_BUFFER,
+          env: { ...process.env, HYPERFRAMES_TELEMETRY_DISABLED: "1" },
+        },
+      );
+      if (!stdout.toLowerCase().includes("hyperframes")) {
+        throw new Error("Packed CLI help did not identify HyperFrames");
+      }
+    },
+    () =>
+      execFileAsync(
+        "node",
+        [
+          join(ROOT, "scripts", "check-cli-share-capture.mjs"),
+          join(fixtureDir, "node_modules", "@hyperframes", "cli", "dist"),
+        ],
+        { cwd: fixtureDir, encoding: "utf8", maxBuffer: EXEC_MAX_BUFFER, timeout: 30_000 },
+      ),
+  ]);
+  if (shareCaptureResult.stdout.trim()) console.log(shareCaptureResult.stdout.trim());
+  console.log(smokeResult.stdout.trim());
   console.log(
-    "Verified clean packed consumer install, Node execution, TypeScript/Vite resolution, and CLI startup.",
+    "Verified clean packed consumer install, Node execution, NodeNext declaration check, Vite resolution, and CLI startup.",
   );
 }
 
-function packAndVerifyWorkspace(workspace, packDir) {
+function measurePackedSize(filename) {
+  return {
+    packed: statSync(filename).size,
+    unpacked: execFileSync("tar", ["-xOf", filename], { cwd: ROOT, maxBuffer: 1 << 30 }).length,
+  };
+}
+
+export function listPackageSizeIssues(name, sizes, budget, baseBudget) {
+  const suggest = (bytes) => Math.ceil(bytes * SIZE_BUDGET_HEADROOM);
+  if (!budget) {
+    return [
+      `${name} has no size budget: add "${name}": { "packed": ${suggest(sizes.packed)}, "unpacked": ${suggest(sizes.unpacked)} } to ${SIZE_BUDGETS_FILE}`,
+    ];
+  }
+  return ["packed", "unpacked"].flatMap((kind) => {
+    if (!Number.isFinite(budget[kind]) || budget[kind] <= 0) {
+      return [`${name} has an invalid ${kind} budget in ${SIZE_BUDGETS_FILE}: use a byte count.`];
+    }
+    if (sizes[kind] > budget[kind] * SIZE_BUDGET_TOLERANCE) {
+      return [
+        `${name} ${kind} size ${sizes[kind]} bytes is over its budget of ${budget[kind]} by more than 1%. Keep source maps, tests and unused assets out of the tarball; raise the budget to ${suggest(sizes[kind])} in ${SIZE_BUDGETS_FILE} only with the reason in the PR.`,
+      ];
+    }
+    const raised = baseBudget !== undefined && budget[kind] > (baseBudget?.[kind] ?? 0);
+    if (raised && budget[kind] < suggest(sizes[kind])) {
+      return [
+        `${name} ${kind} budget was raised to ${budget[kind]}, under its measured ${sizes[kind]} bytes plus 5%: raise it to ${suggest(sizes[kind])} in ${SIZE_BUDGETS_FILE} so the next change has room.`,
+      ];
+    }
+    if (sizes[kind] < budget[kind] * SIZE_BUDGET_RATCHET) {
+      return [
+        `${name} ${kind} size ${sizes[kind]} bytes is well under its budget of ${budget[kind]}: lower it to ${suggest(sizes[kind])} in ${SIZE_BUDGETS_FILE} so the saving stays.`,
+      ];
+    }
+    return [];
+  });
+}
+
+function verifyPackageSizes(packedWorkspaces) {
+  const budgets = JSON.parse(readFileSync(join(ROOT, SIZE_BUDGETS_FILE), "utf8"));
+  const baseFile = process.env.SIZE_BUDGETS_BASE_FILE;
+  const baseBudgets =
+    baseFile && existsSync(baseFile) ? JSON.parse(readFileSync(baseFile, "utf8")) : undefined;
+  const issues = packedWorkspaces.flatMap(({ filename, packedPackage, sizes }) =>
+    listPackageSizeIssues(
+      packedPackage.name,
+      sizes ?? measurePackedSize(filename),
+      budgets[packedPackage.name],
+      baseBudgets && (baseBudgets[packedPackage.name] ?? null),
+    ),
+  );
+  if (issues.length > 0) throw new Error(`Package size budgets:\n${issues.join("\n")}`);
+  console.log(`Verified ${packedWorkspaces.length} packages are within their size budgets.`);
+}
+
+async function packAndVerifyWorkspaceAsync(workspace, packDir) {
   const sourcePackageJson = readWorkspacePackage(workspace);
   if (sourcePackageJson.private) return null;
 
   assertPublishedExportsMatchSource(workspace, sourcePackageJson);
-  const filename = packWorkspace(workspace, packDir);
-  verifyPackedWorkspace(workspace, sourcePackageJson, filename);
-  const packedPackage = readPackedPackage(filename);
+  const filename = await packWorkspaceAsync(workspace, packDir);
+  const { packedPackage, sizes } = await verifyPackedWorkspaceWithSizeAsync(
+    workspace,
+    sourcePackageJson,
+    filename,
+  );
   console.log(`Verified ${workspace}: packed manifest is publish-safe.`);
-  return { workspace, filename, packedPackage };
+  return { workspace, filename, packedPackage, sizes };
 }
 
-function main() {
-  const packDir = mkdtempSync(join(tmpdir(), "hyperframes-pack-"));
+const LAMBDA_PIN_ASSETS = [
+  { asset: "hyperframes-lambda-handler.zip", flags: [] },
+  { asset: "hyperframes-lambda-video-arm64.oci.tar", flags: ["--video-image"] },
+];
+
+// The publish job pins the Lambda release assets before this check. Anywhere else, sparse stand-ins of release
+// size go through the same pin script, so the size check packs the file list a release publishes. Files a
+// developer already built (zip, image, their hashes and pins) are moved aside first and put back by the cleanup.
+function pinStandInLambdaAssets() {
+  const lambda = join(PACKAGES_DIR, "aws-lambda");
+  const prebuilt = join(lambda, "prebuilt");
+  if (existsSync(join(prebuilt, "handler-zip.json"))) return () => {};
+  const dist = join(ROOT, "dist");
+  mkdirSync(dist, { recursive: true });
+  const built = join(lambda, "dist", "handler.zip");
+  const stands = LAMBDA_PIN_ASSETS.flatMap(({ asset }) => [
+    join(dist, asset),
+    join(dist, `${asset.split(".")[0]}.sha256`),
+  ]);
+  const pins = [join(prebuilt, "handler-zip.json"), join(prebuilt, "video-image.json")];
+  const aside = mkdtempSync(join(dist, "aside-"));
+  const moved = [built, `${built}.manifest.json`, ...stands, ...pins]
+    .filter((path) => existsSync(path))
+    .map((path, index) => {
+      const to = join(aside, String(index));
+      renameSync(path, to);
+      return [path, to];
+    });
+  const restore = () => {
+    [...stands, ...pins].forEach((path) => rmSync(path, { force: true }));
+    moved.forEach(([path, to]) => renameSync(to, path));
+    rmSync(aside, { force: true, recursive: true });
+  };
   try {
-    const packedWorkspaces = listWorkspacePackageDirs()
-      .map((workspace) => packAndVerifyWorkspace(workspace, packDir))
-      .filter(Boolean);
-    verifyPackedConsumer(packDir, packedWorkspaces);
+    for (const { asset, flags } of LAMBDA_PIN_ASSETS) {
+      const path = join(dist, asset);
+      writeFileSync(path, "");
+      truncateSync(path, 150_000_000);
+      execFileSync("bun", [join(lambda, "scripts", "pin-handler-zip.ts"), ...flags], {
+        cwd: ROOT,
+        stdio: "ignore",
+      });
+    }
+  } catch (error) {
+    restore();
+    throw error;
+  }
+  return restore;
+}
+
+/** Copy the packed tarballs out of the temp pack directory, for a job that uploads them. */
+export function keepPackedTarballs(packDir, keepDir) {
+  mkdirSync(keepDir, { recursive: true });
+  for (const name of readdirSync(packDir).filter((file) => file.endsWith(".tgz"))) {
+    copyFileSync(join(packDir, name), join(keepDir, name));
+  }
+}
+
+async function main() {
+  const packDir = mkdtempSync(join(tmpdir(), "hyperframes-pack-"));
+  const unpinLambda = pinStandInLambdaAssets();
+  try {
+    const packedWorkspaces = (
+      await mapWithConcurrency(listWorkspacePackageDirs(), PACK_CONCURRENCY, (workspace) =>
+        packAndVerifyWorkspaceAsync(workspace, packDir),
+      )
+    ).filter(Boolean);
+    await verifyPackedConsumerAsync(packDir, packedWorkspaces);
+    verifyPackageSizes(packedWorkspaces);
+    if (process.env.PACK_KEEP_DIR) keepPackedTarballs(packDir, process.env.PACK_KEEP_DIR);
   } finally {
+    unpinLambda();
     rmSync(packDir, { force: true, recursive: true });
   }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  main();
+  await main();
 }

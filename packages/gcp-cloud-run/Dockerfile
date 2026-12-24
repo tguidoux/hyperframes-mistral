@@ -21,14 +21,14 @@
 # Unlike the AWS Lambda adapter there is no ZIP-size ceiling and no runtime
 # Chrome decompression step — the binary lives in the image at a fixed path.
 
-FROM node:22-bookworm-slim AS beginframe-contract
+FROM node:22.23.5-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS beginframe-contract
 
 # ── System dependencies (identical set to the producer's render image) ───────
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     unzip \
-    ffmpeg \
+    xz-utils \
     libgbm1 \
     libnss3 \
     libatk-bridge2.0-0 \
@@ -54,16 +54,49 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && fc-cache -fv
 
+# ── FFmpeg (pinned) ──────────────────────────────────────────────────────────
+# One pinned static build (BtbN n8.1.2) instead of Debian's apt ffmpeg, so
+# regression baselines and the shipped images use the same FFmpeg version.
+# Bump the URL and sha256 together, and keep in sync with the other Dockerfiles
+# and .github/actions/install-ffmpeg-linux/action.yml.
+ARG TARGETARCH
+ARG FFMPEG_RELEASE=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-08-31-13-27
+ARG FFMPEG_BUILD=ffmpeg-n8.1.2-50-g1a748fe2cd
+ARG FFMPEG_SHA256_AMD64=c733b4b2951e5957e15505f788b2c65a7a41b6da4b289e295852cc38079b4d2b
+ARG FFMPEG_SHA256_ARM64=ae5da4f51b9052390f414005f8ab26c1eed1268f327cce7cb79aa076b29bd66e
+RUN ARCH="${TARGETARCH:-$(uname -m)}"; \
+    case "$ARCH" in \
+      amd64|x86_64) FF_ARCH=linux64; FF_SHA256="$FFMPEG_SHA256_AMD64" ;; \
+      arm64|aarch64) FF_ARCH=linuxarm64; FF_SHA256="$FFMPEG_SHA256_ARM64" ;; \
+      *) echo "unsupported TARGETARCH '$ARCH'" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/ffmpeg.tar.xz "$FFMPEG_RELEASE/$FFMPEG_BUILD-$FF_ARCH-gpl-8.1.tar.xz" \
+    && echo "$FF_SHA256  /tmp/ffmpeg.tar.xz" | sha256sum -c - \
+    && tar -xJf /tmp/ffmpeg.tar.xz -C /usr/local/bin --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' \
+    && rm /tmp/ffmpeg.tar.xz \
+    && ffmpeg -version | grep -F "ffmpeg version ${FFMPEG_BUILD#ffmpeg-}" \
+    && ffprobe -version | grep -F "ffprobe version ${FFMPEG_BUILD#ffmpeg-}"
+
 # ── chrome-headless-shell (deterministic BeginFrame capture) ─────────────────
 # Pinned deliberately. The build-stage contract probe below launches this
 # exact executable and requires a renderer-ready warm-up plus a PNG-returning
-# HeadlessExperimental.beginFrame before the image can build.
-RUN npx --yes @puppeteer/browsers install chrome-headless-shell@148.0.7778.167 \
-      --path /opt/puppeteer \
-    && CHS="$(find /opt/puppeteer/chrome-headless-shell -name chrome-headless-shell -type f | head -n1)" \
+# HeadlessExperimental.beginFrame before the image can build. Chrome for Testing
+# publishes no linux arm64 headless shell and no checksums, so the sha256 below
+# was taken from the archive itself; bump the version and hash together.
+ARG CHROME_HEADLESS_SHELL_VERSION=158.0.8127.107
+ARG CHROME_HEADLESS_SHELL_SHA256_AMD64=a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af
+RUN ARCH="${TARGETARCH:-$(uname -m)}"; \
+    case "$ARCH" in \
+      amd64|x86_64) CHS_SHA256="$CHROME_HEADLESS_SHELL_SHA256_AMD64" ;; \
+      *) echo "no pinned chrome-headless-shell for TARGETARCH '$ARCH'" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/chs.zip "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_HEADLESS_SHELL_VERSION/linux64/chrome-headless-shell-linux64.zip" \
+    && echo "$CHS_SHA256  /tmp/chs.zip" | sha256sum -c - \
+    && unzip -q /tmp/chs.zip -d /opt \
+    && rm /tmp/chs.zip \
     && mkdir -p /opt/chrome \
-    && ln -s "$CHS" /opt/chrome/chrome-headless-shell \
-    && /opt/chrome/chrome-headless-shell --version
+    && ln -s /opt/chrome-headless-shell-linux64/chrome-headless-shell /opt/chrome/chrome-headless-shell \
+    && /opt/chrome/chrome-headless-shell --version | grep -F "$CHROME_HEADLESS_SHELL_VERSION"
 
 # The chromium.ts resolver reads this first; pointing the engine straight at
 # the symlinked binary avoids the runtime cache scan.
@@ -77,12 +110,31 @@ WORKDIR /app
 # Install bun (the repo's package manager / build driver). Pin the version:
 # the container runs `bun dist/server.js` and relies on bun's ESM `require`
 # interop to load the producer bundle, so a future bun release changing that
-# behaviour shouldn't silently break the next image rebuild. Bump deliberately.
-RUN curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.9"
+# behaviour shouldn't silently break the next image rebuild. The sha256s are
+# from the release's SHASUMS256.txt; bump the version and both hashes together.
+ARG BUN_VERSION=1.4.4
+ARG BUN_SHA256_AMD64=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
+ARG BUN_SHA256_ARM64=baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e
+RUN ARCH="${TARGETARCH:-$(uname -m)}"; \
+    case "$ARCH" in \
+      amd64|x86_64) BUN_ARCH=x64; BUN_SHA256="$BUN_SHA256_AMD64" ;; \
+      arm64|aarch64) BUN_ARCH=aarch64; BUN_SHA256="$BUN_SHA256_ARM64" ;; \
+      *) echo "unsupported TARGETARCH '$ARCH'" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-$BUN_ARCH.zip" \
+    && echo "$BUN_SHA256  /tmp/bun.zip" | sha256sum -c - \
+    && mkdir -p /root/.bun/bin \
+    && unzip -q -j /tmp/bun.zip "bun-linux-$BUN_ARCH/bun" -d /root/.bun/bin \
+    && rm /tmp/bun.zip \
+    && /root/.bun/bin/bun --version | grep -Fx "$BUN_VERSION"
 ENV PATH="/root/.bun/bin:$PATH"
 
 # Install workspace dependencies. Copy manifests first for layer caching.
 COPY package.json bun.lock ./
+COPY packages/share/package.json packages/share/package.json
+COPY packages/share/tsconfig.json packages/share/tsconfig.json
+COPY packages/share/src/ packages/share/src/
+COPY packages/share/scripts/ packages/share/scripts/
 COPY packages/core/package.json packages/core/package.json
 COPY packages/engine/package.json packages/engine/package.json
 COPY packages/player/package.json packages/player/package.json
@@ -94,17 +146,27 @@ COPY packages/aws-lambda/package.json packages/aws-lambda/package.json
 COPY packages/gcp-cloud-run/package.json packages/gcp-cloud-run/package.json
 COPY packages/lint/package.json packages/lint/package.json
 COPY packages/parsers/package.json packages/parsers/package.json
+# The share prepare script typechecks its parser imports during bun install.
+COPY packages/parsers/src/ packages/parsers/src/
 COPY packages/sdk/package.json packages/sdk/package.json
 COPY packages/sdk-playground/package.json packages/sdk-playground/package.json
+COPY packages/inspector/package.json packages/inspector/package.json
 COPY packages/studio-server/package.json packages/studio-server/package.json
 COPY scripts/package-subpaths.mjs scripts/package-subpaths.mjs
-RUN bun install --frozen-lockfile
+COPY scripts/tsc-build.mjs scripts/tsc-build.mjs
+# A corrupt tarball extraction can print an error and then hang instead of
+# exiting (seen in Dockerfile.test, run 35468046055). Bound each attempt and
+# retry once, so a prod deploy build fails fast instead of hanging.
+RUN timeout 300 bun install --frozen-lockfile \
+    || timeout 300 bun install --frozen-lockfile
 
 # Fail the image build closed if the packaged executable cannot perform the
 # same BeginFrame operation the distributed renderer relies on. Generate the
 # argument list with the production engine helper so a launcher-flag regression
 # invalidates this layer and fails the contract instead of testing a duplicate
 # hard-coded profile.
+COPY packages/core/ packages/core/
+COPY packages/parsers/ packages/parsers/
 COPY packages/engine/ packages/engine/
 COPY packages/aws-lambda/scripts/probe-beginframe.ts packages/aws-lambda/scripts/probe-beginframe.ts
 RUN bun -e 'import { buildChromeArgs } from "./packages/engine/src/services/browserManager.ts"; await Bun.write("/tmp/hf-gcp-chrome-args.json", JSON.stringify(buildChromeArgs({ width: 800, height: 600, captureMode: "beginframe", platform: "linux" }, { browserGpuMode: "software" })))' \
@@ -112,27 +174,39 @@ RUN bun -e 'import { buildChromeArgs } from "./packages/engine/src/services/brow
       --executable-path /opt/chrome/chrome-headless-shell \
       --launch-args-json /tmp/hf-gcp-chrome-args.json
 
+# Reports whether this exact pinned binary gets a hardware WebGPU adapter. A software-only
+# host reports "no usable adapter" without failing the build; its WebGPU compositions refuse
+# to render at run time. A real script file, not an inline `bun -e` eval: the eval's
+# synthetic `/app/[eval]` path can't resolve the workspace-hoisted `puppeteer-core`.
+COPY packages/aws-lambda/scripts/probe-webgpu-adapter.ts packages/aws-lambda/scripts/probe-webgpu-adapter.ts
+RUN bun packages/aws-lambda/scripts/probe-webgpu-adapter.ts \
+      --executable-path /opt/chrome/chrome-headless-shell
+
 # CI targets `beginframe-contract` directly, so pin/probe changes do not need
 # the full monorepo build merely to verify browser capability. The deployable
 # image continues from the already-proven binary and installed workspaces.
 FROM beginframe-contract AS runtime
 
-# Copy source for the packages the render path needs.
+# Copy source for the packages the render path needs, plus the shared post-emit
+# import rewrite their builds run.
+COPY scripts/rewrite-relative-import-extensions.mjs scripts/rewrite-relative-import-extensions.mjs
 COPY packages/core/ packages/core/
 COPY packages/engine/ packages/engine/
 COPY packages/producer/ packages/producer/
 COPY packages/gcp-cloud-run/ packages/gcp-cloud-run/
 COPY packages/lint/ packages/lint/
 COPY packages/parsers/ packages/parsers/
+COPY packages/share/ packages/share/
 COPY packages/sdk/ packages/sdk/
 COPY packages/sdk-playground/ packages/sdk-playground/
 COPY packages/studio-server/ packages/studio-server/
 
 # Build workspace dependencies before the producer bundle. The published
 # workspace packages are not prebuilt in a fresh clone, so producer's esbuild
-# resolution otherwise fails on parsers/core compiler entrypoints. Generate
-# embedded font data so glyph layout matches production.
+# resolution otherwise fails on parsers/core compiler entrypoints. Core's build
+# also generates the embedded font data, so glyph layout matches production.
 RUN bun run --cwd packages/parsers build \
+    && bun run --cwd packages/share build \
     && bun run --cwd packages/lint build \
     && bun run --cwd packages/studio-server build \
     && bun run --cwd packages/core build \
@@ -140,12 +214,14 @@ RUN bun run --cwd packages/parsers build \
     && bun run --cwd packages/sdk build \
     && bun run --cwd packages/sdk-playground build \
     && bun run --cwd packages/engine build \
-    && (cd packages/producer && bunx tsx scripts/generate-font-data.ts) \
     && bun run --cwd packages/producer build \
     && bun run --cwd packages/gcp-cloud-run build
 
 # Cloud Run injects PORT (default 8080). The server reads it.
 ENV PORT=8080
+# Render pages reach only their own project server and public addresses: not this
+# service's port, the metadata server or other loopback and private hosts.
+ENV PRODUCER_RESTRICT_PAGE_NETWORK=true
 EXPOSE 8080
 
 WORKDIR /app/packages/gcp-cloud-run

@@ -1,28 +1,36 @@
 ---
 title: "VPN YouTube Spot"
 description: "Snappy Apple-style YouTube insert showing a phone finding and installing a friendly VPN app with sound effects."
+mode: "frame"
 ---
 
+import { CatalogDetail, CatalogSlot } from "/snippets/catalog-detail.jsx";
 import { InstallCommand } from "/snippets/install-command.jsx";
 
-<iframe
-  className="w-full aspect-video rounded-xl border-0 bg-zinc-100 dark:bg-zinc-800"
-  title="vpn-youtube-spot preview"
-  loading="lazy"
-  srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;overflow:hidden;background:transparent}hyperframes-player{display:block;width:100%;height:100%}</style><script src="https://cdn.jsdelivr.net/npm/@hyperframes/player@latest/dist/hyperframes-player.global.js"><\/script></head><body><script>fetch("/public/catalog/blocks/vpn-youtube-spot.json").then(function(r){return r.json()}).then(function(d){var p=document.createElement("hyperframes-player");p.setAttribute("srcdoc",d.html);p.setAttribute("controls","");p.setAttribute("autoplay","");p.setAttribute("loop","");p.setAttribute("muted","");p.setAttribute("poster","https://static.heygen.ai/hyperframes-oss/docs/images/catalog/blocks/vpn-youtube-spot.png");document.body.appendChild(p)});<\/script></body></html>`}
-/>
+<div className="hf-ve-static-head not-prose">
+  <h1>VPN YouTube Spot</h1>
+  <p>Snappy Apple-style YouTube insert showing a phone finding and installing a friendly VPN app with sound effects.</p>
+  <div className="mt-4 flex flex-wrap items-center gap-3">
+    <a href="https://hyperframes.studio/agent?send=1&amp;src=docs-block-vpn-youtube-spot&amp;prompt=Make%20a%20video%20with%20the%20VPN%20YouTube%20Spot%20block" className="inline-flex items-center rounded-full bg-zinc-950 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-500 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200">Use this in Studio, free →</a>
+    <span className="text-sm text-zinc-600 dark:text-zinc-400">Opens Studio with this block in the prompt · no credit card</span>
+  </div>
+</div>
 
-## Install
+<CatalogDetail
+  previewSrc="/public/catalog/blocks/vpn-youtube-spot.json"
+  compositionId="vpn-youtube-spot"
+  compositionSrc="compositions/vpn-youtube-spot.html"
+  title="VPN YouTube Spot"
+  variables={[]}
+  meta={{"duration":7,"width":1920,"height":1080,"category":"Showcases","badge":"Stable","codeLines":987}}
+  attribution={{"author":"Stronkter","authorUrl":"https://x.com/Stronkter","path":"registry/blocks/vpn-youtube-spot","tags":["app","showcase","youtube","sfx"]}}
+  hasCode
+  rawUrl="https://raw.githubusercontent.com/heygen-com/hyperframes/main/registry/blocks/vpn-youtube-spot/vpn-youtube-spot.html"
+>
 
-<InstallCommand command="npx hyperframes add vpn-youtube-spot" item="vpn-youtube-spot" />
+<CatalogSlot slot="code">
 
-That writes `compositions/vpn-youtube-spot.html`, plus 1 supporting file under `assets/`.
-
-## Source
-
-<Accordion title={`vpn-youtube-spot.html`}>
-
-```html
+```html vpn-youtube-spot.html
 <!doctype html>
 <html lang="en">
   <head>
@@ -1012,15 +1020,38 @@ That writes `compositions/vpn-youtube-spot.html`, plus 1 supporting file under `
 </html>
 ```
 
-</Accordion>
+</CatalogSlot>
 
-## Usage
+<CatalogSlot slot="install">
 
-After installing, add the block to your host composition:
+<InstallCommand command="npx hyperframes add vpn-youtube-spot" item="vpn-youtube-spot" />
 
-```html
-<div data-composition-id="vpn-youtube-spot" data-composition-src="compositions/vpn-youtube-spot.html" data-start="0" data-duration="7" data-track-index="1" data-width="1920" data-height="1080"></div>
+That writes `compositions/vpn-youtube-spot.html`, plus 1 supporting file under `assets/`.
+
+</CatalogSlot>
+
+</CatalogDetail>
+
+<div data-static-slot="docs" className="prose prose-gray dark:prose-invert">
+
+## Add it to your video
+
+It runs for 7 seconds at 1920×1080. Paste this into your composition:
+
+```html index.html
+<div
+  data-composition-id="vpn-youtube-spot"
+  data-composition-src="compositions/vpn-youtube-spot.html"
+  data-start="0"
+  data-duration="7"
+  data-track-index="1"
+  data-width="1920"
+  data-height="1080"
+></div>
 ```
+
+Move it in time with `data-start`. Put it on a different timeline row with
+`data-track-index`. See [data attributes](/concepts/data-attributes) for the rest.
 
 {/* hf:generated-footer */}
 
@@ -1039,5 +1070,7 @@ HyperFrames by HeyGen make me a 7s video with Apple-style bold font and styling:
 ## Related topics
 
 - [Browse the complete Catalog](/catalog)
-- [Add assets and Catalog items in Studio](/studio/assets-and-blocks)
-- [Build a richer composition](/go-further)
+- [Add assets and Catalog items in the browser editor](/studio/assets-and-blocks)
+- [Put blocks together into one video](/concepts/compositions)
+
+</div>

@@ -14,17 +14,22 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { downloadFile } from "../utils/download.js";
-import { readConfig, writeConfig } from "../telemetry/config.js";
+import {
+  privateCacheFile,
+  privateCacheFolder,
+  privateCacheProblem,
+} from "../utils/privateCacheFolder.js";
+import { readConfig, updateLocalModelConsent } from "../telemetry/config.js";
 
 /**
- * bge-small-en-v1.5: 62.17 MTEB average against 62.3 for the hosted model this
- * substitutes for, at 384 dimensions instead of 1536. Chosen for being close to
- * parity while small enough to ship, not for being a weaker tier.
+ * bge-small-en-v1.5: 62.17 MTEB average against 62.3 for text-embedding-3-small,
+ * the model it was chosen against, at 384 dimensions instead of 1536. Chosen for
+ * being close to parity while small enough to ship, not for being a weaker tier.
  */
 export const LOCAL_MODEL_ID = "bge-small-en-v1.5";
 export const LOCAL_MODEL_DIMENSIONS = 384;
@@ -34,7 +39,14 @@ export const LOCAL_MODEL_SIZE_MB = 33;
 /** bge retrieval expects short queries to carry this prefix; passages do not. */
 export const QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: ";
 
-const MODELS_DIR = join(homedir(), ".hyperframes", "models");
+const modelsDir = () =>
+  privateCacheFolder("models")?.dir ?? join(homedir(), ".hyperframes", "models");
+
+// Read only from a private folder: the file is hashed here and loaded again later.
+function privateModelFile(file: ModelFile): string | undefined {
+  const folder = privateCacheFolder("models");
+  return folder && privateCacheFile(folder, basename(file.dest()));
+}
 
 /**
  * Where the two halves come from.
@@ -82,21 +94,31 @@ export function localModelConsent(): LocalModelDecision {
   return readConfig().localEmbeddingEnabled;
 }
 
-export function recordLocalModelConsent(enabled: boolean): void {
-  writeConfig({ ...readConfig(), localEmbeddingEnabled: enabled });
+export function recordLocalModelConsent(enabled: boolean): LocalModelDecision {
+  return updateLocalModelConsent(() => enabled);
+}
+
+/** The answer saved right now, read through the settings lock so a write in progress lands first. */
+export function savedLocalModelConsent(): LocalModelDecision {
+  return updateLocalModelConsent((onDisk) => onDisk);
+}
+
+/** --yes in a run nobody watches: it answers only a question never asked. Returns the decision that stands. */
+export function assumeLocalModelConsent(): LocalModelDecision {
+  return updateLocalModelConsent((onDisk) => onDisk ?? true);
 }
 
 export function localModelPath(): string {
-  return join(MODELS_DIR, `${LOCAL_MODEL_ID}.onnx`);
+  return join(modelsDir(), `${LOCAL_MODEL_ID}.onnx`);
 }
 
 export function localTokenizerPath(): string {
-  return join(MODELS_DIR, `${LOCAL_MODEL_ID}.tokenizer.json`);
+  return join(modelsDir(), `${LOCAL_MODEL_ID}.tokenizer.json`);
 }
 
 function modelFileIsValid(file: ModelFile): boolean {
-  const path = file.dest();
-  if (!existsSync(path)) return false;
+  const path = privateModelFile(file);
+  if (!path || !existsSync(path)) return false;
   try {
     return createHash("sha256").update(readFileSync(path)).digest("hex") === file.sha256;
   } catch {
@@ -126,6 +148,8 @@ export type LocalModelStatus =
 export function localModelStatus(): LocalModelStatus {
   const consent = localModelConsent();
   if (consent === false) return { status: "declined" };
+  const folderProblem = privateCacheProblem("models");
+  if (folderProblem) return { status: "unavailable", reason: folderProblem };
   if (isLocalModelReady()) return { status: "ready" };
   if (consent === undefined) return { status: "not-asked" };
   return { status: "unavailable", reason: "model not downloaded yet" };
@@ -142,7 +166,7 @@ export function localModelStatus(): LocalModelStatus {
 export async function ensureLocalModel(): Promise<boolean> {
   if (isLocalModelReady()) return true;
   try {
-    mkdirSync(MODELS_DIR, { recursive: true });
+    if (!privateCacheFolder("models", { create: true })) return false;
     for (const file of LOCAL_MODEL_ARTIFACTS) {
       if (modelFileIsValid(file)) continue;
       const dest = file.dest();

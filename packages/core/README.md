@@ -1,78 +1,43 @@
 # @hyperframes/core
 
-Types, parsers, generators, compiler, linter, runtime, and frame adapters for the Hyperframes video framework.
+The shared HyperFrames composition model: types, the HTML generator, the timing compiler, and the browser runtime.
+
+Most people should use the [CLI](https://hyperframes.heygen.com/developers/cli), [Studio](https://hyperframes.heygen.com/studio) or the [SDK](https://hyperframes.heygen.com/sdk/quickstart). Install Core when you generate composition HTML, compile projects, or build tooling on the shared types.
 
 ## Install
 
 ```bash
-npm install @hyperframes/core
+npm install @hyperframes/core @hyperframes/parsers
 ```
 
-> Most users don't need to install core directly — the [CLI](../cli), [producer](../producer), and [studio](../studio) packages depend on it internally.
+## Usage
 
-## What's inside
+Read the clips out of a composition and generate a fresh one from them. The parser needs a DOM; in Node, install the one HyperFrames uses:
 
-| Module             | Description                                                                                          |
-| ------------------ | ---------------------------------------------------------------------------------------------------- |
-| **Types**          | `TimelineElement`, `CompositionSpec`, `Asset`, canvas dimensions, defaults                           |
-| **Parsers**        | `parseHtml` — extract timeline elements from HTML; `parseGsapScript` — parse GSAP animations         |
-| **Generators**     | `generateHyperframesHtml` — produce valid Hyperframes HTML from a composition spec                   |
-| **Compiler**       | `compileTimingAttrs` — resolve `data-start` / `data-duration` into absolute times                    |
-| **Linter**         | `lintHyperframeHtml` — validate Hyperframes HTML (missing attributes, overlapping tracks, etc.)      |
-| **Runtime**        | IIFE script injected into the browser — manages seek, media playback, and the `window.__hf` protocol |
-| **Frame Adapters** | Pluggable animation drivers (GSAP, Lottie, CSS, or custom)                                           |
+```ts
+import { generateHyperframesHtml, parseHtml } from "@hyperframes/core";
+import { DOMParser } from "@hyperframes/parsers/linkedom";
 
-## Frame Adapters
+globalThis.DOMParser ??= DOMParser;
 
-A frame adapter tells the engine how to seek your animation to a specific frame:
-
-```typescript
-import { createGSAPFrameAdapter } from "@hyperframes/core";
-
-const adapter = createGSAPFrameAdapter({
-  getTimeline: () => gsap.timeline(),
-  compositionId: "my-video",
-});
+const { elements } = parseHtml(html);
+const output = generateHyperframesHtml(elements, 5, { compositionId: "my-video" });
 ```
 
-Implement `FrameAdapter` for custom animation runtimes:
+`generateHyperframesHtml` emits authored CSS and animation code as is: only pass inputs you wrote or trust.
 
-```typescript
-import type { FrameAdapter } from "@hyperframes/core";
+## API
 
-const myAdapter: FrameAdapter = {
-  id: "my-adapter",
-  getDurationFrames: () => 300,
-  seekFrame: (frame) => {
-    /* seek your animation */
-  },
-};
-```
+| Import                                   | Use it for                                                                    |
+| ---------------------------------------- | ----------------------------------------------------------------------------- |
+| `@hyperframes/core`                      | Types, `parseHtml`, `generateHyperframesHtml`, `getVariables`, frame adapters |
+| `@hyperframes/core/compiler`             | `compileHtml`, `bundleToSingleHtml`, `validateHyperframeHtmlContract`         |
+| `@hyperframes/core/variables`            | Variable declarations and validation                                          |
+| `@hyperframes/core/composition-contract` | Composition contract helpers                                                  |
+| `@hyperframes/core/runtime`              | The prebuilt browser runtime script                                           |
 
-## Parsing and generating HTML
-
-```typescript
-import { parseHtml, generateHyperframesHtml } from "@hyperframes/core";
-
-const { elements, metadata } = parseHtml(htmlString);
-const html = generateHyperframesHtml(spec);
-```
-
-## Linting
-
-```typescript
-import { lintHyperframeHtml } from "@hyperframes/core/lint";
-
-const result = lintHyperframeHtml(htmlString);
-// result.findings: { severity, message, elementId }[]
-```
+Parsing and linting have their own packages, [`@hyperframes/parsers`](https://hyperframes.heygen.com/packages/parsers) and [`@hyperframes/lint`](https://hyperframes.heygen.com/packages/lint). Core re-exports them for older imports; `@hyperframes/core/lint` is deprecated.
 
 ## Documentation
 
-Full documentation: [hyperframes.heygen.com/packages/core](https://hyperframes.heygen.com/packages/core)
-
-## Related packages
-
-- [`@hyperframes/engine`](../engine) — rendering engine that drives the browser
-- [`@hyperframes/producer`](../producer) — full render pipeline (capture + encode)
-- [`hyperframes`](../cli) — CLI
+[hyperframes.heygen.com/packages/core](https://hyperframes.heygen.com/packages/core)

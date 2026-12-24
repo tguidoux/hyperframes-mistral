@@ -54,12 +54,11 @@ describe("buildSlideshowIslandHtml", () => {
 });
 
 describe("persistSlideshowManifest — op construction", () => {
-  function makeDeps(writeProjectFile: ReturnType<typeof vi.fn>): CutoverDeps {
+  function makeDeps(writeProjectFile: CutoverDeps["writeProjectFile"]): CutoverDeps {
     return {
       editHistory: { recordEdit: vi.fn().mockResolvedValue(undefined) },
       writeProjectFile,
       reloadPreview: vi.fn(),
-      domEditSaveTimestampRef: { current: 0 },
     };
   }
 
@@ -75,6 +74,7 @@ describe("persistSlideshowManifest — op construction", () => {
     const recordEdit = deps.editHistory.recordEdit as ReturnType<typeof vi.fn>;
 
     await persistSlideshowManifest({
+      editIds: ["edit-id"],
       manifest: { slides: [{ sceneId: "scene-2" }] },
       originalContent: originalHtml,
       targetPath: "/proj/comp.html",
@@ -94,6 +94,7 @@ describe("persistSlideshowManifest — op construction", () => {
     const writeProjectFile = vi.fn().mockResolvedValue(undefined);
     const deps = makeDeps(writeProjectFile);
     await persistSlideshowManifest({
+      editIds: ["edit-id"],
       manifest: { slides: [{ sceneId: "new-scene" }] },
       originalContent: baseHtml,
       targetPath: "/proj/comp.html",
@@ -117,6 +118,7 @@ describe("persistSlideshowManifest — op construction", () => {
     const writeProjectFile = vi.fn().mockResolvedValue(undefined);
     const deps = makeDeps(writeProjectFile);
     await persistSlideshowManifest({
+      editIds: ["edit-id"],
       manifest: { slides: [{ sceneId: "fresh" }] },
       originalContent: twoIslandHtml,
       targetPath: "/proj/comp.html",

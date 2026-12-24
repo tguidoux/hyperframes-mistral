@@ -2,7 +2,7 @@
  * Timing Compiler
  *
  * Shared, pure HTML compilation that normalizes timing attributes.
- * Works in both Node.js and browser (regex-based, no DOM).
+ * Works in both Node.js and browser without a DOM.
  *
  * Guarantees every timed element gets:
  * - id on media elements when missing
@@ -18,12 +18,14 @@
  * `data-end` off so extract can resolve the id-ref later.
  */
 
+import { scanHtmlOpeningTags, decodeAuthoredAttribute } from "@hyperframes/parsers";
 import { parseNumeric } from "@hyperframes/parsers/composition-contract";
 import {
   parseStrictFiniteTimingNumber,
-  readElementPlaybackRate,
+  readElementRateSpec,
   readMediaStart,
 } from "../runtime/playbackRate.js";
+import type { RateSpec } from "../speedRamp.js";
 // ── Types ────────────────────────────────────────────────────────────────
 
 export interface UnresolvedElement {
@@ -34,7 +36,7 @@ export interface UnresolvedElement {
   end?: number;
   duration?: number;
   mediaStart: number;
-  playbackRate: number;
+  playbackRate: RateSpec;
   compositionSrc?: string;
 }
 
@@ -50,7 +52,7 @@ export interface ResolvedMediaElement {
   start: number;
   duration: number;
   mediaStart: number;
-  playbackRate: number;
+  playbackRate: RateSpec;
   loop: boolean;
 }
 
@@ -84,66 +86,96 @@ export function shouldClampResolvedMediaDuration(
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
-function getAttr(tag: string, attr: string): string | null {
-  // `(?<![\w-])` anchors the attribute name to a fresh start. Without it,
-  // `getAttr(tag, "id")` matches the trailing `id="…"` inside `data-hf-id="…"`
-  // (and "src" inside `data-src`, etc.) and returns a phantom value. That bug
-  // made compileTag believe a Studio-stamped `data-hf-id`-only element already
-  // had an `id`, so it skipped its `hf-video-N` injection — leaving the element
-  // with no real `el.id`, which the render pipeline keys off of (blank wash).
-  const match = tag.match(new RegExp(`(?<![\\w-])${attr}=["']([^"']+)["']`));
-  return match ? (match[1] ?? null) : null;
+function sourceAttribute(tag: string, name: string) {
+  return scanHtmlOpeningTags(tag)[0]?.attributes.find((attr) => attr.name === name);
 }
 
-function hasAttr(tag: string, attr: string): boolean {
-  return new RegExp(`\\s${attr}(?:\\s|=|>|/)`).test(tag);
+function getAttr(tag: string, name: string): string | null {
+  return tagAttrReader(tag).getAttribute(name);
+}
+
+function tagAttrReader(tag: string): Pick<Element, "getAttribute"> {
+  const attributes = scanHtmlOpeningTags(tag)[0]?.attributes ?? [];
+  return {
+    getAttribute: (name) => {
+      const attr = attributes.find((attr) => attr.name === name);
+      return attr?.kind === "value" ? decodeAuthoredAttribute(attr.value) : null;
+    },
+  };
+}
+
+function hasAttr(tag: string, name: string): boolean {
+  return sourceAttribute(tag, name) !== undefined;
 }
 
 function injectAttr(tag: string, attr: string, value: string): string {
   return tag.replace(/>$/, ` ${attr}="${value}">`);
 }
 
-function setAttr(tag: string, attr: string, value: string): string {
-  if (!hasAttr(tag, attr)) return injectAttr(tag, attr, value);
-  return tag.replace(new RegExp(`(${attr}=["'])[^"']*(["'])`), `$1${value}$2`);
+function setAttr(tag: string, name: string, value: string): string {
+  const attr = sourceAttribute(tag, name);
+  if (!attr) return injectAttr(tag, name, value);
+  return tag.slice(0, attr.start) + `${name}="${value}"` + tag.slice(attr.end);
 }
 
-// Real media/timing elements never live inside comments, <script>, or <style>.
-// The tag regexes below aren't comment-aware, so a comment that merely mentions
-// `<video>`/`<audio>` gets rewritten as if it were a real element (issue #1938).
-// Mask those inert regions with placeholders (no `<`, so the tag regexes skip
-// them) before scanning, then restore them verbatim.
-const INERT_REGION_RE =
-  /<!--[\s\S]*?-->|<script\b[\s\S]*?<\/script\s*>|<style\b[\s\S]*?<\/style\s*>/gi;
-
-// The NUL delimiters must stay as \u0000 escapes: raw 0x00 bytes make this file
-// binary to git and are corrupted by Bun's transpiler when bundled (issue #2139).
-function maskInertRegions(html: string): { masked: string; restore: (s: string) => string } {
-  const stash: string[] = [];
-  const masked = html.replace(INERT_REGION_RE, (region) => {
-    const token = `\u0000HFMASK${stash.length}\u0000`;
-    stash.push(region);
-    return token;
-  });
-  const restore = (s: string): string =>
-    // oxlint-disable-next-line no-control-regex -- NUL cannot appear in HTML, which is what makes it a safe mask delimiter
-    s.replace(/\u0000HFMASK(\d+)\u0000/g, (_, i) => stash[Number(i)] ?? "");
-  return { masked, restore };
+function* iterateOpeningTags(html: string, names: readonly string[]) {
+  for (const span of scanHtmlOpeningTags(html)) {
+    if (span.closed && names.includes(span.name)) {
+      yield { tag: html.slice(span.start, span.end), index: span.start, end: span.end };
+    }
+  }
 }
 
-// ── Core compilation ─────────────────────────────────────────────────────
+function replaceOpeningTags(
+  html: string,
+  names: readonly string[],
+  replace: (tag: string) => string,
+): string {
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const { tag, index, end } of iterateOpeningTags(html, names)) {
+    parts.push(html.slice(cursor, index), replace(tag));
+    cursor = end;
+  }
+  parts.push(html.slice(cursor));
+  return parts.join("");
+}
 
-function compileTag(
-  tag: string,
-  isVideo: boolean,
-  generateId: () => number,
-): { tag: string; unresolved: UnresolvedElement | null } {
+/** Applies each tag's durations, in the order given, in one scan of the page however many there are. */
+function applyDurationsById(
+  html: string,
+  resolutions: readonly ResolvedDuration[],
+  apply: (tag: string, duration: number) => string,
+): string {
+  const durationsById = new Map<string, number[]>();
+  for (const { id, duration } of resolutions) {
+    const durations = durationsById.get(id);
+    if (durations) durations.push(duration);
+    else durationsById.set(id, [duration]);
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const span of scanHtmlOpeningTags(html)) {
+    if (!span.closed) continue;
+    const attr = span.attributes.find((attr) => attr.name === "id");
+    if (attr?.kind !== "value") continue;
+    const durations = durationsById.get(decodeAuthoredAttribute(attr.value));
+    if (!durations) continue;
+    parts.push(
+      html.slice(cursor, span.start),
+      durations.reduce(apply, html.slice(span.start, span.end)),
+    );
+    cursor = span.end;
+  }
+  parts.push(html.slice(cursor));
+  return parts.join("");
+}
+
+function withDefaultTimingAttrs(tag: string, tagName: string, generateId: () => number) {
   let result = tag;
-  let unresolved: UnresolvedElement | null = null;
-
   let id = getAttr(result, "id");
   if (!id) {
-    id = `${isVideo ? "hf-video" : "hf-audio"}-${generateId()}`;
+    id = `hf-${tagName}-${generateId()}`;
     result = injectAttr(result, "id", id);
   }
   let startStr = getAttr(result, "data-start");
@@ -152,10 +184,27 @@ function compileTag(
     result = injectAttr(result, "data-hf-auto-start", "");
     startStr = "0";
   }
-  const start = parseNumeric(startStr);
-  const attrReader = { getAttribute: (name: string) => getAttr(result, name) };
+  return { tag: result, id, start: parseNumeric(startStr) };
+}
+
+function withVideoAudioFlag(tag: string, isVideo: boolean): string {
+  if (!isVideo || hasAttr(tag, "data-has-audio")) return tag;
+  return injectAttr(tag, "data-has-audio", hasAttr(tag, "muted") ? "false" : "true");
+}
+
+function compileTag(
+  tag: string,
+  isVideo: boolean,
+  generateId: () => number,
+): { tag: string; unresolved: UnresolvedElement | null } {
+  const tagName = isVideo ? "video" : "audio";
+  const defaults = withDefaultTimingAttrs(tag, tagName, generateId);
+  let result = defaults.tag;
+  let unresolved: UnresolvedElement | null = null;
+  const { id, start } = defaults;
+  const attrReader = tagAttrReader(result);
   const mediaStart = readMediaStart(attrReader);
-  const playbackRate = readElementPlaybackRate(attrReader);
+  const playbackRate = readElementRateSpec(attrReader);
 
   // 1. Compute data-end from data-start + data-duration. Skip relative id-refs.
   if (!hasAttr(result, "data-end")) {
@@ -165,11 +214,11 @@ function compileTag(
       if (start != null) {
         result = injectAttr(result, "data-end", String(start + duration));
       }
-    } else if (id) {
+    } else {
       // No data-duration: mark as unresolved so caller can provide it
       unresolved = {
         id,
-        tagName: isVideo ? "video" : "audio",
+        tagName,
         src: getAttr(result, "src") ?? undefined,
         start: start ?? 0,
         mediaStart,
@@ -178,12 +227,7 @@ function compileTag(
     }
   }
 
-  // 2. Add data-has-audio to <video> elements. Muted videos are visual-only by
-  // contract; audible media should be represented by either an unmuted video
-  // with data-has-audio="true" or a separate <audio> element.
-  if (isVideo && !hasAttr(result, "data-has-audio")) {
-    result = injectAttr(result, "data-has-audio", hasAttr(result, "muted") ? "false" : "true");
-  }
+  result = withVideoAudioFlag(result, isVideo);
 
   return { tag: result, unresolved };
 }
@@ -203,18 +247,15 @@ export function compileTimingAttrs(html: string): CompilationResult {
   let nextVideoId = 0;
   let nextAudioId = 0;
 
-  const { masked, restore } = maskInertRegions(html);
-  html = masked;
-
   // Process <video ...> tags
-  html = html.replace(/<video[^>]*>/gi, (match) => {
+  html = replaceOpeningTags(html, ["video"], (match) => {
     const { tag, unresolved: u } = compileTag(match, true, () => nextVideoId++);
     if (u) unresolved.push(u);
     return tag;
   });
 
   // Process <audio ...> tags
-  html = html.replace(/<audio[^>]*>/gi, (match) => {
+  html = replaceOpeningTags(html, ["audio"], (match) => {
     const { tag, unresolved: u } = compileTag(match, false, () => nextAudioId++);
     if (u) unresolved.push(u);
     return tag;
@@ -222,9 +263,9 @@ export function compileTimingAttrs(html: string): CompilationResult {
 
   // Identify unresolved timed elements (divs with data-start but no data-end/data-duration)
   // These are typically compositions whose duration depends on GSAP timelines
-  html.replace(/<(?:div|section)[^>]*>/gi, (match) => {
-    if (!hasAttr(match, "data-start")) return match;
-    if (hasAttr(match, "data-end") || hasAttr(match, "data-duration")) return match;
+  for (const { tag: match } of iterateOpeningTags(html, ["div", "section"])) {
+    if (!hasAttr(match, "data-start")) continue;
+    if (hasAttr(match, "data-end") || hasAttr(match, "data-duration")) continue;
 
     const id = getAttr(match, "id");
     const compositionSrc = getAttr(match, "data-composition-src");
@@ -239,11 +280,9 @@ export function compileTimingAttrs(html: string): CompilationResult {
         compositionSrc: compositionSrc ?? undefined,
       });
     }
+  }
 
-    return match;
-  });
-
-  return { html: restore(html), unresolved };
+  return { html, unresolved };
 }
 
 /**
@@ -254,35 +293,24 @@ export function compileTimingAttrs(html: string): CompilationResult {
  * GSAP timeline queries.
  */
 export function injectDurations(html: string, resolutions: ResolvedDuration[]): string {
-  for (const { id, duration } of resolutions) {
-    // Match the element's opening tag by id
-    const idPattern = new RegExp(`(<[^>]*id=["']${escapeRegex(id)}["'][^>]*>)`, "gi");
+  return applyDurationsById(html, resolutions, (tag, duration) => {
+    let result = tag;
 
-    html = html.replace(idPattern, (tag) => {
-      let result = tag;
+    // Add data-duration if missing
+    if (parseStrictFiniteTimingNumber(getAttr(result, "data-duration")) == null) {
+      result = setAttr(result, "data-duration", String(duration));
+    }
 
-      // Add data-duration if missing
-      if (parseStrictFiniteTimingNumber(getAttr(result, "data-duration")) == null) {
-        result = setAttr(result, "data-duration", String(duration));
+    // Add data-end if missing. Skip relative id-refs.
+    if (!hasAttr(result, "data-end")) {
+      const start = parseNumeric(getAttr(result, "data-start"));
+      if (start != null) {
+        result = injectAttr(result, "data-end", String(start + duration));
       }
+    }
 
-      // Add data-end if missing. Skip relative id-refs.
-      if (!hasAttr(result, "data-end")) {
-        const start = parseNumeric(getAttr(result, "data-start"));
-        if (start != null) {
-          result = injectAttr(result, "data-end", String(start + duration));
-        }
-      }
-
-      return result;
-    });
-  }
-
-  return html;
-}
-
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return result;
+  });
 }
 
 /**
@@ -292,11 +320,7 @@ function escapeRegex(str: string): string {
 export function extractResolvedMedia(html: string): ResolvedMediaElement[] {
   const resolved: ResolvedMediaElement[] = [];
 
-  html = maskInertRegions(html).masked;
-  const mediaRegex = /<(?:video|audio)[^>]*>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = mediaRegex.exec(html)) !== null) {
-    const tag = match[0];
+  for (const { tag } of iterateOpeningTags(html, ["video", "audio"])) {
     const id = getAttr(tag, "id");
     const durationStr = getAttr(tag, "data-duration");
     if (!id || durationStr === null) continue;
@@ -306,7 +330,7 @@ export function extractResolvedMedia(html: string): ResolvedMediaElement[] {
 
     const isVideo = /^<video/i.test(tag);
     const startStr = getAttr(tag, "data-start");
-    const attrReader = { getAttribute: (name: string) => getAttr(tag, name) };
+    const attrReader = tagAttrReader(tag);
 
     resolved.push({
       id,
@@ -315,7 +339,7 @@ export function extractResolvedMedia(html: string): ResolvedMediaElement[] {
       start: parseNumeric(startStr) ?? 0,
       duration,
       mediaStart: readMediaStart(attrReader),
-      playbackRate: readElementPlaybackRate(attrReader),
+      playbackRate: readElementRateSpec(attrReader),
       loop: hasAttr(tag, "loop"),
     });
   }
@@ -329,21 +353,15 @@ export function extractResolvedMedia(html: string): ResolvedMediaElement[] {
  * and recomputes data-end accordingly.
  */
 export function clampDurations(html: string, clamps: ResolvedDuration[]): string {
-  for (const { id, duration } of clamps) {
-    const idPattern = new RegExp(`(<[^>]*id=["']${escapeRegex(id)}["'][^>]*>)`, "gi");
+  return applyDurationsById(html, clamps, (tag, duration) => {
+    // Replace data-duration value
+    if (hasAttr(tag, "data-duration")) tag = setAttr(tag, "data-duration", String(duration));
 
-    html = html.replace(idPattern, (tag) => {
-      // Replace data-duration value
-      tag = tag.replace(/data-duration=["'][^"']*["']/, `data-duration="${duration}"`);
+    const start = parseNumeric(getAttr(tag, "data-start"));
+    if (start != null && hasAttr(tag, "data-end")) {
+      tag = setAttr(tag, "data-end", String(start + duration));
+    }
 
-      const start = parseNumeric(getAttr(tag, "data-start"));
-      if (start != null) {
-        tag = tag.replace(/data-end=["'][^"']*["']/, `data-end="${start + duration}"`);
-      }
-
-      return tag;
-    });
-  }
-
-  return html;
+    return tag;
+  });
 }

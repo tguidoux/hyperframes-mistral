@@ -1,9 +1,13 @@
-import { useState, useCallback, useRef, useEffect } from "react";
+import { formatTimelineBlock } from "../player/lib/describeClips";
+import { buildProjectApiPath } from "../utils/projectRouting";
+import { useState, useCallback, useRef, useEffect, useEffectEvent } from "react";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { readTagSnippetByTarget } from "../utils/sourcePatcher";
 import { toProjectAbsolutePath, type AgentModalAnchorPoint } from "../utils/studioHelpers";
+import { liveMarkupWithoutPreviewMarks } from "../utils/authoredSource";
 import { buildElementAgentPrompt, type DomEditSelection } from "../components/editor/domEditing";
 import { usePlayerStore } from "../player";
+import { studioApiFetch } from "../utils/studioApiFetch";
 
 // ── Types ──
 
@@ -52,8 +56,8 @@ export function useAskAgentModal({
 
       const targetPath = selection.sourceFile || activeCompPath || "index.html";
       try {
-        const response = await fetch(
-          `/api/projects/${pid}/files/${encodeURIComponent(targetPath)}`,
+        const response = await studioApiFetch(
+          buildProjectApiPath(pid, `/files/${encodeURIComponent(targetPath)}`),
         );
         if (!response.ok) return;
 
@@ -87,10 +91,12 @@ export function useAskAgentModal({
       if (!domEditSelection) return;
 
       const targetPath = domEditSelection.sourceFile || activeCompPath || "index.html";
-      const tagSnippet = agentPromptTagSnippet ?? domEditSelection.element.outerHTML;
+      const tagSnippet =
+        agentPromptTagSnippet ?? liveMarkupWithoutPreviewMarks(domEditSelection.element);
       const prompt = buildElementAgentPrompt({
         selection: domEditSelection,
         currentTime: usePlayerStore.getState().currentTime,
+        timeline: formatTimelineBlock(usePlayerStore.getState().elements),
         tagSnippet,
         selectionContext: agentPromptSelectionContext,
         userInstruction,
@@ -122,13 +128,17 @@ export function useAskAgentModal({
 
   // ── Effects ──
 
-  // Clear agent-prompt state when selection changes
+  // On selection change, clear only what is set: setting a state to its current value still re-renders.
+  const clearAgentPromptState = useEffectEvent(() => {
+    if (agentPromptTagSnippet !== undefined) setAgentPromptTagSnippet(undefined);
+    if (agentPromptSelectionContext !== undefined) setAgentPromptSelectionContext(undefined);
+    if (agentModalAnchorPoint !== null) setAgentModalAnchorPoint(null);
+    if (copiedAgentPrompt) setCopiedAgentPrompt(false);
+  });
+
   // eslint-disable-next-line no-restricted-syntax
   useEffect(() => {
-    setAgentPromptTagSnippet(undefined);
-    setAgentPromptSelectionContext(undefined);
-    setAgentModalAnchorPoint(null);
-    setCopiedAgentPrompt(false);
+    clearAgentPromptState();
   }, [domEditSelection]);
 
   // Cleanup copiedAgentTimerRef

@@ -1,9 +1,9 @@
 # Text To Speech
 
 `npx hyperframes tts` synthesizes locally with Kokoro. It does not accept a
-`--provider` or `--words` flag. For cloud TTS (Voxtral, HeyGen, ElevenLabs), use the audio engine (`scripts/audio.mjs`) which auto-detects providers by available API keys.
+`--provider` or `--words` flag. For cloud TTS (Voxtral, HeyGen, ElevenLabs), use the audio engine (`scripts/audio.mjs`), which auto-detects providers by available API keys. For HeyGen audio plus word timestamps in one call, use the bundled `heygen-tts.mjs` script below.
 
-> **Set API keys before generating a voiceover.** The engine tries providers in order: Voxtral (`$MISTRAL_API_KEY`) → HeyGen (`$HEYGEN_API_KEY`) → ElevenLabs (`$ELEVENLABS_API_KEY`) → Kokoro (local, always available). Set the key for your preferred provider in a project `.env` or shell environment. When no `--voice` is passed, the engine auto-selects the best voice from the provider's catalog based on the video's `language` and optional `tone` hint.
+> **Set API keys before generating a voiceover.** The engine tries providers in order: Voxtral (`$MISTRAL_API_KEY`) → HeyGen → ElevenLabs (`$ELEVENLABS_API_KEY`) → Kokoro (local, always available). If no `$MISTRAL_API_KEY` is set, ask the user for it before silently falling back to Kokoro. When no `--voice` is passed, Voxtral auto-selects the best voice from its catalog based on the video's `language` and optional `tone` hint.
 
 ## Voxtral voice catalog and auto-selection
 
@@ -11,49 +11,49 @@ When Voxtral is the active provider and no `--voice` is pinned, the engine auto-
 
 **Tone aliases** map imprecise hints to available emotional variants:
 
-| Requested tone | Maps to | Reason |
-| -------------- | ------- | ------ |
-| `tense` | `frustrated` | Closest available for a tense→calm arc opening |
-| `calm`, `reassuring`, `warm`, `serious` | `neutral` | Neutral is the calm baseline |
-| `energetic` | `excited` | |
-| `playful` | `cheerful` | |
-| `dramatic` | `sad` | |
-| (exact match) | same | `confident` → `confident`, `curious` → `curious`, etc. |
+| Requested tone                          | Maps to      | Reason                                                 |
+| --------------------------------------- | ------------ | ------------------------------------------------------ |
+| `tense`                                 | `frustrated` | Closest available for a tense→calm arc opening         |
+| `calm`, `reassuring`, `warm`, `serious` | `neutral`    | Neutral is the calm baseline                           |
+| `energetic`                             | `excited`    |                                                        |
+| `playful`                               | `cheerful`   |                                                        |
+| `dramatic`                              | `sad`        |                                                        |
+| (exact match)                           | same         | `confident` → `confident`, `curious` → `curious`, etc. |
 
 **Full voice catalog** (30 voices, as of 2026-09):
 
-| Voice slug | Language | Tone | Speaker |
-| ---------- | -------- | ---- | ------- |
-| `en_paul_neutral` | en_us | neutral | Paul (male) |
-| `en_paul_confident` | en_us | confident | Paul |
-| `en_paul_happy` | en_us | happy | Paul |
-| `en_paul_excited` | en_us | excited | Paul |
-| `en_paul_cheerful` | en_us | cheerful | Paul |
-| `en_paul_sad` | en_us | sad | Paul |
-| `en_paul_frustrated` | en_us | frustrated | Paul |
-| `en_paul_angry` | en_us | angry | Paul |
-| `gb_oliver_neutral` | en_gb | neutral | Oliver (male) |
-| `gb_oliver_confident` | en_gb | confident | Oliver |
-| `gb_oliver_excited` | en_gb | excited | Oliver |
-| `gb_oliver_cheerful` | en_gb | cheerful | Oliver |
-| `gb_oliver_curious` | en_gb | curious | Oliver |
-| `gb_oliver_sad` | en_gb | sad | Oliver |
-| `gb_oliver_angry` | en_gb | angry | Oliver |
-| `gb_jane_neutral` | en_gb | neutral | Jane (female) |
-| `gb_jane_confident` | en_gb | confident | Jane |
-| `gb_jane_curious` | en_gb | curious | Jane |
-| `gb_jane_sarcasm` | en_gb | sarcasm | Jane |
-| `gb_jane_shameful` | en_gb | sad | Jane |
-| `gb_jane_sad` | en_gb | sad | Jane |
-| `gb_jane_jealousy` | en_gb | angry | Jane |
-| `gb_jane_frustrated` | en_gb | frustrated | Jane |
-| `gb_jane_confused` | en_gb | curious | Jane |
-| `fr_marie_neutral` | fr_fr | neutral | Marie (female) |
-| `fr_marie_happy` | fr_fr | happy | Marie |
-| `fr_marie_excited` | fr_fr | excited | Marie |
-| `fr_marie_curious` | fr_fr | curious | Marie |
-| `fr_marie_sad` | fr_fr | sad | Marie |
-| `fr_marie_angry` | fr_fr | angry | Marie |
+| Voice slug            | Language | Tone       | Speaker        |
+| --------------------- | -------- | ---------- | -------------- |
+| `en_paul_neutral`     | en_us    | neutral    | Paul (male)    |
+| `en_paul_confident`   | en_us    | confident  | Paul           |
+| `en_paul_happy`       | en_us    | happy      | Paul           |
+| `en_paul_excited`     | en_us    | excited    | Paul           |
+| `en_paul_cheerful`    | en_us    | cheerful   | Paul           |
+| `en_paul_sad`         | en_us    | sad        | Paul           |
+| `en_paul_frustrated`  | en_us    | frustrated | Paul           |
+| `en_paul_angry`       | en_us    | angry      | Paul           |
+| `gb_oliver_neutral`   | en_gb    | neutral    | Oliver (male)  |
+| `gb_oliver_confident` | en_gb    | confident  | Oliver         |
+| `gb_oliver_excited`   | en_gb    | excited    | Oliver         |
+| `gb_oliver_cheerful`  | en_gb    | cheerful   | Oliver         |
+| `gb_oliver_curious`   | en_gb    | curious    | Oliver         |
+| `gb_oliver_sad`       | en_gb    | sad        | Oliver         |
+| `gb_oliver_angry`     | en_gb    | angry      | Oliver         |
+| `gb_jane_neutral`     | en_gb    | neutral    | Jane (female)  |
+| `gb_jane_confident`   | en_gb    | confident  | Jane           |
+| `gb_jane_curious`     | en_gb    | curious    | Jane           |
+| `gb_jane_sarcasm`     | en_gb    | sarcasm    | Jane           |
+| `gb_jane_shameful`    | en_gb    | sad        | Jane           |
+| `gb_jane_sad`         | en_gb    | sad        | Jane           |
+| `gb_jane_jealousy`    | en_gb    | angry      | Jane           |
+| `gb_jane_frustrated`  | en_gb    | frustrated | Jane           |
+| `gb_jane_confused`    | en_gb    | curious    | Jane           |
+| `fr_marie_neutral`    | fr_fr    | neutral    | Marie (female) |
+| `fr_marie_happy`      | fr_fr    | happy      | Marie          |
+| `fr_marie_excited`    | fr_fr    | excited    | Marie          |
+| `fr_marie_curious`    | fr_fr    | curious    | Marie          |
+| `fr_marie_sad`        | fr_fr    | sad        | Marie          |
+| `fr_marie_angry`      | fr_fr    | angry      | Marie          |
 
 **Lang code resolution:** `en` / `en_us` → Paul family; `en_gb` → Oliver/Jane family; `fr` / `fr_fr` → Marie family. When no exact tone match exists for a family, falls back to `neutral`.
 
@@ -89,12 +89,16 @@ Use another voice only for a documented reason, and write the reason down.
 
 ## Available routes
 
-| Order | Provider          | Env trigger                                 | Voice IDs                                   | Word timestamps                           | Audio format         |
-| ----- | ----------------- | ------------------------------------------- | ------------------------------------------- | ----------------------------------------- | -------------------- |
-| 1     | Mistral Voxtral   | `$MISTRAL_API_KEY`                          | Auto-selected by lang + tone (see catalog above), or `--voice <slug>` | No                                        | mp3/wav/pcm/flac/opus |
-| 2     | HeyGen (Starfish) | `$HEYGEN_API_KEY` / `~/.heygen/credentials` | UUIDs from `GET /v3/voices?engine=starfish` | **Yes** (`word_timestamps[]` in response) | mp3 → wav via ffmpeg |
-| 3     | ElevenLabs        | `$ELEVENLABS_API_KEY`                       | UUIDs from elevenlabs.io dashboard          | No                                        | mp3 → wav via ffmpeg |
-| 4     | Kokoro-82M        | always (local fallback)                     | `am_michael`, `af_heart`, … (54 voices)     | No                                        | wav direct           |
+Gemini is an explicit alternative to the automatic provider order below. A
+request to use Gemini already chooses the provider; do not redirect that user
+to HeyGen sign-in. Read the Gemini section for its credential requirement.
+
+| Order | Provider          | Env trigger                                                               | Voice IDs                                                                      | Word timestamps                           | Audio format         |
+| ----- | ----------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------- | -------------------- |
+| 1     | Mistral Voxtral   | `$MISTRAL_API_KEY`                                                        | auto-picked by lang + tone (catalog above), or `--voice <slug>`                | No                                        | wav via ffmpeg       |
+| 2     | HeyGen (Starfish) | `$HEYGEN_ACCESS_TOKEN` / `$HEYGEN_API_KEY` / `~/.hyperframes/credentials` | ids from `--list` / `GET /v3/voices?engine=starfish`, or your cloned voice ids | **Yes** (`word_timestamps[]` in response) | mp3 → wav via ffmpeg |
+| 3     | ElevenLabs        | `$ELEVENLABS_API_KEY`                                                     | UUIDs from elevenlabs.io dashboard                                             | No                                        | mp3 → wav via ffmpeg |
+| 4     | Kokoro-82M        | always (local fallback)                                                   | `am_michael`, `af_heart`, … (54 voices)                                        | No                                        | wav direct           |
 
 ```bash
 # Local Kokoro CLI
@@ -109,51 +113,147 @@ the skill's bundled script, which calls the HeyGen v3 REST API directly and need
 no CLI provider plumbing:
 
 The script resolves a HeyGen credential the same way the CLI does — first source
-wins: `$HEYGEN_API_KEY` → `$HYPERFRAMES_API_KEY` → a project `.env` (auto-loaded,
-walks up ≤5 dirs) → `~/.heygen/credentials` (shared with heygen-cli;
-`$HEYGEN_CONFIG_DIR` overrides the dir). An OAuth login is sent as
-`Authorization: Bearer`; an API key as `X-Api-Key`; both include
-`X-HeyGen-Source: cli`. OAuth CLI users can consume the web-plan free allowance
-(10 min/month) before paid usage; API keys follow normal API billing. If the
-only credential is an expired OAuth token it stops with a hint to run
-`npx hyperframes auth refresh`.
+wins: a host-injected OAuth `$HEYGEN_ACCESS_TOKEN` → an unexpired login in
+`~/.hyperframes/credentials` → `$HEYGEN_API_KEY` → `$HYPERFRAMES_API_KEY` set in
+the shell → an API key saved in `~/.hyperframes/credentials` → a key from a
+project `.env` (auto-loaded, walks up ≤5 dirs), used only when nothing is saved
+(credentials isolated from heygen-cli;
+`$HYPERFRAMES_CONFIG_DIR` overrides the root; `HYPERFRAMES_ENV=dev` uses `dev/`). An OAuth login is sent as
+`Authorization: Bearer`; an API key as `X-Api-Key`; only OAuth includes
+`X-HeyGen-Source: cli`. The server decides HyperFrames eligibility and charges;
+explicit API keys use API billing. An expired or foreign OAuth session gives way
+to a key set in the shell, never to a project `.env` key; without one it stops
+rather than selecting a saved API key, with a hint to run `npx hyperframes auth refresh`
+(or `auth login` for a session from another OAuth client).
 
 ```bash
 # Only needed if you haven't run `npx hyperframes auth login`:
-export HEYGEN_API_KEY=...   # or put it in a project .env
+export HEYGEN_API_KEY=...   # a project .env key is used only when nothing is saved
 
 # Synthesize + capture word timestamps in one call (skips a Whisper pass)
-node skills/media-use/audio/scripts/heygen-tts.mjs \
+node <SKILL_DIR>/audio/scripts/heygen-tts.mjs \
   "Welcome to HyperFrames." -o narration.wav --words narration.words.json
 
-node skills/media-use/audio/scripts/heygen-tts.mjs ./script.txt -o narration.wav
-node skills/media-use/audio/scripts/heygen-tts.mjs --list   # public starfish voices
+node <SKILL_DIR>/audio/scripts/heygen-tts.mjs ./script.txt -o narration.wav
+node <SKILL_DIR>/audio/scripts/heygen-tts.mjs --list   # public starfish voices
+
+# Text that starts with dashes: put it last, after a lone --
+node <SKILL_DIR>/audio/scripts/heygen-tts.mjs -o aside.wav -- "--and then it stopped."
 ```
 
-- **Voice:** `--voice <id>` must be a **starfish** voice_id (`--list`, or `GET /v3/voices?engine=starfish`). v2-catalog ids are rejected with HTTP 400. Omit `--voice` (English) and it defaults to **Marcia** (`05f19352e8f74b0392a8f411eba40de1`, a fixed default so the choice is deterministic). Non-English with no `--voice` falls back to the first matching catalog voice.
+- **Text:** the one word that is not a flag or a flag's value (quote text with spaces; a second text stops the script). A word starting with `-` is read as a flag, and an unknown flag stops the script before any request, so when the text comes from somewhere else (a script line, a variable), pass the flags first, then a lone `--`, then the text: the word after `--` is always the text. It is the last word; a flag written after it stops the script with a message. `--help` prints the flags and makes no request.
+
+- **Voice:** `--voice <id>` must be a **starfish** voice_id (`--list`, or `GET /v3/voices?engine=starfish`) or one of your cloned voice ids (below). v2-catalog ids are rejected with HTTP 400. Omit `--voice` (English) and it defaults to **Marcia** (`05f19352e8f74b0392a8f411eba40de1`, a fixed default so the choice is deterministic). Non-English with no `--voice` falls back to the first matching catalog voice.
 - **Output:** `.wav` → transcoded to 44.1k mono via ffmpeg; `.mp3` → raw bytes (no ffmpeg needed).
 - **Words:** `--words <path>` writes the flat `[{id,text,start,end}]` shape below, drop-in for the captions pipeline. HeyGen's `<start>`/`<end>` boundary sentinels are filtered out and ids are re-contiguous.
 - **Non-English:** `--lang <code>` (anything but `en`) is sent as the request `language`.
 
+## Cloned voices — `scripts/heygen-voice.mjs`
+
+Clone a voice from an mp3 or wav recording, then pass the printed id to
+`heygen-tts.mjs --voice`. Same credential resolution as above. Any API refusal
+(clone limit reached, plan upgrade required, voice not found) prints HeyGen's own
+message to stderr and exits 1.
+
+```bash
+node <SKILL_DIR>/audio/scripts/heygen-voice.mjs clone take.mp3 --name "My voice"  # → {"voice_id":"..."}
+node <SKILL_DIR>/audio/scripts/heygen-voice.mjs list --prefix "My"   # → [{"voice_id","name","created_at"}]
+node <SKILL_DIR>/audio/scripts/heygen-voice.mjs delete <voice_id>
+```
+
+`clone` waits up to 120 s for the clone to finish. `list` reads
+`GET /v3/voices?type=private`.
+
 ## When to use which provider
 
-| Goal                                                      | Use                                                 |
-| --------------------------------------------------------- | --------------------------------------------------- |
-| Open-source TTS with zero-shot voice cloning              | **Voxtral** (`$MISTRAL_API_KEY`)                    |
-| Best voice quality + word timestamps in one call          | **HeyGen**                                          |
-| Drop-in cloud TTS, big voice catalog                      | **ElevenLabs**                                      |
-| Offline, no API key, fast iteration                       | **Kokoro**                                          |
-| Non-English multilingual with deterministic phonemization | **Kokoro** (`ef_dora`, `jf_alpha`, `zf_xiaobei`, …) |
+| Goal                                                      | Use                                                       |
+| --------------------------------------------------------- | --------------------------------------------------------- |
+| Default cloud voice, auto-picked by language + tone       | **Voxtral** (`$MISTRAL_API_KEY`)                          |
+| Best voice quality + word timestamps in one call          | **HeyGen**                                                |
+| Drop-in cloud TTS, big voice catalog                      | **ElevenLabs**                                            |
+| Offline, no API key, fast iteration                       | **Kokoro**                                                |
+| Directed delivery with Gemini prebuilt or custom voices   | **Gemini** (explicit selection; transcription for timing) |
+| Non-English multilingual with deterministic phonemization | **Kokoro** (`ef_dora`, `jf_alpha`, `zf_xiaobei`, …)       |
 
 ### Voxtral setup
 
-Voxtral TTS requires a `voice_id` — create one in the [Mistral console](https://console.mistral.ai/), then pass it via `--voice <id>` or the `voice` field in `audio_request.json`. Without a `voice_id`, the engine throws with a link to the console.
+Voxtral needs only `$MISTRAL_API_KEY`. The engine auto-picks a catalog voice by language + tone; pin one (a catalog slug or a custom voice id from the [Mistral console](https://console.mistral.ai/)) with `--voice <id>` or the `voice` field in `audio_request.json`.
 
 ```bash
 export MISTRAL_API_KEY=...   # or put it in a project .env
 ```
 
 The engine calls `POST https://api.mistral.ai/v1/audio/speech` with model `voxtral-mini-tts-2603`. The response is JSON with base64 `audio_data`, decoded and written to disk. Supports mp3, wav, pcm, flac, and opus output formats.
+
+## Gemini narration
+
+Use the shared audio engine, not `hyperframes tts`. Authenticate with either:
+
+- `GEMINI_API_KEY` or `GOOGLE_API_KEY` (first set key wins).
+- A service-account JSON file at `GOOGLE_APPLICATION_CREDENTIALS`, or injected
+  JSON in `GCS_CREDS`. Install `google-auth requests` in the Python 3 environment
+  used by the helper. A configured file takes precedence over injected JSON.
+
+API keys take precedence over service accounts: unset both key variables to use
+OAuth. Never put credentials in a request file or composition. The helper
+obtains a fresh OAuth token for each generation with the
+`generative-language.retriever` scope. The quota project resolves from
+`GOOGLE_CLOUD_PROJECT`, then `GCLOUD_PROJECT_ID`, then the service-account JSON.
+User ADC files and metadata-server authentication are not supported.
+
+Both routes call the Gemini Developer Interactions API, not Cloud TTS or Vertex
+AI. Those APIs have separate model catalogs and access requirements.
+
+Save this as `audio_request.json` in the project:
+
+```json
+{
+  "provider": "gemini",
+  "tts_model": "gemini-3.8-flash-tts",
+  "voice": "Kore",
+  "lang": "en",
+  "style": "Warm, clear, conversational. Leave a short pause between sentences.",
+  "lines": [
+    { "id": "intro", "text": "Every word has a moment. Let the picture follow the voice." }
+  ],
+  "bgm": { "mode": "none" }
+}
+```
+
+```bash
+node <SKILL_DIR>/audio/scripts/audio.mjs \
+  --request ./audio_request.json --hyperframes . --out ./audio_meta.json --only tts
+```
+
+The engine saves `assets/voice/intro.wav` (or `intro-2.wav` when a file of yours already has that name; `voices[].path` says which), measures its duration, and transcribes
+it into `voices[].words` in `audio_meta.json`. Check that every requested line
+has audio and nonempty word timings before building a captioned video. Review
+the timings against the actual audio; transcription is estimated alignment,
+not native TTS timestamps. Do not distribute words evenly across a clip.
+
+- **Models:** `gemini-3.8-flash-tts` (default), `gemini-3.8-flash-lite-tts`,
+  `gemini-3.1-flash-tts-preview`, `gemini-2.5-pro-preview-tts`, and
+  `gemini-2.5-flash-preview-tts`. Use these exact Developer API IDs; Cloud TTS
+  aliases such as `gemini-2.5-flash-tts` are not accepted.
+- **Voice:** `Kore` by default; pass another prebuilt voice or an existing custom
+  voice ID for 3.8. Older models require prebuilt voices. Creating or replicating
+  voices is outside this helper.
+- **Delivery:** Put directions in `style`, not in spoken `text`. Each line can
+  override `style`. 3.8 uses structured annotations; older models receive a
+  delivery prompt before the transcript. Check that directions were not spoken.
+  Use style for pacing; numeric `speed` must be omitted or 1.
+- **Audio:** 3.8 returns a complete WAV. Older models return mono 16-bit PCM,
+  which the helper wraps as WAV at the returned sample rate without resampling.
+  No generation calls run during playback or rendering.
+- **Timing:** This adapter requests no native word timestamps. It uses the
+  existing transcription pass. `lang` selects transcription language; Gemini
+  infers speech language from the text.
+
+An API error is reported as a failed line; an explicitly chosen Gemini voice
+never silently falls back to another provider. Check the engine's anomalies
+and output metadata, not only its exit code.
+
+API contract: [Google's speech generation guide](https://ai.google.dev/gemini-api/docs/speech-generation).
 
 ## ffmpeg requirement
 
@@ -204,10 +304,10 @@ Non-English phonemization requires `espeak-ng` system-wide (`brew install espeak
 
 ## Speed
 
-- `0.7-0.8` — tutorial, complex content, accessibility
+- `0.85-0.9` — tutorial, complex content, accessibility
 - `1.0` — natural pace (default)
-- `1.1-1.2` — intros, transitions, upbeat content
-- `1.5+` — rarely appropriate, test carefully
+- `1.1-1.15` — intros, transitions, upbeat content
+- outside `0.85-1.15` the voice stops sounding natural: change the script or move the slot instead
 
 The `hyperframes tts` command honors `--speed` for Kokoro. Provider-specific
 helpers document their own pacing controls.

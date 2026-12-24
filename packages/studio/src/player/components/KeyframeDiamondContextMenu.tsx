@@ -4,6 +4,8 @@ import { useContextMenuDismiss } from "../../hooks/useContextMenuDismiss";
 import { useMenuKeyboardNav } from "./menuKeyboardNav";
 import type { TimelineElement } from "../store/playerStore";
 import type { TimelineKeyframeTarget } from "./timelineKeyframeIdentity";
+import { menuClasses } from "../../components/ui/menuStyle";
+import { placeMenu, pointAnchor } from "../../components/ui/menuPosition";
 
 export interface KeyframeDiamondContextMenuState {
   x: number;
@@ -39,10 +41,8 @@ interface KeyframeDiamondContextMenuProps {
   onMoveToPlayhead?: (element: TimelineElement, keyframe: TimelineKeyframeTarget) => void;
 }
 
-const ITEM_CLS =
-  "w-full flex items-center gap-2 px-3 py-1.5 text-xs text-neutral-200 hover:bg-neutral-800 focus-visible:bg-neutral-800 outline-none cursor-pointer text-left";
-const DESTRUCTIVE_ITEM_CLS =
-  "w-full flex items-center gap-2 px-3 py-1.5 text-xs text-red-400 hover:bg-neutral-800 focus-visible:bg-neutral-800 outline-none cursor-pointer text-left";
+const ITEM_CLS = `${menuClasses.row} ${menuClasses.rowEnabled} flex items-center gap-2`;
+const DESTRUCTIVE_ITEM_CLS = `${menuClasses.row} text-danger-ink hover:bg-neutral-800 focus-visible:bg-neutral-800 cursor-pointer flex items-center gap-2`;
 
 export function KeyframeDiamondContextMenu({
   state,
@@ -77,8 +77,7 @@ export function KeyframeDiamondContextMenu({
     setTimeout(onClose, 700);
   };
 
-  const menuWidth = 200;
-  // Measured off the rendered rows, so the flip-up test below stays right as
+  // Measured off the rendered rows, so the placement below stays right as
   // optional entries drop out. The separator counts as roughly a third of a row.
   const rows =
     1 +
@@ -86,18 +85,18 @@ export function KeyframeDiamondContextMenu({
     (onEditEase ? 1 : 0) +
     (onCopyProperties ? 1 : 0) +
     (onDelete ? 1 : 0);
-  const menuHeight = 10 + rows * 30 + 9;
-  const overflowY = state.y + menuHeight - window.innerHeight;
-  const adjustedX = state.x + menuWidth > window.innerWidth ? state.x - menuWidth : state.x;
-  const adjustedY = Math.max(8, overflowY > 0 ? state.y - overflowY - 8 : state.y);
+  const { left, top } = placeMenu(pointAnchor(state.x, state.y), {
+    width: 200,
+    height: 10 + rows * 30 + 9,
+  });
 
   return createPortal(
     <div
       ref={menuRef}
       role="menu"
       aria-label="Keyframe actions"
-      className="fixed z-[200] bg-neutral-900 border border-neutral-700 rounded-md shadow-lg py-1 min-w-[180px] overflow-y-auto"
-      style={{ left: adjustedX, top: adjustedY, maxHeight: `calc(100vh - ${adjustedY + 8}px)` }}
+      className={`${menuClasses.panel} fixed z-200 min-w-[180px] overflow-y-auto`}
+      style={{ left, top, maxHeight: `calc(100vh - ${top + 8}px)` }}
     >
       {onMoveToPlayhead && (
         <button
@@ -143,7 +142,7 @@ export function KeyframeDiamondContextMenu({
           {copyStatus === "copied"
             ? "Copied!"
             : copyStatus === "failed"
-              ? "Copy failed — check permissions"
+              ? "Copy failed. Check permissions"
               : "Copy Properties"}
         </button>
       )}
@@ -165,14 +164,14 @@ export function KeyframeDiamondContextMenu({
 
       {/* Deleting every keyframe sat adjacent to the single delete and styled
           identically. Separate and mark it so the two cannot be misread. */}
-      <div className="my-1 border-t border-neutral-700/60" role="separator" />
-
-      <div className="my-1 border-t border-neutral-700/60" role="separator" />
+      <div className={menuClasses.divider} role="separator" />
+      <div className="h-1" aria-hidden="true" />
+      <div className={menuClasses.divider} role="separator" />
 
       <button
         type="button"
         role="menuitem"
-        className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-red-400 hover:bg-red-950/40 focus-visible:bg-red-950/40 outline-none cursor-pointer text-left"
+        className={`${menuClasses.row} ${menuClasses.rowDanger} flex items-center gap-2`}
         onClick={() => {
           onDeleteAll(state.element, state.animationId);
           onClose();

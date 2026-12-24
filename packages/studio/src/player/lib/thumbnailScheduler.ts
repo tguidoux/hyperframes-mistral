@@ -8,6 +8,8 @@ export type ThumbnailValue =
   | { kind: "filmstrip"; urls: readonly string[]; aspect: number }
   | { kind: "waveform"; peaks: readonly number[] };
 
+export const decodedImageBytes = (width: number, height: number) => width * height * 4;
+
 export interface ThumbnailLoadedResult {
   value: ThumbnailValue;
   /** Estimated decoded/object-URL bytes retained by this result. */
@@ -23,6 +25,8 @@ export interface ThumbnailRequest {
   priority: ThumbnailPriority;
   /** Rich work is paused while the timeline is fast-scrolling. */
   rich?: boolean;
+  /** For work nobody reads: starts only in an idle bucket, and is dropped, not cached, once its last lease ends. */
+  discardWhenReleased?: boolean;
   load: (signal: AbortSignal) => Promise<ThumbnailLoadedResult>;
 }
 
@@ -65,6 +69,8 @@ interface ThumbnailEntry {
   cached: boolean;
   lastAccess: number;
   snapshot: ThumbnailSnapshot;
+  /** Aborted by a reload, hidden-page, or playback hold, to run again once the hold lifts. */
+  preempted: boolean;
 }
 
 const PRIORITY_SCORE: Readonly<Record<ThumbnailPriority, number>> = {
@@ -112,6 +118,9 @@ export class ThumbnailScheduler {
   private nextLeaseId = 1;
   private nextSequence = 1;
   private scrolling = false;
+  private previewReloading = false;
+  private playbackActive = false;
+  private pageHidden = false;
   private cacheBytes = 0;
   private waveformCacheBytes = 0;
   private readonly activeByBucket = { video: 0, composition: 0, general: 0 };
@@ -155,6 +164,7 @@ export class ThumbnailScheduler {
         cached: false,
         lastAccess: this.nextSequence++,
         snapshot: Object.freeze({ status: "queued" }),
+        preempted: false,
       };
       this.entries.set(scopedKey, entry);
     }
@@ -210,6 +220,50 @@ export class ThumbnailScheduler {
     if (!scrolling) this.pump();
   }
 
+  /** Holds composition renders while the preview loads: same server, and the preview is what the person awaits. */
+  setPreviewReloading(reloading: boolean): void {
+    if (this.previewReloading === reloading) return;
+    this.previewReloading = reloading;
+    if (!reloading) {
+      this.pump();
+      return;
+    }
+    for (const entry of this.entries.values()) {
+      if (entry.state !== "loading" || entry.request.kind !== "composition") continue;
+      this.preempt(entry);
+    }
+  }
+
+  setPlaybackActive(active: boolean): void {
+    if (this.playbackActive === active) return;
+    this.playbackActive = active;
+    if (!active) {
+      this.pump();
+      return;
+    }
+    for (const entry of this.entries.values()) {
+      if (entry.state !== "loading" || !this.isHeldByPlayback(entry)) continue;
+      this.preempt(entry);
+    }
+  }
+
+  setPageHidden(hidden: boolean): void {
+    if (this.pageHidden === hidden) return;
+    this.pageHidden = hidden;
+    if (!hidden) {
+      this.pump();
+      return;
+    }
+    for (const entry of this.entries.values()) {
+      if (entry.state === "loading") this.preempt(entry);
+    }
+  }
+
+  private preempt(entry: ThumbnailEntry): void {
+    entry.preempted = true;
+    entry.controller?.abort();
+  }
+
   /** Evict project cache entries that are no longer owned by mounted consumers. */
   invalidateProject(projectId: string): void {
     for (const [key, entry] of this.entries) {
@@ -248,6 +302,7 @@ export class ThumbnailScheduler {
   }
 
   private pump(): void {
+    if (this.pageHidden) return;
     const queued = Array.from(this.entries.values())
       .filter((entry) => entry.state === "queued" && entry.leases.size > 0)
       .sort((left, right) => {
@@ -256,11 +311,27 @@ export class ThumbnailScheduler {
       });
 
     for (const entry of queued) {
-      if (this.scrolling && entry.request.rich) continue;
+      if (this.isHeld(entry)) continue;
       const bucket = concurrencyBucket(entry.request.kind);
       if (this.activeByBucket[bucket] >= this.bucketLimit(bucket)) continue;
+      if (entry.request.discardWhenReleased && this.activeByBucket[bucket] > 0) continue;
       this.start(entry, bucket);
     }
+  }
+
+  private isHeldByPlayback(entry: ThumbnailEntry): boolean {
+    return (
+      this.playbackActive &&
+      entry.request.kind === "video" &&
+      this.entryPriority(entry) < PRIORITY_SCORE.interaction
+    );
+  }
+
+  private isHeld(entry: ThumbnailEntry): boolean {
+    const { kind, rich } = entry.request;
+    if (this.scrolling && rich) return true;
+    if (this.previewReloading && kind === "composition") return true;
+    return this.isHeldByPlayback(entry);
   }
 
   private start(entry: ThumbnailEntry, bucket: "video" | "composition" | "general"): void {
@@ -270,6 +341,15 @@ export class ThumbnailScheduler {
     entry.controller = controller;
     this.activeByBucket[bucket]++;
     this.activeByKind[entry.request.kind]++;
+    let slotFree = false;
+    const freeSlot = () => {
+      if (slotFree) return;
+      slotFree = true;
+      this.activeByBucket[bucket]--;
+      this.activeByKind[entry.request.kind]--;
+      queueMicrotask(() => this.pump());
+    };
+    controller.signal.addEventListener("abort", freeSlot, { once: true });
     this.notify(entry);
 
     const pending = this.loadWithTimeout(entry, controller);
@@ -281,6 +361,7 @@ export class ThumbnailScheduler {
           this.deleteEntry(entry.scopedKey, entry);
           return;
         }
+        if (this.requeuePreempted(entry)) return;
         entry.state = "error";
         entry.error = errorFrom(reason);
         entry.failedAt = this.now();
@@ -290,8 +371,7 @@ export class ThumbnailScheduler {
       })
       .finally(() => {
         if (entry.controller === controller) entry.controller = null;
-        this.activeByBucket[bucket]--;
-        this.activeByKind[entry.request.kind]--;
+        freeSlot();
         this.pump();
       });
   }
@@ -303,6 +383,7 @@ export class ThumbnailScheduler {
   ): void {
     if (controller.signal.aborted || this.entries.get(entry.scopedKey) !== entry) {
       this.safeDispose(result.dispose);
+      this.requeuePreempted(entry);
       return;
     }
     this.validateResult(result);
@@ -317,6 +398,15 @@ export class ThumbnailScheduler {
     if (!entry.cached && entry.leases.size === 0) this.deleteEntry(entry.scopedKey, entry);
   }
 
+  private requeuePreempted(entry: ThumbnailEntry): boolean {
+    if (!entry.preempted || this.entries.get(entry.scopedKey) !== entry) return false;
+    entry.preempted = false;
+    entry.state = "queued";
+    entry.snapshot = Object.freeze({ status: "queued" });
+    this.notify(entry);
+    return true;
+  }
+
   private validateResult(result: ThumbnailLoadedResult): void {
     if (Number.isFinite(result.weight) && result.weight >= 0) return;
     this.safeDispose(result.dispose);
@@ -328,7 +418,7 @@ export class ThumbnailScheduler {
     const byteBudget = isWaveform
       ? this.budgets.waveformCacheBytes
       : this.budgets.thumbnailCacheBytes;
-    entry.cached = entry.weight <= byteBudget;
+    entry.cached = !entry.request.discardWhenReleased && entry.weight <= byteBudget;
     if (!entry.cached) return;
     if (isWaveform) this.waveformCacheBytes += entry.weight;
     else this.cacheBytes += entry.weight;
@@ -417,10 +507,9 @@ export class ThumbnailScheduler {
       const timeout = setTimeout(() => {
         if (settled) return;
         settled = true;
-        controller.abort();
-        reject(
-          new Error(`Thumbnail load timed out after ${this.budgets.thumbnailLoadTimeoutMs}ms`),
-        );
+        const message = `Thumbnail load timed out after ${this.budgets.thumbnailLoadTimeoutMs}ms`;
+        controller.abort(new DOMException(message, "TimeoutError"));
+        reject(new Error(message));
       }, this.budgets.thumbnailLoadTimeoutMs);
 
       load.then(

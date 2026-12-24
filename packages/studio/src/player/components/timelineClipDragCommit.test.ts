@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
-import type { TimelineElement } from "../store/playerStore";
+import { usePlayerStore, type TimelineElement } from "../store/playerStore";
 import type { DraggedClipState } from "./useTimelineClipDrag";
 import {
   commitDraggedClipMove,
@@ -8,14 +8,10 @@ import {
   type DragCommitDeps,
   type TimelineMoveEdit,
 } from "./timelineClipDragCommit";
-import {
-  buildEditHistoryEntry,
-  createEmptyEditHistory,
-  pushEditHistoryEntry,
-} from "../../utils/editHistory";
 import { normalizeToZones } from "./timelineZones";
 import { resolveZMirrorLaneMove } from "./timelineZMirror";
 import type { StackingPatch } from "./timelineStackingSync";
+import { isStudioEditSaving, revertNewestStudioPendingEdit } from "../../utils/studioPendingEdits";
 
 function el(
   id: string,
@@ -320,7 +316,6 @@ describe("commitDraggedClipMove", () => {
     const child = {
       ...el("scene.html#title", 0.25, 12, 2),
       sourceFile: "scene.html",
-      expandedParentStart: 10,
       expandedHostKey: "host",
     };
     const { updateElement, onMoveElement, onMoveElements } = runClipMove(
@@ -343,7 +338,6 @@ describe("commitDraggedClipMove", () => {
     const child = {
       ...el("scene.html#title", 0.25, 12, 2),
       sourceFile: "scene.html",
-      expandedParentStart: 10,
       expandedHostKey: "host",
     };
     const { onMoveElement, onMoveElements } = runClipMove(
@@ -365,7 +359,6 @@ describe("commitDraggedClipMove", () => {
     const child = {
       ...el("scene.html#title", 0.25, 12, 2),
       sourceFile: "scene.html",
-      expandedParentStart: 10,
       expandedHostKey: "host",
     };
     const { onMoveElement, onMoveElements } = runClipMove(
@@ -387,7 +380,6 @@ describe("commitDraggedClipMove", () => {
     const child = {
       ...el("scene.html#title", 0.25, 12, 2),
       sourceFile: "scene.html",
-      expandedParentStart: 10,
       expandedHostKey: "host",
     };
     const { onMoveElement, onMoveElements } = runClipMove(
@@ -411,7 +403,6 @@ describe("commitDraggedClipMove", () => {
     const child = {
       ...el("scene.html#title", 0.25, 12, 2),
       sourceFile: "scene.html",
-      expandedParentStart: 10,
       expandedHostKey: "host",
     };
     const { onMoveElement, onMoveElements } = runClipMove(
@@ -595,6 +586,28 @@ describe("commitDraggedClipMove", () => {
       await flushMicrotasks();
       // Only `a` (the edited clip) is patched, lifted above b(5) → 6.
       expectZLiftedToSix(onStackingPatches);
+    });
+
+    it("a multi-selection lane move restacks only the dragged clip", async () => {
+      // a moves up from row 2 to row 1 over c; the selected scene keeps its row, so it keeps its z.
+      const elements = [
+        el("scene", 0, 0, 10),
+        el("b", 1, 5, 5),
+        el("a", 2, 0, 4),
+        el("c", 3, 0, 4),
+      ];
+      const z: Record<string, number> = { scene: 0, b: 2, a: 1, c: 3 };
+      const onStackingPatches = vi.fn();
+      runClipMove(drag(elements[2], { previewStart: 0, previewTrack: 1 }), {
+        elements,
+        trackOrder: [0, 1, 2, 3],
+        selectedKeys: new Set(["a", "scene"]),
+        readZIndex: (e) => z[e.key ?? e.id] ?? 0,
+        onStackingPatches,
+      });
+      await flushMicrotasks();
+      expect(onStackingPatches).toHaveBeenCalledTimes(1);
+      expect(onStackingPatches.mock.calls[0][0]).toEqual([{ key: "a", zIndex: 4 }]);
     });
 
     it("partial z-sync deps (no readZIndex) → move persists but no stacking call", async () => {
@@ -1151,54 +1164,50 @@ describe("commitDraggedClipMove", () => {
       return { onMoveElements, onStackingPatches };
     };
 
-    it("threads ONE shared coalesceKey to both the move persist and the z-sync, so the two records merge into a single undo entry", async () => {
+    it("threads ONE shared coalesceKey to both the move persist and the z-sync, so the server can fold them into a single undo entry", async () => {
       const { onMoveElements, onStackingPatches } = commitLaneChange(overlapping());
       await flushMicrotasks();
 
-      // Both sides receive the SAME non-empty gesture key (second arg).
+      // Both sides receive the SAME non-empty gesture key (second arg). That
+      // shared, non-empty coalesceKey is what lets the server
+      // (projectHistory.ts, "claim: a writer that records after writing")
+      // fold the "Move timeline clips" write and the "Reorder layers" z patch,
+      // both to the same file, into one undo entry — folding itself is the
+      // server's own tested behaviour, not re-proven here via a reducer.
       const moveKey = onMoveElements.mock.calls[0][1];
       const zKey = onStackingPatches.mock.calls[0][1];
       expect(typeof moveKey).toBe("string");
       expect(moveKey).not.toBe("");
       expect(zKey).toBe(moveKey);
+    });
 
-      // With that shared key, editHistory folds the two consecutive records (the
-      // "Move timeline clips" write + the "Reorder layers" z patch, same file,
-      // inside the coalesce window) into ONE undo entry spanning before→after.
-      const now = 1_000;
-      const moveEntry = buildEditHistoryEntry({
-        id: "m",
-        projectId: "p",
-        label: "Move timeline clips",
-        kind: "timeline",
-        coalesceKey: moveKey,
-        now,
-        files: { "index.html": { before: "<v0>", after: "<v1>" } },
+    it("a move down that raises several clips sends them in one call under the move's key, so one undo restores all", async () => {
+      // Page order morning, midday, caption, all at z 0; midday drops to a new row under morning.
+      const elements = [el("morning", 2, 0, 5), el("midday", 1, 3, 5), el("caption", 0, 0, 10)];
+      const onMoveElements = vi.fn();
+      const onStackingPatches = vi.fn();
+      commitDraggedClipMove(drag(elements[1], { previewStart: 3, previewTrack: 3, insertRow: 3 }), {
+        elements,
+        trackOrder: [0, 1, 2],
+        updateElement: vi.fn(),
+        onMoveElement: vi.fn(),
+        onMoveElements,
+        readZIndex: () => 0,
+        onStackingPatches,
       });
-      const zEntry = buildEditHistoryEntry({
-        id: "z",
-        projectId: "p",
-        label: "Reorder layers",
-        kind: "timeline",
-        coalesceKey: zKey,
-        now: now + 50,
-        files: { "index.html": { before: "<v1>", after: "<v2>" } },
-      });
-      const state = pushEditHistoryEntry(
-        pushEditHistoryEntry(createEmptyEditHistory(), moveEntry),
-        zEntry,
-      );
-      expect(state.undo).toHaveLength(1);
-      expect(state.undo[0].files["index.html"]).toMatchObject({
-        before: "<v0>",
-        after: "<v2>",
-      });
+      await flushMicrotasks();
+      expect(onStackingPatches).toHaveBeenCalledTimes(1);
+      expect(onStackingPatches.mock.calls[0][0]).toEqual([
+        { key: "morning", zIndex: 1 },
+        { key: "caption", zIndex: 2 },
+      ]);
+      expect(onStackingPatches.mock.calls[0][1]).toBe(onMoveElements.mock.calls[0][1]);
     });
 
     it("distinct gestures get distinct keys (independent moves never cross-merge)", async () => {
       const { onMoveElements: first } = commitLaneChange(overlapping());
       const { onMoveElements: second } = commitLaneChange(overlapping());
-      await flushMicrotasks();
+      await vi.waitFor(() => expect(second).toHaveBeenCalled());
       expect(first.mock.calls[0][1]).not.toBe(second.mock.calls[0][1]);
     });
 
@@ -1221,6 +1230,75 @@ describe("commitDraggedClipMove", () => {
       // the single "Move timeline clips" entry stands alone as before.
       expect(onMoveElements).toHaveBeenCalledTimes(1);
       expect(onStackingPatches).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a clip landing on an empty main track keeps its released start", () => {
+    it("a top-gutter insert that renumbers to literal track 0 commits at the released start", () => {
+      const elements = [el("v1", 1, 0, 5)];
+      const { onMoveElements } = runClipMove(
+        drag(elements[0], { previewStart: 8, previewTrack: 1, insertRow: 0 }),
+        { elements, trackOrder: [1] },
+      );
+      expect(editMap(onMoveElements.mock.calls[0][0]).v1).toEqual({ start: 8, track: 0 });
+    });
+
+    it("a plain lane change onto the empty main track commits at the released start", () => {
+      const elements = [el("v1", 1, 0, 5)];
+      const spies = runClipMove(drag(elements[0], { previewStart: 8, previewTrack: 0 }), {
+        elements,
+        trackOrder: [0, 1],
+      });
+      expect(expectAtomicMoveMap(spies).v1).toEqual({ start: 8, track: 0 });
+    });
+
+    it("a top-gutter insert that pushes the old track-0 clip down keeps the released start", () => {
+      const oldMain = el("old", 0, 0, 3);
+      const dragged = el("v1", 2, 0, 5);
+      const { onMoveElements } = runClipMove(
+        drag(dragged, { previewStart: 8, previewTrack: 2, insertRow: 0 }),
+        { elements: [oldMain, dragged], trackOrder: [0, 2] },
+      );
+      const map = editMap(onMoveElements.mock.calls[0][0]);
+      expect(map.old.track).toBe(1);
+      expect(map.v1).toEqual({ start: 8, track: 0 });
+    });
+
+    it("an expanded child dragged with its host onto the main track keeps the host's start", () => {
+      for (const [hostStart, childStart] of [
+        [30, 32],
+        [20, 22],
+      ]) {
+        const host = el("host", 1, hostStart, 10);
+        const child: TimelineElement = {
+          ...el("child", 2, childStart, 4),
+          expandedHostKey: "host",
+        };
+        const { onMoveElements } = runClipMove(
+          drag(child, { previewStart: childStart, previewTrack: 0 }),
+          {
+            elements: [host, child],
+            trackOrder: [0, 1, 2],
+            selectedKeys: new Set(["host", "child"]),
+          },
+        );
+        expect(editMap(onMoveElements.mock.calls[0][0]).host).toEqual({
+          start: hostStart,
+          track: 0,
+        });
+      }
+    });
+
+    it("a multi-selection top-gutter insert keeps the grabbed clip's start", () => {
+      const dragged = el("v1", 1, 0, 5);
+      const sibling = el("v2", 1, 10, 5);
+      const elements = [dragged, sibling];
+      const { onMoveElements } = runClipMove(
+        drag(dragged, { previewStart: 8, previewTrack: 1, insertRow: 0 }),
+        { elements, trackOrder: [1], selectedKeys: new Set(["v1", "v2"]) },
+      );
+      const map = editMap(onMoveElements.mock.calls[0][0]);
+      expect(map.v1.start).toBe(8);
     });
   });
 });
@@ -1317,12 +1395,10 @@ describe("commitZMirrorLaneMove", () => {
     const child1 = {
       ...el("child-1", 0.25, 0, 5),
       sourceFile: "scene.html",
-      expandedParentStart: 0,
     };
     const child2 = {
       ...el("child-2", 0.5, 0, 5),
       sourceFile: "scene.html",
-      expandedParentStart: 0,
     };
     const b = { ...el("b", 1, 0, 5), sourceFile: "index.html" };
     const t = { ...el("t", 2, 0, 5), sourceFile: "index.html" };
@@ -1434,7 +1510,106 @@ describe("commitZMirrorLaneMove", () => {
   });
 });
 
+describe("persistMoveEdits: a nested row dropped before its host", () => {
+  it("lands at the host's start in the store and in the persist", async () => {
+    const logo = { ...el("logo", 0, 5, 5, "div"), parentCompositionStart: 2 };
+    const updateElement = vi.fn();
+    const onMoveElements = vi.fn(async (_edits: TimelineMoveEdit[]) => {});
+    await persistMoveEdits([{ element: logo, updates: { start: 1, track: 0 } }], {
+      elements: [logo],
+      trackOrder: [0],
+      updateElement,
+      onMoveElements,
+    });
+    expect(updateElement).toHaveBeenCalledWith("logo", { start: 2, track: 0 });
+    expect(onMoveElements.mock.calls[0]?.[0]).toEqual([
+      { element: logo, updates: { start: 2, track: 0 } },
+    ]);
+  });
+});
+
 describe("persistMoveEdits convergence", () => {
+  it.each([
+    { successor: "timing", detach: false, expectedGroup: "G" },
+    { successor: "detach", detach: true, expectedGroup: undefined },
+  ])(
+    "preserves newer $successor while rolling back a refused detach",
+    async ({ detach, expectedGroup }) => {
+      let current: TimelineElement = { ...el("grouped", 0, 0, 4), audioGroup: "G" };
+      let rejectDetach!: (error: Error) => void;
+      let resolveSuccessor!: () => void;
+      const refused = new Promise<void>((_resolve, reject) => {
+        rejectDetach = reject;
+      });
+      const successor = new Promise<void>((resolve) => {
+        resolveSuccessor = resolve;
+      });
+      const updateElement = (_key: string, updates: Partial<TimelineElement>) => {
+        current = { ...current, ...updates };
+      };
+      const deps = { elements: [current], trackOrder: [0, 1], updateElement };
+      const first = persistMoveEdits(
+        [{ element: current, updates: { start: 0, track: 1, audioGroup: null } }],
+        { ...deps, onMoveElements: () => refused },
+        undefined,
+        "track-insert",
+      );
+      expect(current.audioGroup).toBeUndefined();
+      const second = persistMoveEdits(
+        [
+          {
+            element: current,
+            updates: { start: 5, track: 1, ...(detach ? { audioGroup: null } : {}) },
+          },
+        ],
+        { ...deps, onMoveElements: () => successor },
+      );
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        rejectDetach(new Error("save refused"));
+        await expect(first).resolves.toBe(false);
+        expect(current).toMatchObject({ start: 5, track: 1 });
+        expect(current.audioGroup).toBe(expectedGroup);
+        resolveSuccessor();
+        await expect(second).resolves.toBe(true);
+        expect(current).toMatchObject({ start: 5, track: 1 });
+        expect(current.audioGroup).toBe(expectedGroup);
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
+
+  it("registers a revert for the save in flight, and a reverted move is not reasserted", async () => {
+    let current = el("clip", 0, 1, 2);
+    let releaseSave!: () => void;
+    const pendingSave = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const updateElement = (_key: string, updates: Partial<TimelineElement>) => {
+      current = { ...current, ...updates };
+    };
+    const persisted = persistMoveEdits([{ element: current, updates: { start: 4, track: 0 } }], {
+      elements: [current],
+      trackOrder: [0],
+      updateElement,
+      onMoveElements: () => pendingSave,
+    });
+    expect(current.start).toBe(4);
+    expect(isStudioEditSaving()).toBe(true);
+
+    const reapply = revertNewestStudioPendingEdit();
+    expect(reapply).not.toBeNull();
+    expect(current.start).toBe(1);
+
+    releaseSave();
+    await expect(persisted).resolves.toBe(true);
+    expect(current.start).toBe(1);
+    expect(isStudioEditSaving()).toBe(false);
+    reapply?.();
+    expect(current.start).toBe(4);
+  });
+
   it("reasserts a saved lane after a stale runtime sync", async () => {
     const clip = { ...el("headline", 2, 0.5, 4.9), authoredTrack: 2 };
     let releaseSave: (() => void) | undefined;
@@ -1474,5 +1649,91 @@ describe("persistMoveEdits convergence", () => {
     await expect(persisted).resolves.toBe(true);
     expect([liveTrack, liveAuthoredTrack]).toEqual([0, 0]);
     expect(updateElement).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("commitDraggedClipMove: drop onto main-track clips", () => {
+  const elements = [el("a", 0, 0, 2), el("b", 0, 2, 2), el("c", 0, 4, 2)];
+  // The full main track sends the dragged clip back to its own start.
+  const backHome = { ...drag(elements[2]!, { previewStart: 4, previewTrack: 0 }), aimStart: 0 };
+
+  it("inserts the clip and moves the others right when drops insert", () => {
+    const onDropRefused = vi.fn();
+    const { onMoveElements } = runClipMove(backHome, {
+      elements,
+      trackOrder: [0],
+      insertOnClipDrop: true,
+      onDropRefused,
+    });
+    const [edits] = onMoveElements.mock.calls[0] as [TimelineMoveEdit[]];
+    expect(editMap(edits)).toEqual({
+      c: { start: 0, track: 0 },
+      a: { start: 2, track: 0 },
+      b: { start: 4, track: 0 },
+    });
+    expect(onDropRefused).not.toHaveBeenCalled();
+  });
+
+  it("moves nothing and says why when drops do not insert", () => {
+    const onDropRefused = vi.fn();
+    const { onMoveElement, onMoveElements } = runClipMove(backHome, {
+      elements,
+      trackOrder: [0],
+      onDropRefused,
+    });
+    expect(onMoveElement).not.toHaveBeenCalled();
+    expect(onMoveElements).not.toHaveBeenCalled();
+    expect(onDropRefused).toHaveBeenCalledWith(elements[2]);
+  });
+
+  it("says nothing when the clip was put back where it was", () => {
+    const onDropRefused = vi.fn();
+    runClipMove({ ...backHome, aimStart: 4 }, { elements, trackOrder: [0], onDropRefused });
+    expect(onDropRefused).not.toHaveBeenCalled();
+  });
+});
+
+// A delete still saving rippled C from 4 to 2; C is dragged to 2.5; the refused delete's rollback moves C
+// back by its ripple to 4.5, and then the drag is refused too.
+describe("a refused drag after an earlier edit's rollback moved its clip", () => {
+  const startOf = (id: string) =>
+    usePlayerStore.getState().elements.find((e) => e.id === id)?.start;
+  function setUp() {
+    const store = usePlayerStore.getState();
+    store.setElements([el("a", 0, 0, 2), el("c", 0, 2, 2)]);
+    let refuse: (error: Error) => void = () => {};
+    const save = new Promise<void>((_, fail) => (refuse = fail));
+    const deps = {
+      elements: usePlayerStore.getState().elements,
+      trackOrder: [0],
+      updateElement: store.updateElement,
+    };
+    const rollBackRipple = () => store.updateElement("c", { start: startOf("c")! + 2 });
+    return { c: deps.elements[1]!, save, refuse, deps, rollBackRipple };
+  }
+
+  // fails without the fix: C went back to its rippled 2, on top of the restored B.
+  it("takes back only its own shift on the single-clip path", async () => {
+    const { c, save, refuse, deps, rollBackRipple } = setUp();
+    commitDraggedClipMove(drag(c, { previewStart: 2.5, previewTrack: 0 }), {
+      ...deps,
+      onMoveElement: () => save,
+    });
+    rollBackRipple();
+    refuse(new Error("lands on B"));
+    await flushMicrotasks();
+    expect(startOf("c")).toBe(4);
+  });
+
+  it("takes back only its own shift on the multi-clip path", async () => {
+    const { c, save, refuse, deps, rollBackRipple } = setUp();
+    const moved = persistMoveEdits([{ element: c, updates: { start: 2.5, track: 0 } }], {
+      ...deps,
+      onMoveElements: () => save,
+    });
+    rollBackRipple();
+    refuse(new Error("lands on B"));
+    await expect(moved).resolves.toBe(false);
+    expect(startOf("c")).toBe(4);
   });
 });

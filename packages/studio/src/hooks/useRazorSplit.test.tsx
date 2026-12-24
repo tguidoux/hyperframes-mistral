@@ -2,7 +2,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { TimelineElement } from "../player";
+import { usePlayerStore, type TimelineElement } from "../player";
 import { useRazorSplit } from "./useRazorSplit";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -66,7 +66,6 @@ describe("useRazorSplit mutation versions", () => {
         writeProjectFile,
         observeProjectFileVersion,
         recordEdit,
-        domEditSaveTimestampRef: { current: 0 },
         reloadPreview: vi.fn(),
       }).handleRazorSplit;
       return null;
@@ -83,7 +82,6 @@ describe("useRazorSplit mutation versions", () => {
           start: 0,
           duration: 4,
           track: 0,
-          timingSource: "authored",
         },
         2,
       );
@@ -95,5 +93,102 @@ describe("useRazorSplit mutation versions", () => {
 
     act(() => root.unmount());
     container.remove();
+  });
+});
+
+describe("useRazorSplit failure toasts", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("a refused cut keeps its words and tells the host why, as closed codes", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) return jsonResponse({ content: "<div></div>", version: '"v0"' });
+      return jsonResponse({ error: "file in use", why: "busy" }, 423);
+    });
+    const showToast = vi.fn();
+    const clip = { id: "clip", domId: "clip", tag: "div", start: 0, duration: 4, track: 0 };
+    usePlayerStore.setState({ elements: [clip] });
+    let razor: ReturnType<typeof useRazorSplit> | undefined;
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    function Harness() {
+      razor = useRazorSplit({
+        projectId: "p1",
+        activeCompPath: "index.html",
+        showToast,
+        writeProjectFile: vi.fn(),
+        recordEdit: vi.fn(),
+        reloadPreview: vi.fn(),
+      });
+      return null;
+    }
+
+    await act(async () => root.render(React.createElement(Harness)));
+    await act(async () => {
+      await razor?.handleRazorSplit(clip, 2);
+      await razor?.handleRazorSplitAll(2);
+    });
+
+    const failure = {
+      operation: "razor",
+      error_class: "StudioSaveHttpError",
+      error_key: "http",
+      server_why: "busy",
+      block_reason: undefined,
+    };
+    expect(showToast.mock.calls).toEqual([
+      ["Cut failed: file in use", "error", failure],
+      ["Cut failed: file in use", "error", failure],
+    ]);
+    act(() => root.unmount());
+    usePlayerStore.setState({ elements: [] });
+  });
+});
+
+describe("useRazorSplit linked clips", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("splits every member of a linked pair in one cut", async () => {
+    const { usePlayerStore } = await import("../player");
+    const clip = (id: string, tag: string): TimelineElement => ({
+      id,
+      domId: id,
+      tag,
+      start: 0,
+      duration: 4,
+      track: tag === "audio" ? 1 : 0,
+      link: "lk-1",
+    });
+    const video = clip("talk", "video");
+    usePlayerStore.getState().setElements([video, clip("talk-audio", "audio")]);
+    const bodies: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/files/")) return jsonResponse({ content: "", version: '"v0"' });
+      bodies.push(String(init?.body ?? ""));
+      return jsonResponse({ error: "stop" }, 409);
+    });
+    let split: ((element: TimelineElement, splitTime: number) => Promise<void>) | undefined;
+    const root = createRoot(document.body.appendChild(document.createElement("div")));
+    function Harness() {
+      split = useRazorSplit({
+        projectId: "p1",
+        activeCompPath: "index.html",
+        showToast: vi.fn(),
+        writeProjectFile: vi.fn(),
+        recordEdit: vi.fn(),
+        reloadPreview: vi.fn(),
+      }).handleRazorSplit;
+      return null;
+    }
+    await act(async () => root.render(React.createElement(Harness)));
+    await act(async () => {
+      await split?.(video, 2);
+    });
+    const targets = JSON.parse(bodies[0] ?? "{}").files[0].targets.map(
+      (cut: { target: { id: string } }) => cut.target.id,
+    );
+    expect(targets).toEqual(["talk", "talk-audio"]);
+    act(() => root.unmount());
   });
 });

@@ -16,6 +16,10 @@
       "type": "hyperframes:example"
     },
     {
+      "name": "path-traced-3d",
+      "type": "hyperframes:example"
+    },
+    {
       "name": "play-mode",
       "type": "hyperframes:example"
     },
@@ -32,12 +36,12 @@
       "type": "hyperframes:example"
     },
     {
-      "name": "vscode-theme-visualizer",
+      "name": "warm-grain",
       "type": "hyperframes:example"
     },
     {
-      "name": "warm-grain",
-      "type": "hyperframes:example"
+      "name": "ai-answer-rank",
+      "type": "hyperframes:block"
     },
     {
       "name": "ai-chat-reveal",
@@ -52,11 +56,23 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "aurora",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "avatar-match-cut",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "bar-chart-race",
       "type": "hyperframes:block"
     },
     {
       "name": "beat-freeze-cut",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "blob",
       "type": "hyperframes:block"
     },
     {
@@ -72,11 +88,123 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "canopy-part-title",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-circle-1",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-circle-2",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-circle-3",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-circle-4",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-circle-5",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-orbit-1",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-orbit-2",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-orbit-3",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-orbit-4",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-orbit-5",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-path-1",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-path-2",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-path-3",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-path-4",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-path-5",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-text-circle-1",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-text-circle-2",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-text-circle-3",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-text-circle-4",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-text-circle-5",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-vision-1",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-vision-2",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-vision-3",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-vision-4",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "carousel-vision-5",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "chatgpt-exchange",
       "type": "hyperframes:block"
     },
     {
       "name": "chromatic-radial-split",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "chrome-orb",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "cinemagraph",
       "type": "hyperframes:block"
     },
     {
@@ -116,51 +244,11 @@
       "type": "hyperframes:block"
     },
     {
-      "name": "code-snippet-apple-terminal-basic",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-apple-terminal-clear-dark",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-apple-terminal-clear-light",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-apple-terminal-grass",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-apple-terminal-homebrew",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-apple-terminal-man-page",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-apple-terminal-novel",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-apple-terminal-ocean",
+      "name": "code-slice-hero",
       "type": "hyperframes:block"
     },
     {
       "name": "code-snippet-apple-terminal-pro",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-apple-terminal-red-sands",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-apple-terminal-silver-aerogel",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-apple-terminal-solid-colors",
       "type": "hyperframes:block"
     },
     {
@@ -172,51 +260,15 @@
       "type": "hyperframes:block"
     },
     {
-      "name": "code-snippet-dark-plus",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-flight",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-high-contrast",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-high-contrast-light",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-light-2026",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-light-modern",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-light-plus",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-monokai",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-solarized-light",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-visual-studio-dark",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "code-snippet-visual-studio-light",
-      "type": "hyperframes:block"
-    },
-    {
       "name": "code-typing",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "color-wheel",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "converge-to-mark",
       "type": "hyperframes:block"
     },
     {
@@ -225,6 +277,10 @@
     },
     {
       "name": "cross-warp-morph",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "cuboid-carousel",
       "type": "hyperframes:block"
     },
     {
@@ -240,6 +296,18 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "exploded-stack",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "extruded-logo",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "falling-lines",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "flash-through-white",
       "type": "hyperframes:block"
     },
@@ -252,7 +320,27 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "flowing-gradient",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "fractal-noise",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "freeze-frame-dressing",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "frost",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "frost-sequence-camera-orbit",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "gabor-noise",
       "type": "hyperframes:block"
     },
     {
@@ -260,7 +348,27 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "glass-hero",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "glass-shard-title",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "glitch",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "godrays",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "goo",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "gooey-split",
       "type": "hyperframes:block"
     },
     {
@@ -272,7 +380,19 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "heatmap",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "heygen-avatar-promo-card",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "hologram",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "holographic",
       "type": "hyperframes:block"
     },
     {
@@ -312,15 +432,15 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "lens-flare",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "light-edge",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "light-leak",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "liquid-glass-context-menu",
-      "type": "hyperframes:block"
-    },
-    {
-      "name": "liquid-glass-media-controls",
       "type": "hyperframes:block"
     },
     {
@@ -332,7 +452,15 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "liquid-metal",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "logo-outro",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "lottie-character-walk",
       "type": "hyperframes:block"
     },
     {
@@ -392,6 +520,18 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "marble",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "mark-to-wordmark",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "mesh-gradient",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "message-thread-reveal",
       "type": "hyperframes:block"
     },
@@ -424,6 +564,10 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "nebula",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "news-ticker",
       "type": "hyperframes:block"
     },
@@ -444,11 +588,35 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "obsidian",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "orbit-card",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "organic-light-leak-overlay",
       "type": "hyperframes:block"
     },
     {
       "name": "oscilloscope-trace",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "plasma",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "plastic",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "prism",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "product-turntable",
       "type": "hyperframes:block"
     },
     {
@@ -468,6 +636,10 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "ripples",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "sdf-iris",
       "type": "hyperframes:block"
     },
@@ -476,11 +648,23 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "sine-wave",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "slack-notification-ad",
       "type": "hyperframes:block"
     },
     {
+      "name": "snow",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "spain-map",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "spiral",
       "type": "hyperframes:block"
     },
     {
@@ -496,11 +680,35 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "starfield",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "strands",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "stripes",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "sun-burst",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "swirl",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "swirl-vortex",
       "type": "hyperframes:block"
     },
     {
       "name": "thermal-distortion",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "thin-film",
       "type": "hyperframes:block"
     },
     {
@@ -616,7 +824,23 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "voronoi",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "vpn-youtube-spot",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "water",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "waveform",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "week-in-merges",
       "type": "hyperframes:block"
     },
     {
@@ -628,7 +852,15 @@
       "type": "hyperframes:block"
     },
     {
+      "name": "wireframe-portal-title",
+      "type": "hyperframes:block"
+    },
+    {
       "name": "world-map",
+      "type": "hyperframes:block"
+    },
+    {
+      "name": "worley-noise",
       "type": "hyperframes:block"
     },
     {
@@ -658,6 +890,10 @@
     {
       "name": "yt-vertical-fill",
       "type": "hyperframes:block"
+    },
+    {
+      "name": "agent-cursor",
+      "type": "hyperframes:component"
     },
     {
       "name": "animated-bar-chart",
@@ -808,6 +1044,10 @@
       "type": "hyperframes:component"
     },
     {
+      "name": "caret-swap",
+      "type": "hyperframes:component"
+    },
+    {
       "name": "char-slam-explode",
       "type": "hyperframes:component"
     },
@@ -829,6 +1069,10 @@
     },
     {
       "name": "code-terminal-run",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "colorama-wipe",
       "type": "hyperframes:component"
     },
     {
@@ -860,11 +1104,43 @@
       "type": "hyperframes:component"
     },
     {
+      "name": "cursor-annotate",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "cursor-context-menu",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "cursor-drag-drop",
+      "type": "hyperframes:component"
+    },
+    {
       "name": "cursor-glyph-trail",
       "type": "hyperframes:component"
     },
     {
+      "name": "cursor-marquee-select",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "cursor-text-select",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "cursor-zoom-follow",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "curtain-reveal",
+      "type": "hyperframes:component"
+    },
+    {
       "name": "cut-the-curve",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "dart-cursor",
       "type": "hyperframes:component"
     },
     {
@@ -888,7 +1164,15 @@
       "type": "hyperframes:component"
     },
     {
+      "name": "echo-smear",
+      "type": "hyperframes:component"
+    },
+    {
       "name": "echo-trail",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "extended-keyframe",
       "type": "hyperframes:component"
     },
     {
@@ -897,6 +1181,10 @@
     },
     {
       "name": "fade-through",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "filmed-screen",
       "type": "hyperframes:component"
     },
     {
@@ -1032,11 +1320,19 @@
       "type": "hyperframes:component"
     },
     {
+      "name": "magnetic-cursor",
+      "type": "hyperframes:component"
+    },
+    {
       "name": "marker-checklist-card",
       "type": "hyperframes:component"
     },
     {
       "name": "marker-highlight",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "mascot-rig",
       "type": "hyperframes:component"
     },
     {
@@ -1152,6 +1448,10 @@
       "type": "hyperframes:component"
     },
     {
+      "name": "paper-collage-reveal",
+      "type": "hyperframes:component"
+    },
+    {
       "name": "parallax-device-dive",
       "type": "hyperframes:component"
     },
@@ -1169,6 +1469,10 @@
     },
     {
       "name": "particle-text-dissolve",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "pendulum-swing",
       "type": "hyperframes:component"
     },
     {
@@ -1264,11 +1568,11 @@
       "type": "hyperframes:component"
     },
     {
-      "name": "signup-flow",
+      "name": "shutter-slam",
       "type": "hyperframes:component"
     },
     {
-      "name": "simulated-cursor",
+      "name": "signup-flow",
       "type": "hyperframes:component"
     },
     {
@@ -1396,6 +1700,10 @@
       "type": "hyperframes:component"
     },
     {
+      "name": "text-match-cut",
+      "type": "hyperframes:component"
+    },
+    {
       "name": "text-shimmer",
       "type": "hyperframes:component"
     },
@@ -1437,6 +1745,10 @@
     },
     {
       "name": "top-down-letters",
+      "type": "hyperframes:component"
+    },
+    {
+      "name": "torn-paper-rip",
       "type": "hyperframes:component"
     },
     {
@@ -1537,6 +1849,6 @@
     }
   ],
   "catalogArtifact": {
-    "revision": "fa440b4e9cf8dd760a65776d39a118a57e02fb52c1b0efd9c1d2e9ec04b11930"
+    "revision": "a4c4922e20e20d13eee567f745b57ad2516d3d1e43a72f9d3ed86e3fc956ad3d"
   }
 }

@@ -1,7 +1,14 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import type { DomEditSelection } from "../components/editor/domEditing";
+import type { PreviewElement } from "../player/lib/previewElements";
 import type { SelectElementOptions, TimelineElement } from "../player";
 import type { RightPanelTab } from "../utils/studioHelpers";
+import type { MarqueeSelectionMode } from "../utils/marqueeGeometry";
+
+export interface DomSelectionResult {
+  changed: boolean;
+  count: number;
+}
 
 export interface ApplyDomSelectionOptions {
   revealPanel?: boolean;
@@ -18,12 +25,14 @@ export interface ResolveDomSelectionOptions {
   activeGroupElement?: HTMLElement | null;
   /** Resolve this node itself instead of applying human group-capture behavior. */
   exactTarget?: boolean;
+  previous?: DomEditSelection | null;
 }
 
-export interface UseDomSelectionParams {
+// Shared by every hook that needs the project/timeline/panel context a DOM
+// edit session is built around — useDomEditSession has its own superset.
+export interface DomEditTimelineParams {
   projectId: string | null;
   activeCompPath: string | null;
-  isMasterView: boolean;
   compIdToSrc: Map<string, string>;
   captionEditMode: boolean;
   previewIframeRef: MutableRefObject<HTMLIFrameElement | null>;
@@ -34,6 +43,10 @@ export interface UseDomSelectionParams {
   setTimelineSelectionSet: (ids: Set<string>) => void;
   setRightCollapsed: (collapsed: boolean) => void;
   setRightPanelTab: (tab: RightPanelTab) => void;
+}
+
+export interface UseDomSelectionParams extends DomEditTimelineParams {
+  isMasterView: boolean;
   previewIframe: HTMLIFrameElement | null;
   refreshKey: number;
   rightPanelTab: RightPanelTab;
@@ -61,7 +74,7 @@ export interface UseDomSelectionReturn {
   ) => void;
   clearDomSelection: () => void;
   buildDomSelectionFromTarget: (
-    target: HTMLElement,
+    target: HTMLElement | PreviewElement,
     options?: ResolveDomSelectionOptions,
   ) => Promise<DomEditSelection | null>;
   resolveDomSelectionFromPreviewPoint: (
@@ -78,7 +91,12 @@ export interface UseDomSelectionReturn {
     element: TimelineElement,
   ) => Promise<DomEditSelection | null>;
   handleTimelineElementSelect: (element: TimelineElement | null) => Promise<void>;
-  refreshDomEditSelectionFromPreview: (selection: DomEditSelection) => Promise<void>;
-  refreshDomEditGroupSelectionsFromPreview: (selections: DomEditSelection[]) => Promise<void>;
-  applyMarqueeSelection: (selections: DomEditSelection[], additive: boolean) => void;
+  refreshDomEditSelectionFromPreview: (
+    selection: DomEditSelection,
+    iframe?: HTMLIFrameElement | null,
+  ) => Promise<void>;
+  applyMarqueeSelection: (
+    selections: DomEditSelection[],
+    mode: MarqueeSelectionMode,
+  ) => DomSelectionResult;
 }

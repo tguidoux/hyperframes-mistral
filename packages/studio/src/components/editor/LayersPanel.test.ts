@@ -1,40 +1,82 @@
 // @vitest-environment happy-dom
 
+import { createElement, act } from "react";
+import { createRoot, type Root } from "react-dom/client";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { Window } from "happy-dom";
+import { usePreviewIframeStore } from "../../player/store/previewIframeStore";
 import type { DomEditLayerItem } from "./domEditingTypes";
-import { createRafThrottle, sortLayersByZIndex } from "./LayersPanel";
+import { createRafThrottle, LayersPanel, sortLayersByZIndex } from "./LayersPanel";
 import { isLayerDraggable } from "./useLayerDrag";
 import { liveTime } from "../../player";
+import { announcePreviewDocumentLoaded, sceneSwapFor } from "../../player/sceneSwap";
+import { applyUndoRestoreToPreview } from "../../utils/gsapUndoRestore";
 
-function makeLayer(
-  overrides: Partial<DomEditLayerItem> & { zIndex?: string; locked?: boolean },
-): DomEditLayerItem {
-  const win = new Window();
-  const doc = win.document;
-  const parent = doc.createElement("div") as unknown as HTMLElement;
-  if (overrides.locked) {
-    (parent as unknown as Element).setAttribute("data-timeline-locked", "true");
-  }
-  const el = doc.createElement("div") as unknown as HTMLElement;
-  parent.appendChild(el as unknown as Node);
-  if (overrides.zIndex != null) {
-    (el as unknown as { style: { zIndex: string } }).style.zIndex = overrides.zIndex;
-  }
-  if (overrides.id) {
-    (el as unknown as Element).setAttribute("id", overrides.id);
-  }
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const mocks = vi.hoisted(() => ({
+  previewIframeRef: { current: null } as { current: unknown },
+  collect: vi.fn(),
+  setActiveGroupElement: vi.fn(),
+  showToast: vi.fn(),
+}));
+
+vi.mock("../../contexts/StudioContext", () => ({
+  useStudioShellContextOptional: () => ({
+    previewIframeRef: mocks.previewIframeRef,
+    activeCompPath: "index.html",
+    showToast: mocks.showToast,
+  }),
+  useStudioPlaybackContextOptional: () => ({
+    refreshKey: 0,
+    compositionLoading: true,
+    timelineElements: [],
+    isPlaying: false,
+  }),
+}));
+vi.mock("../../contexts/DomEditContext", () => ({
+  useDomEditContext: () => ({
+    domEditSelection: null,
+    activeGroupElement: null,
+    applyDomSelection: vi.fn(),
+    updateDomEditHoverSelection: vi.fn(),
+    handleDomZIndexReorderCommit: vi.fn(),
+    setActiveGroupElement: mocks.setActiveGroupElement,
+  }),
+}));
+vi.mock("../nle/useCanvasZOrderTimelineMirror", () => ({
+  useLayerReorderTimelineMirror: () => vi.fn(),
+}));
+vi.mock("./domEditing", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./domEditing")>()),
+  collectDomEditLayerItems: mocks.collect,
+}));
+
+function layerElement({ locked, zIndex, id }: { locked?: boolean; zIndex?: string; id?: string }) {
+  const doc = new Window().document;
+  const parent = doc.createElement("div");
+  if (locked) parent.setAttribute("data-timeline-locked", "true");
+  const el = doc.createElement("div");
+  parent.appendChild(el);
+  if (zIndex != null) el.style.zIndex = zIndex;
+  if (id) el.setAttribute("id", id);
+  return el as unknown as HTMLElement;
+}
+
+function makeLayer({
+  zIndex,
+  locked,
+  ...overrides
+}: Partial<DomEditLayerItem> & { zIndex?: string; locked?: boolean }): DomEditLayerItem {
   return {
-    key: overrides.key ?? `layer-${Math.random()}`,
-    element: el,
-    label: overrides.label ?? "div",
-    tagName: overrides.tagName ?? "div",
-    depth: overrides.depth ?? 0,
-    childCount: overrides.childCount ?? 0,
-    id: overrides.id,
-    selector: overrides.selector,
-    selectorIndex: overrides.selectorIndex,
-    sourceFile: overrides.sourceFile ?? "index.html",
+    key: `layer-${Math.random()}`,
+    label: "div",
+    tagName: "div",
+    depth: 0,
+    childCount: 0,
+    sourceFile: "index.html",
+    ...overrides,
+    element: layerElement({ locked, zIndex, id: overrides.id }),
   };
 }
 
@@ -195,5 +237,123 @@ describe("liveTime subscribe / unsubscribe (LayersPanel scrub contract)", () => 
     expect(refresh).toHaveBeenCalledTimes(1);
 
     unsubscribe();
+  });
+});
+
+describe("LayersPanel preview promotion", () => {
+  let root: Root;
+  let host: HTMLDivElement;
+
+  function makeIframe(compId: string): HTMLIFrameElement {
+    const iframe = document.createElement("iframe");
+    const doc = new Window().document;
+    doc.body.innerHTML = `<div data-composition-id="${compId}"></div>`;
+    Object.defineProperty(iframe, "contentDocument", { value: doc });
+    return iframe;
+  }
+
+  const collectedRootIds = () =>
+    mocks.collect.mock.calls.map((call) => (call[0] as HTMLElement).dataset.compositionId);
+
+  beforeEach(() => {
+    mocks.collect.mockReset().mockReturnValue([]);
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    usePreviewIframeStore.setState({ iframe: null });
+  });
+
+  it("recollects layers from the promoted document's load, not the replaced one", () => {
+    const a = makeIframe("a");
+    const b = makeIframe("b");
+    mocks.previewIframeRef.current = a;
+    usePreviewIframeStore.setState({ iframe: a });
+    act(() => root.render(createElement(LayersPanel)));
+
+    act(() => {
+      mocks.previewIframeRef.current = b;
+      usePreviewIframeStore.getState().setIframe(b);
+    });
+    mocks.collect.mockClear();
+
+    act(() => {
+      announcePreviewDocumentLoaded(a);
+    });
+    expect(mocks.collect).not.toHaveBeenCalled();
+
+    act(() => {
+      announcePreviewDocumentLoaded(b);
+    });
+    expect(collectedRootIds()).toEqual(["b"]);
+  });
+  it("recollects layers when edited scenes are swapped into the live document", async () => {
+    const a = makeIframe("a");
+    Object.defineProperty(a, "contentWindow", { value: { __hfSwapScenes: async () => {} } });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("<html></html>"));
+    mocks.previewIframeRef.current = a;
+    usePreviewIframeStore.setState({ iframe: a });
+    act(() => root.render(createElement(LayersPanel)));
+    mocks.collect.mockClear();
+
+    await act(() => sceneSwapFor(a)!("/preview", () => true));
+    expect(collectedRootIds()).toEqual(["a"]);
+    fetchSpy.mockRestore();
+  });
+
+  // fails without the fix: an in-place undo announced nothing the panel reads, so its rows kept the old order.
+  it("recollects layers when an undo restacks them in place", async () => {
+    const restack = (z: number) =>
+      `<div data-composition-id="a" data-hf-id="a"><div id="back" data-hf-id="back" style="z-index: ${z}"></div></div>`;
+    const doc = new Window().document;
+    doc.body.innerHTML = restack(1);
+    const iframe = document.createElement("iframe");
+    Object.defineProperty(iframe, "contentDocument", { value: doc });
+    Object.defineProperty(iframe, "contentWindow", {
+      value: { document: doc, __player: { seek() {} } },
+    });
+    mocks.previewIframeRef.current = iframe;
+    usePreviewIframeStore.setState({ iframe });
+    act(() => root.render(createElement(LayersPanel)));
+    mocks.collect.mockClear();
+
+    const page = (z: number) => `<html><body>${restack(z)}</body></html>`;
+    const files = { "index.html": { previous: page(1), restored: page(3) } };
+    let strategy = "";
+    await act(async () => {
+      strategy = applyUndoRestoreToPreview(iframe, "index.html", files, 0, vi.fn());
+    });
+    expect(strategy).toBe("soft");
+    expect(doc.getElementById("back")!.getAttribute("style")).toBe("z-index: 3");
+    expect(collectedRootIds()).toEqual(["a"]);
+  });
+
+  it("a row press starts no text selection, so dragging a row leaves no letters highlighted", () => {
+    const doc = new Window().document;
+    doc.body.innerHTML = `<div data-composition-id="a"><div id="back"></div><div id="front"></div></div>`;
+    const iframe = document.createElement("iframe");
+    Object.defineProperty(iframe, "contentDocument", { value: doc });
+    const item = (id: string) =>
+      ({
+        key: id,
+        element: doc.getElementById(id),
+        label: id,
+        depth: 0,
+        childCount: 0,
+        id,
+      }) as unknown as DomEditLayerItem;
+    mocks.collect.mockReset().mockReturnValue([item("back"), item("front")]);
+    mocks.previewIframeRef.current = iframe;
+    usePreviewIframeStore.setState({ iframe });
+    act(() => root.render(createElement(LayersPanel)));
+    act(() => void announcePreviewDocumentLoaded(iframe));
+
+    const rows = [...host.querySelectorAll("[data-layer-index]")];
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => row.closest(".select-none"))).toBe(true);
   });
 });

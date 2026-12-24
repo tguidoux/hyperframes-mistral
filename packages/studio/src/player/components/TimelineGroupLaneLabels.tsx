@@ -38,16 +38,16 @@ export function TimelineGroupLaneLabels({
   /** Select the bus and reveal this lane's exact parameter in its rack. */
   onReveal?: (target: string) => void;
 }) {
-  // The LIVE playhead, not the row's `currentTime` prop — that one only moves
-  // on seek, so the readout sat frozen while the curve was audibly working,
-  // which is precisely the failure this number exists to prevent.
-  const currentTime = useLivePlayheadTime();
   // The SAME source the curves and the reserved height use
   // (`TimelineGroupRow`), not raw `elementAutomationLanes`. Raw lanes are
   // neither deduped by property nor filtered for resolvability, and the old
   // `if (!parts) return null` consumed an index without drawing — so one
   // unresolvable target slid every later label one row off the curve it names.
   const laneGroups = groupAutomationLanes([groupElement]);
+  // The LIVE playhead, not the row's `currentTime` prop — that one only moves
+  // on seek, so the readout sat frozen while the curve was audibly working,
+  // which is precisely the failure this number exists to prevent.
+  const currentTime = useLivePlayheadTime(laneGroups.length > 0);
   return (
     <>
       {laneGroups.map((laneGroup, index) => {
@@ -63,8 +63,13 @@ export function TimelineGroupLaneLabels({
             tabIndex={-1}
             key={lane.target}
             data-group-lane-label={lane.target}
-            aria-label={`Show ${groupLabel} ${parts.name}${parts.param ? ` ${parts.param}` : ""} in the effect rack`}
-            className="absolute left-0 flex items-center gap-1.5 overflow-hidden border-0 px-1.5 text-left text-[10px] text-white/65 hover:text-white focus-visible:outline focus-visible:outline-1 focus-visible:outline-[#3CE6AC]"
+            aria-label={
+              onReveal
+                ? `Show ${groupLabel} ${parts.name}${parts.param ? ` ${parts.param}` : ""} in the effect rack`
+                : undefined
+            }
+            disabled={!onReveal}
+            className="absolute left-0 flex items-center gap-1.5 overflow-hidden border-0 px-1.5 text-left text-[10px] text-[var(--timeline-text-secondary)] enabled:hover:text-[var(--timeline-text-solid)] focus-visible:outline-solid focus-visible:outline-1 focus-visible:outline-[var(--timeline-accent)]"
             style={{
               top: top + index * AUTOMATION_LANE_H,
               width: columnWidth,
@@ -79,16 +84,23 @@ export function TimelineGroupLaneLabels({
               onReveal?.(lane.target);
             }}
           >
-            <span aria-hidden="true" className="shrink-0 text-[11px] text-white/40">
+            <span
+              aria-hidden="true"
+              className="shrink-0 text-[11px] text-[var(--timeline-text-dim)]"
+            >
               ▤
             </span>
             <span className="flex min-w-0 flex-1 flex-col justify-center leading-tight">
-              <span className="truncate font-mono text-[9px] text-white/70">{parts.name}</span>
+              <span className="truncate font-mono text-[9px] text-[var(--timeline-text-bright)]">
+                {parts.name}
+              </span>
               {parts.param ? (
-                <span className="truncate font-mono text-[9px] text-white/40">{parts.param}</span>
+                <span className="truncate font-mono text-[9px] text-[var(--timeline-text-dim)]">
+                  {parts.param}
+                </span>
               ) : null}
             </span>
-            <span className="shrink-0 font-mono text-[9px] tabular-nums text-white/55">
+            <span className="shrink-0 font-mono text-[9px] tabular-nums text-[var(--timeline-handle)]">
               {value.toFixed(2)}
             </span>
           </button>

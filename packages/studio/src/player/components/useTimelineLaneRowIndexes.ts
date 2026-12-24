@@ -1,5 +1,8 @@
 import { useMemo } from "react";
-import { usePlayerStore } from "../store/playerStore";
+import type { GsapAnimation } from "@hyperframes/core/gsap-parser";
+import { usePlayerStore, type TimelineElement } from "../store/playerStore";
+import { getTimelineElementIdentity } from "../lib/timelineElementHelpers";
+import { trackPropertyRowsByTrack } from "./TimelinePropertyLanes";
 import type { TimelineLogicalRow } from "./timelineKeyboardNavigation";
 import type { TimelineTrackGroupInfo } from "./useTimelineTrackDerivations";
 
@@ -18,6 +21,8 @@ export function useTimelineGroupDisclosure() {
 export function useTimelineLaneRowIndexes(
   logicalRows: readonly TimelineLogicalRow[],
   groups: readonly TimelineTrackGroupInfo[],
+  tracks: readonly [number, TimelineElement[]][],
+  gsapAnimations: ReadonlyMap<string, GsapAnimation[]>,
 ) {
   const logicalRowsByTrack = useMemo(() => {
     const byTrack = new Map<number, TimelineLogicalRow[]>();
@@ -34,5 +39,19 @@ export function useTimelineLaneRowIndexes(
     [groups],
   );
 
-  return { logicalRowsByTrack, groupByAnchor };
+  const groupMemberTracks = useMemo(
+    () => new Set(groups.flatMap((group) => group.memberTracks)),
+    [groups],
+  );
+
+  const propertyRowsByTrack = useMemo(
+    () =>
+      trackPropertyRowsByTrack(
+        tracks,
+        (el) => gsapAnimations.get(getTimelineElementIdentity(el)) ?? [],
+      ),
+    [gsapAnimations, tracks],
+  );
+
+  return { logicalRowsByTrack, groupByAnchor, groupMemberTracks, propertyRowsByTrack };
 }

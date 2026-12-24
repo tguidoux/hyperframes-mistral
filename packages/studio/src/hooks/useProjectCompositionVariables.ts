@@ -1,14 +1,11 @@
-import { useCallback, useEffect, useState, type MutableRefObject } from "react";
+import { useEffect, useState, useMemo } from "react";
 import { openComposition, type Composition, type CompositionVariable } from "@hyperframes/sdk";
 import { persistSdkSerialize } from "../utils/sdkCutover";
-import type { EditHistoryKind } from "../utils/editHistory";
+import { openTrackedStudioEdit } from "../utils/studioPendingEdits";
+import type { RecordEditInput } from "../utils/studioFileHistory";
 
-/** Records an edit into the studio's undo history (label + kind + per-file before/after). */
-export type RecordEditFn = (entry: {
-  label: string;
-  kind: EditHistoryKind;
-  files: Record<string, { before: string; after: string }>;
-}) => Promise<void>;
+/** Records an edit into the studio's undo history (label + per-file before/after). */
+export type RecordEditFn = (entry: RecordEditInput) => Promise<void>;
 
 export interface CompositionVariableGroup {
   /** Project-relative file path, e.g. "compositions/frames/02-problem.html". */
@@ -53,7 +50,7 @@ async function readGroup(
  * full parse, so large projects don't pay N openComposition calls.
  */
 export function useProjectCompositionVariables(
-  fileTree: string[],
+  compositionPaths: string[],
   excludePath: string | null,
   readProjectFile: (path: string) => Promise<string>,
   refreshKey: unknown,
@@ -62,7 +59,7 @@ export function useProjectCompositionVariables(
 
   useEffect(() => {
     let cancelled = false;
-    const htmlFiles = fileTree.filter((p) => p.endsWith(".html") && p !== excludePath);
+    const htmlFiles = compositionPaths.filter((p) => p !== excludePath);
 
     void (async () => {
       const out: CompositionVariableGroup[] = [];
@@ -77,7 +74,7 @@ export function useProjectCompositionVariables(
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fileTree, excludePath, readProjectFile, refreshKey]);
+  }, [compositionPaths, excludePath, readProjectFile, refreshKey]);
 
   return groups;
 }
@@ -87,7 +84,6 @@ interface EditVariablesDeps {
   writeProjectFile: (path: string, content: string) => Promise<void>;
   recordEdit: RecordEditFn;
   reloadPreview: () => void;
-  domEditSaveTimestampRef: MutableRefObject<number>;
 }
 
 /**
@@ -98,34 +94,34 @@ interface EditVariablesDeps {
  * but keyed on `path` rather than a live session.
  */
 export function useEditVariablesInFile(deps: EditVariablesDeps) {
-  const { readProjectFile, writeProjectFile, recordEdit, reloadPreview, domEditSaveTimestampRef } =
-    deps;
-  return useCallback(
-    async (path: string, label: string, mutate: (session: Composition) => void): Promise<void> => {
-      const originalContent = await readProjectFile(path);
-      await persistSdkSerialize(
-        async (onDiskBefore) => {
-          const comp = await openComposition(onDiskBefore, { history: false });
-          try {
-            mutate(comp);
-            return comp.serialize();
-          } finally {
-            comp.dispose();
-          }
-        },
-        path,
-        originalContent,
-        {
-          editHistory: { recordEdit },
-          writeProjectFile,
-          reloadPreview,
-          domEditSaveTimestampRef,
-          compositionPath: path,
-          readProjectFile,
-        },
-        { label },
-      );
-    },
-    [readProjectFile, writeProjectFile, recordEdit, reloadPreview, domEditSaveTimestampRef],
+  const { readProjectFile, writeProjectFile, recordEdit, reloadPreview } = deps;
+  return useMemo(
+    () =>
+      (path: string, label: string, mutate: (session: Composition) => void): Promise<void> =>
+        openTrackedStudioEdit(async (editIds) => {
+          const originalContent = await readProjectFile(path);
+          await persistSdkSerialize(
+            async (onDiskBefore) => {
+              const comp = await openComposition(onDiskBefore, { history: false });
+              try {
+                mutate(comp);
+                return comp.serialize();
+              } finally {
+                comp.dispose();
+              }
+            },
+            path,
+            originalContent,
+            {
+              editHistory: { recordEdit },
+              writeProjectFile,
+              reloadPreview,
+              compositionPath: path,
+              readProjectFile,
+            },
+            { label, editIds },
+          );
+        }),
+    [readProjectFile, writeProjectFile, recordEdit, reloadPreview],
   );
 }

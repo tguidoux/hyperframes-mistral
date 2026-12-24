@@ -7,20 +7,34 @@
  * tsx/esbuild __name injection (see esbuild issue #1031).
  */
 
+import { videoExtensionOf, videoStem } from "./capturedVideo.js";
 import type { Browser, Page } from "puppeteer-core";
-import { mkdirSync, writeFileSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { ensureCaptureDirSync, writeCaptureFileSync } from "./captureFile.js";
 import { join, extname } from "node:path";
 import { isPrivateUrl, safeFetch } from "./assetDownloader.js";
+import { CAPTURE_USER_AGENT } from "./userAgent.js";
+import { MAX_LOTTIE_BYTES, plainLottieJson, readLottieArchive } from "./lottieValidation.js";
+import { guardLottiePreviewRequests, LOTTIE_RUNTIME_URL } from "./lottiePreviewRequests.js";
+import {
+  readBoundedResponse,
+  createCaptureDownloadBudget,
+  type DownloadByteBudget,
+} from "./readBoundedResponse.js";
 
 /** Discovered Lottie item from network interception or DOM scan. */
 export interface DiscoveredLottie {
   url: string;
   data?: unknown;
+  /** Internal discovery accounting: avoid charging the same buffered data twice. */
+  dataBudget?: DownloadByteBudget;
   dimensions?: { w: number; h: number };
   frameRate?: number;
 }
 
 interface RemainingBudget {
+  byteBudget?: DownloadByteBudget;
   remainingMs?: () => number;
 }
 
@@ -38,8 +52,11 @@ function liveRemainingMs(budget: RemainingBudget, fallbackMs: number): number {
 export async function saveLottieAnimations(
   discoveredLotties: DiscoveredLottie[],
   lottieDir: string,
+  outputDir: string,
   budget: RemainingBudget = {},
 ): Promise<number> {
+  ensureCaptureDirSync(outputDir, lottieDir);
+  const byteBudget = budget.byteBudget ?? createCaptureDownloadBudget();
   let savedCount = 0;
   const savedHashes = new Set<string>(); // Deduplicate by content
 
@@ -52,62 +69,35 @@ export async function saveLottieAnimations(
       if (lottieItem.data) {
         // Already have the JSON data from network interception
         jsonData = JSON.stringify(lottieItem.data);
+        const size = Buffer.byteLength(jsonData);
+        if (size > MAX_LOTTIE_BYTES) continue;
+        if (lottieItem.dataBudget !== byteBudget) {
+          if (size > byteBudget.remainingBytes) continue;
+          byteBudget.remainingBytes -= size;
+        }
       } else if (lottieItem.url) {
         const requestTimeoutMs = Math.min(10_000, liveRemainingMs(budget, 10_000));
         if (requestTimeoutMs <= 0) break;
         // SSRF guard — safeFetch re-checks the denylist on every redirect hop
         const res = await safeFetch(lottieItem.url, {
           signal: AbortSignal.timeout(requestTimeoutMs),
-          headers: { "User-Agent": "HyperFrames/1.0" },
+          headers: { "User-Agent": CAPTURE_USER_AGENT },
         });
         if (!res || !res.ok) continue;
-        const buf = Buffer.from(await res.arrayBuffer());
-
-        if (lottieItem.url.endsWith(".lottie")) {
-          // dotLottie is a ZIP — extract the animation JSON
-          try {
-            const AdmZip = (await import("adm-zip")).default;
-            const zip = new AdmZip(buf);
-            const entries = zip.getEntries();
-            // Look for animation JSON in both v1 (animations/) and v2 (a/) paths
-            const animEntry = entries.find(
-              (e) =>
-                (e.entryName.startsWith("a/") || e.entryName.startsWith("animations/")) &&
-                e.entryName.endsWith(".json"),
-            );
-            if (animEntry) {
-              jsonData = animEntry.getData().toString("utf-8");
-            }
-          } catch {
-            // adm-zip not available or extraction failed — save raw .lottie
-            const hash = buf.toString("base64").slice(0, 100);
-            if (savedHashes.has(hash)) continue;
-            savedHashes.add(hash);
-            writeFileSync(join(lottieDir, `animation-${savedCount}.lottie`), buf);
-            savedCount++;
-            continue;
-          }
-        } else {
-          // Plain JSON file
-          jsonData = buf.toString("utf-8");
-        }
+        const buf = await readBoundedResponse(res, MAX_LOTTIE_BYTES, byteBudget);
+        if (!buf) continue;
+        jsonData = new URL(lottieItem.url).pathname.endsWith(".lottie")
+          ? (readLottieArchive(buf) ?? undefined)
+          : buf.toString("utf8");
       }
 
-      if (jsonData) {
-        // Deduplicate by content hash (first 100 chars of stringified JSON)
-        const hash = jsonData.slice(0, 200);
+      const plain = jsonData ? plainLottieJson(jsonData) : null;
+      if (plain) {
+        const hash = createHash("sha256").update(plain).digest("hex");
         if (savedHashes.has(hash)) continue;
         savedHashes.add(hash);
 
-        // Validate it's actually Lottie
-        try {
-          const parsed = JSON.parse(jsonData);
-          if (!parsed.layers || !parsed.w) continue;
-        } catch {
-          continue;
-        }
-
-        writeFileSync(join(lottieDir, `animation-${savedCount}.json`), jsonData, "utf-8");
+        writeCaptureFileSync(join(lottieDir, `animation-${savedCount}.json`), plain, "utf-8");
         savedCount++;
       }
     } catch {
@@ -142,7 +132,7 @@ export async function renderLottiePreviews(
     layers: number;
   }> = [];
   const previewDir = join(lottieDir, "previews");
-  mkdirSync(previewDir, { recursive: true });
+  ensureCaptureDirSync(outputDir, previewDir);
 
   for (const file of readdirSync(lottieDir)) {
     if (!file.endsWith(".json")) continue;
@@ -157,58 +147,57 @@ export async function renderLottiePreviews(
       // Render a mid-frame thumbnail using Puppeteer + lottie-web
       // Skip huge Lottie files for preview (CDP has a ~256MB message limit)
       const fileSize = statSync(join(lottieDir, file)).size;
-      if (fileSize > 2_000_000) continue;
-
-      let previewPage;
-      try {
-        if (liveRemainingMs(budget, 1) <= 0) break;
-        previewPage = await chromeBrowser.newPage();
-        if (liveRemainingMs(budget, 1) <= 0) break;
-        await previewPage.setViewport({ width: 400, height: 400 });
-        const animData = JSON.parse(readFileSync(join(lottieDir, file), "utf-8"));
-        const midFrame = Math.floor(((raw.op || 0) - (raw.ip || 0)) * 0.3);
-        // Load the shell page first (no untrusted data in the HTML)
-        await previewPage.setContent(
-          `<!DOCTYPE html>
+      if (fileSize <= 2_000_000) {
+        let previewPage;
+        try {
+          if (liveRemainingMs(budget, 1) <= 0) break;
+          previewPage = await chromeBrowser.newPage();
+          if (liveRemainingMs(budget, 1) <= 0) break;
+          await guardLottiePreviewRequests(previewPage);
+          await previewPage.setViewport({ width: 400, height: 400 });
+          const animData = JSON.parse(readFileSync(join(lottieDir, file), "utf-8"));
+          const midFrame = Math.floor(((raw.op || 0) - (raw.ip || 0)) * 0.3);
+          // Load the shell page first (no untrusted data in the HTML)
+          await previewPage.setContent(
+            `<!DOCTYPE html>
 <html><head>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.12.2/lottie.min.js"></script>
+<script src="${LOTTIE_RUNTIME_URL}"></script>
 <style>*{margin:0;padding:0;background:transparent}#c{width:400px;height:400px}</style>
 </head><body><div id="c"></div></body></html>`,
-          { waitUntil: "load", timeout: 10000 },
-        );
-        // Pass animation data safely via parameterized evaluate (no string interpolation)
-        await previewPage.evaluate(
-          (data: unknown, frame: number) => {
-            const a = (window as any).lottie.loadAnimation({
-              container: document.getElementById("c"),
-              renderer: "svg",
-              loop: false,
-              autoplay: false,
-              animationData: data,
-            });
-            a.addEventListener("DOMLoaded", () => {
-              a.goToAndStop(frame, true);
-              (window as any).__READY = true;
-            });
-          },
-          animData,
-          midFrame,
-        );
-        await previewPage
-          .waitForFunction(() => (window as any).__READY === true, { timeout: 5000 })
-          .catch(() => {});
-        if (liveRemainingMs(budget, 1) > 0) {
-          await previewPage.screenshot({
-            path: join(previewDir, previewName),
-            type: "png",
-            omitBackground: true,
-          });
-          preview = `assets/lottie/previews/${previewName}`;
+            { waitUntil: "load", timeout: 10000 },
+          );
+          // Pass animation data safely via parameterized evaluate (no string interpolation)
+          await previewPage.evaluate(
+            (data: unknown, frame: number) => {
+              const a = (window as any).lottie.loadAnimation({
+                container: document.getElementById("c"),
+                renderer: "svg",
+                rendererSettings: { runExpressions: false },
+                loop: false,
+                autoplay: false,
+                animationData: data,
+              });
+              a.addEventListener("DOMLoaded", () => {
+                a.goToAndStop(frame, true);
+                (window as any).__READY = true;
+              });
+            },
+            animData,
+            midFrame,
+          );
+          await previewPage
+            .waitForFunction(() => (window as any).__READY === true, { timeout: 5000 })
+            .catch(() => {});
+          if (liveRemainingMs(budget, 1) > 0) {
+            const shot = await previewPage.screenshot({ type: "png", omitBackground: true });
+            writeCaptureFileSync(join(previewDir, previewName), shot);
+            preview = `assets/lottie/previews/${previewName}`;
+          }
+        } catch {
+          /* preview rendering failed — non-critical */
+        } finally {
+          await previewPage?.close().catch(() => {});
         }
-      } catch {
-        /* preview rendering failed — non-critical */
-      } finally {
-        await previewPage?.close().catch(() => {});
       }
 
       manifest.push({
@@ -226,7 +215,7 @@ export async function renderLottiePreviews(
     }
   }
   if (manifest.length > 0) {
-    writeFileSync(
+    writeCaptureFileSync(
       join(outputDir, "extracted", "lottie-manifest.json"),
       JSON.stringify(manifest, null, 2),
       "utf-8",
@@ -253,10 +242,10 @@ export function remainingVideoDownloadTimeoutMs(
  * Guards, in order: direct-file extension only — HLS (.m3u8) / DASH (.mpd) /
  * blob: streams are skipped · SSRF via safeFetch, which re-validates isPrivateUrl
  * on EVERY redirect hop (a bare redirect:"follow" only checks the initial URL,
- * so a public URL could 30x to an internal/metadata host) · Content-Type must be
- * video/* or octet-stream · a hard byte cap enforced WHILE streaming so a
- * missing or lying Content-Length cannot exhaust memory. Streams from the
- * Response body rather than buffering whole because videos are large.
+ * so a public URL could 30x to an internal/metadata host) · Content-Type must be video/* or octet-stream
+ * · the bytes a video container, which names the extension · a hard byte cap enforced WHILE streaming so a
+ * missing or lying Content-Length cannot exhaust memory. Streams from the Response body rather than buffering
+ * whole because videos are large.
  */
 // fallow-ignore-next-line complexity
 async function downloadVideoBody(
@@ -264,6 +253,7 @@ async function downloadVideoBody(
   filename: string,
   videosDir: string,
   timeoutMs: number,
+  taken: Set<string>,
 ): Promise<string | null> {
   if (isPrivateUrl(srcUrl)) return null; // cheap pre-check; safeFetch re-checks every hop
   let ext = "";
@@ -278,7 +268,7 @@ async function downloadVideoBody(
     // Location hop, so a public URL cannot 30x to an internal/metadata host.
     const res = await safeFetch(srcUrl, {
       signal: AbortSignal.timeout(timeoutMs), // bounded by both per-request and aggregate capture budgets
-      headers: { "User-Agent": "HyperFrames/1.0" },
+      headers: { "User-Agent": CAPTURE_USER_AGENT },
     });
     if (!res || !res.ok || !res.body) return null;
     const ct = (res.headers.get("content-type") || "").toLowerCase();
@@ -294,8 +284,14 @@ async function downloadVideoBody(
       chunks.push(Buffer.from(chunk));
     }
     if (total < 1024) return null; // too small to be a real video (likely an error blob)
-    const safe = /\.[a-z0-9]+$/i.test(filename) ? filename.replace(/[^\w.-]/g, "_") : `video${ext}`;
-    writeFileSync(join(videosDir, safe), Buffer.concat(chunks));
+    const body = Buffer.concat(chunks);
+    const container = videoExtensionOf(body);
+    if (!container) return null;
+    const stem = videoStem(filename);
+    let safe = `${stem}${container}`;
+    for (let n = 2; taken.has(safe.toLowerCase()); n++) safe = `${stem}-${n}${container}`;
+    taken.add(safe.toLowerCase());
+    writeCaptureFileSync(join(videosDir, safe), body);
     return `assets/videos/${safe}`;
   } catch {
     return null;
@@ -484,9 +480,9 @@ export async function captureVideoManifest(
   if (merged.length === 0) return;
 
   const videoManifestDir = join(outputDir, "assets", "videos");
-  mkdirSync(videoManifestDir, { recursive: true });
+  ensureCaptureDirSync(outputDir, videoManifestDir);
   const previewDir = join(videoManifestDir, "previews");
-  mkdirSync(previewDir, { recursive: true });
+  ensureCaptureDirSync(outputDir, previewDir);
 
   const videoManifest: Array<{
     index: number;
@@ -504,6 +500,7 @@ export async function captureVideoManifest(
   }> = [];
 
   const dlStart = Date.now();
+  const savedNames = new Set<string>();
   for (let vi = 0; vi < merged.length && vi < 20; vi++) {
     const iterationRemainingMs = liveRemainingMs(
       opts ?? {},
@@ -534,8 +531,8 @@ export async function captureVideoManifest(
         if (rect && rect.width >= 10) {
           await new Promise((r) => setTimeout(r, 200)); // let decoder settle
           if (liveRemainingMs(opts ?? {}, 1) > 0) {
-            await page.screenshot({
-              path: join(previewDir, previewName),
+            const shot = await page.screenshot({
+              type: "png",
               clip: {
                 x: Math.max(0, rect.x),
                 y: Math.max(0, rect.y),
@@ -543,6 +540,7 @@ export async function captureVideoManifest(
                 height: Math.min(rect.height, 1080),
               },
             });
+            writeCaptureFileSync(join(previewDir, previewName), shot);
             preview = `assets/videos/previews/${previewName}`;
           }
         }
@@ -561,7 +559,13 @@ export async function captureVideoManifest(
     );
     const savedPath =
       downloadTimeoutMs > 0
-        ? await downloadVideoBody(v.src, v.filename, videoManifestDir, downloadTimeoutMs)
+        ? await downloadVideoBody(
+            v.src,
+            v.filename,
+            videoManifestDir,
+            downloadTimeoutMs,
+            savedNames,
+          )
         : null;
 
     // A network-only video with neither a preview nor a downloaded body carries
@@ -585,7 +589,7 @@ export async function captureVideoManifest(
   }
 
   if (videoManifest.length > 0) {
-    writeFileSync(
+    writeCaptureFileSync(
       join(outputDir, "extracted", "video-manifest.json"),
       JSON.stringify(videoManifest, null, 2),
       "utf-8",

@@ -20,6 +20,15 @@ import type { GsapAnimation } from "@hyperframes/core/gsap-parser";
 import type { DomEditSelection } from "../components/editor/domEditingTypes";
 import { usePlayerStore } from "../player/store/playerStore";
 import { tryGsapResizeIntercept } from "./gsapResizeIntercept";
+import { drawPreviewDraft, previewDraftsSent } from "../components/editor/previewDrafts";
+import { applyStudioBoxSize, readStudioBoxSize } from "../components/editor/manualEdits";
+import { measurePreviewGestureStart } from "../components/editor/previewGestureStartRead";
+import { sealedResizeStartBox } from "../components/editor/resizeStartBox";
+import {
+  findPreviewElementForSelection,
+  resolvePreviewSelection,
+} from "../components/editor/previewSelection";
+import { sealedPreviewFrame } from "../player/lib/sealedPreviewFrame.test-helpers";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -75,6 +84,8 @@ interface ResizeCase {
   longhandTween?: boolean;
   /** What already writes this element's position. */
   positionWrite?: "static-set" | "keyframed-tween" | "none";
+  /** Undo paints the box back to its press look while the animations load. */
+  paintedBackWhileLoading?: boolean;
 }
 
 function createResizeElement(testCase: ResizeCase): HTMLElement {
@@ -148,17 +159,18 @@ function positionAnimation(
   } as unknown as GsapAnimation;
 }
 
-/** Every x/y a run wrote, in commit order. */
+/** Every x/y a run wrote AT THE PLAYHEAD (percentage 0 here), in commit order. */
 function persistedPositions(calls: unknown[][]): Array<{ x?: number; y?: number }> {
   const written: Array<{ x?: number; y?: number }> = [];
   for (const call of calls) {
     const mutation = call[1] as {
       properties?: Record<string, number>;
-      keyframes?: Array<{ properties: Record<string, number> }>;
+      keyframes?: Array<{ percentage: number; properties: Record<string, number> }>;
       x?: number;
       y?: number;
     };
-    const sources = [mutation.properties, ...(mutation.keyframes ?? []).map((k) => k.properties)];
+    const atPlayhead = (mutation.keyframes ?? []).filter((k) => k.percentage === 0);
+    const sources = [mutation.properties, ...atPlayhead.map((k) => k.properties)];
     if (mutation.x != null || mutation.y != null) written.push({ x: mutation.x, y: mutation.y });
     for (const source of sources) {
       if (source && (source.x != null || source.y != null))
@@ -240,6 +252,30 @@ async function runCase(testCase: ResizeCase) {
   } as unknown as HTMLIFrameElement;
 
   const dropPoint = el.getBoundingClientRect();
+  // A painted-back edit: undone on screen, shown again only inside a draw (as `drawKeepingUndone` does).
+  const look = () => ({
+    w: el.style.width,
+    h: el.style.height,
+    pos: { ...live.pos },
+    scale: { ...live.scale },
+  });
+  const show = (shown: ReturnType<typeof look>) => {
+    el.style.width = shown.w;
+    el.style.height = shown.h;
+    Object.assign(live, { pos: { ...shown.pos }, scale: { ...shown.scale } });
+  };
+  let shownEdit: ReturnType<typeof look> | null = null;
+  const paintBack = () => {
+    shownEdit = look();
+    show({ w: "", h: "", pos: { ...testCase.base }, scale: { ...testCase.liveScale } });
+  };
+  const draw = <T>(run: () => T): T => {
+    if (!shownEdit) return run();
+    show(shownEdit);
+    const drawn = run();
+    paintBack();
+    return drawn;
+  };
   const position = positionAnimation(testCase.positionWrite ?? "static-set", testCase.base);
   const animations = [scaleTween(!!testCase.longhandTween), ...(position ? [position] : [])];
   const commitMutation = vi.fn();
@@ -251,7 +287,12 @@ async function runCase(testCase: ResizeCase) {
     animations,
     iframe,
     commitMutation,
-    async () => animations,
+    async () => {
+      if (testCase.paintedBackWhileLoading) paintBack();
+      return animations;
+    },
+    undefined,
+    draw,
   );
 
   // Re-render what the file now says: the committed scale, the persisted
@@ -391,4 +432,111 @@ it("holds the drop point across a second drag", async () => {
   expect(second.settled.x).toBeCloseTo(second.dropPoint.x, 0);
   expect(second.settled.y).toBeCloseTo(second.dropPoint.y, 0);
   expect(second.settled.w).toBeCloseTo(second.dropPoint.w, 0);
+});
+
+it("lands on the drop point when undo paints the box back while its animations load", async () => {
+  const { dropPoint, settled } = await runCase({ ...CASES[0]!, paintedBackWhileLoading: true });
+  expect(settled.x).toBeCloseTo(dropPoint.x, 0);
+  expect(settled.y).toBeCloseTo(dropPoint.y, 0);
+  expect(settled.w).toBeCloseTo(dropPoint.w, 0);
+});
+
+/** A sealed scale resize dropped at 900x360, with the frame measuring the drop; resolves once it is committed. */
+async function sealedScaleDrop(beforeCommit: (frameElement: HTMLElement) => void = () => {}) {
+  const box = { w: 630, h: 252 };
+  const base = { x: 489, y: 195 };
+  const drop = { w: 900, h: 360, x: 300, y: 100 };
+  document.body.innerHTML = `<div id="clip"></div>`;
+  const el = document.getElementById("clip")!;
+  Object.defineProperties(el, { offsetWidth: { value: box.w }, offsetHeight: { value: box.h } });
+  const live: Pose = { box: { ...box }, pos: { ...base }, scale: { x: 1, y: 1 } };
+  // The frame's element: the draft's inline size and translate while drawn, GSAP's pose under them.
+  el.getBoundingClientRect = () => {
+    const [tx = 0, ty = 0] = (el.style.getPropertyValue("translate") || "0 0")
+      .split(" ")
+      .map((axis) => Number.parseFloat(axis) || 0);
+    const w = Number.parseFloat(el.style.width) || box.w;
+    const h = Number.parseFloat(el.style.height) || box.h;
+    const pos = { x: live.pos.x + tx, y: live.pos.y + ty };
+    const rect = renderRect({ ...live, pos, box: { w, h } }, 0);
+    return { ...rect, width: rect.w, height: rect.h } as unknown as DOMRect;
+  };
+  Object.assign(window, {
+    gsap: {
+      set: (_target: Element, vars: Record<string, number>) => {
+        if (vars.x != null) live.pos.x = vars.x;
+        if (vars.y != null) live.pos.y = vars.y;
+        if (vars.scaleX != null) live.scale.x = vars.scaleX;
+        if (vars.scaleY != null) live.scale.y = vars.scaleY;
+      },
+      getProperty: () => 0,
+    },
+  });
+  const { iframe } = sealedPreviewFrame();
+  const found = await findPreviewElementForSelection(
+    iframe,
+    { id: "clip", sourceFile: "index.html" },
+    "index.html",
+  );
+  const selection = (await resolvePreviewSelection(iframe, found!, {
+    activeCompositionPath: "index.html",
+    isMasterView: false,
+    skipSourceProbe: true,
+  }))!;
+  await measurePreviewGestureStart(iframe, document.createElement("div"), [selection.handle!]);
+  const startBox = await sealedResizeStartBox(selection.element);
+  drawPreviewDraft(selection.element, {
+    size: { width: drop.w, height: drop.h },
+    translate: { x: drop.x - base.x, y: drop.y - base.y },
+  });
+  await previewDraftsSent(iframe);
+  const dropPoint = el.getBoundingClientRect();
+  applyStudioBoxSize(selection.element, { width: drop.w, height: drop.h });
+  const animations = [scaleTween(false), positionAnimation("static-set", base)!];
+  const commitMutation = vi.fn();
+
+  beforeCommit(el);
+  const outcome = await tryGsapResizeIntercept(
+    selection,
+    { width: drop.w, height: drop.h },
+    animations,
+    iframe,
+    commitMutation,
+    async () => animations,
+    { x: drop.x - base.x, y: drop.y - base.y },
+    undefined,
+    {
+      origX: 0,
+      origY: 0,
+      baseX: base.x,
+      baseY: base.y,
+      at: { time: 0, keyframePct: null },
+      frozen: true,
+    },
+    startBox,
+  );
+
+  return { outcome, commitMutation, box, el, dropPoint, standIn: selection.element };
+}
+
+// fails without the fix: a sealed scale drop kept the dropped size on Studio's stand-in, so the next resize of the
+// layer started from that size on top of the saved scale and jumped, saving the jump.
+it("lands on the drop point in a sealed preview, measured by the frame, and leaves no box size behind", async () => {
+  const { outcome, commitMutation, box, el, dropPoint, standIn } = await sealedScaleDrop();
+  expect(outcome).toMatchObject({ status: "persisted", ownsDragOffset: true });
+  const written = persistedPositions(commitMutation.mock.calls).at(-1);
+  const scale = persistedScale(commitMutation.mock.calls)!;
+  const settled = renderRect({ box, pos: { x: written!.x!, y: written!.y! }, scale }, 0);
+  for (const shown of [settled, el.getBoundingClientRect()]) {
+    expect(shown.x).toBeCloseTo(dropPoint.x, 0);
+    expect(shown.y).toBeCloseTo(dropPoint.y, 0);
+  }
+  expect(readStudioBoxSize(standIn)).toEqual({ width: 0, height: 0 });
+});
+
+// fails without the fix: when the frame could not measure the drop (its element gone, as mid-reload), the early return
+// cleared the box size only on a scriptable preview's element, so the sealed stand-in kept the dropped size.
+it("leaves no box size on the sealed stand-in when the frame cannot measure the drop", async () => {
+  const { standIn } = await sealedScaleDrop((frameElement) => frameElement.remove());
+  expect(readStudioBoxSize(standIn)).toEqual({ width: 0, height: 0 });
 });

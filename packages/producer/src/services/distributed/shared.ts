@@ -9,9 +9,12 @@ import { dirname, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { type Fps } from "@hyperframes/core";
+import { type Fps, type RateSpec } from "@hyperframes/core";
 import {
+  type DeferredFrameRange,
+  getFfmpegBinary,
   MIXED_AUDIO_FILENAME,
+  retrySpawnWhileLocked,
   type VideoElement,
   type VideoFrameFormat,
   type VideoMetadata,
@@ -96,7 +99,27 @@ export interface PlanVideosJson {
     fps: number;
     totalFrames: number;
     metadata: VideoMetadata;
+    /** Present when chunks extract their own frames from `sourcePath` (relative to the planDir). */
+    deferredRange?: PlanDeferredFrameRange;
   }>;
+}
+
+export interface PlanDeferredFrameRange extends DeferredFrameRange {
+  sourcePath: string;
+}
+
+/**
+ * The plan's video metadata as written. A tone-mapped range names its format `sdr-jpg` or `sdr-png`: a chunk worker from
+ * before those ranges refuses the name, where it would otherwise render the clip in the wrong colours.
+ */
+export function serializePlanVideosJson(json: PlanVideosJson): string {
+  const extracted = json.extracted.map((entry) => {
+    const range = entry.deferredRange;
+    return range?.toneMapFrom
+      ? { ...entry, deferredRange: { ...range, format: `sdr-${range.format}` } }
+      : entry;
+  });
+  return JSON.stringify({ ...json, extracted }, null, 2);
 }
 
 export const INVALID_VIDEO_METADATA = "INVALID_VIDEO_METADATA" as const;
@@ -172,6 +195,60 @@ function readNonNegativeInteger(value: unknown, field: string): number {
   return value;
 }
 
+function readDeferredFrameRange(value: unknown, field: string): PlanDeferredFrameRange {
+  const range = readRecord(value, field);
+  const sourcePath = readNonEmptyString(range.sourcePath, `${field}.sourcePath`);
+  if (sourcePath.startsWith("/") || sourcePath.split(/[\\/]/).some((part) => part === "..")) {
+    metadataError(`${field}.sourcePath`, "must stay inside the plan directory");
+  }
+  const durationSeconds = readFiniteNumber(range.durationSeconds, `${field}.durationSeconds`);
+  if (durationSeconds <= 0) metadataError(`${field}.durationSeconds`, "must be positive");
+  const { toneMapFrom } = range;
+  const format =
+    toneMapFrom === undefined ? range.format : String(range.format).replace(/^sdr-/, "");
+  if (format !== "jpg" && format !== "png") {
+    metadataError(`${field}.format`, 'must be "jpg" or "png"');
+  }
+  return {
+    sourcePath,
+    startTime: readFiniteNumber(range.startTime, `${field}.startTime`),
+    durationSeconds,
+    format,
+    ...(toneMapFrom !== undefined && {
+      toneMapFrom: readToneMapFrom(toneMapFrom, `${field}.toneMapFrom`),
+    }),
+  };
+}
+
+function readToneMapFrom(value: unknown, field: string): DeferredFrameRange["toneMapFrom"] {
+  const { keyframeTransfers, ...tags } = readRecord(value, field);
+  const colour = Object.fromEntries(
+    (["colorSpace", "colorPrimaries", "colorTransfer"] as const).flatMap((key) =>
+      tags[key] === undefined ? [] : [[key, readString(tags[key], `${field}.${key}`)]],
+    ),
+  );
+  if (keyframeTransfers === undefined) return colour;
+  if (!Array.isArray(keyframeTransfers))
+    metadataError(`${field}.keyframeTransfers`, "must be an array");
+  return {
+    ...colour,
+    keyframeTransfers: keyframeTransfers.map((transfer) =>
+      readString(transfer, `${field}.keyframeTransfers`),
+    ),
+  };
+}
+
+function readRateSpec(value: unknown, field: string): RateSpec | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "number") return readFiniteNumber(value, field);
+  const lane = readRecord(value, field);
+  if (!Array.isArray(lane.points)) {
+    metadataError(`${field}.points`, "must be an array");
+  }
+  // The planner serialized this lane from the clip's parsed `data-automation` rate lane.
+  return lane as unknown as Exclude<RateSpec, number>;
+}
+
 function readVideoMetadata(
   value: unknown,
   field: string,
@@ -199,6 +276,14 @@ function readVideoMetadata(
       record.videoStreamStartSeconds === undefined
         ? 0
         : readFiniteNumber(record.videoStreamStartSeconds, `${field}.videoStreamStartSeconds`),
+    videoStreamLeadSeconds:
+      record.videoStreamLeadSeconds === undefined
+        ? 0
+        : readFiniteNumber(record.videoStreamLeadSeconds, `${field}.videoStreamLeadSeconds`),
+    mediaTimeOffsetSeconds:
+      record.mediaTimeOffsetSeconds === undefined
+        ? 0
+        : readFiniteNumber(record.mediaTimeOffsetSeconds, `${field}.mediaTimeOffsetSeconds`),
     width: readPositiveInteger(record.width, `${field}.width`),
     height: readPositiveInteger(record.height, `${field}.height`),
     fps: readFiniteNumber(record.fps, `${field}.fps`),
@@ -206,6 +291,12 @@ function readVideoMetadata(
     hasAudio: readBoolean(record.hasAudio, `${field}.hasAudio`),
     isVFR: readBoolean(record.isVFR, `${field}.isVFR`),
     hasAlpha: readBoolean(record.hasAlpha, `${field}.hasAlpha`),
+    // Optional: plans from producers without the decode probe keep today's png for vp8/vp9.
+    ...(record.alphaPlaneDecoded === undefined
+      ? {}
+      : {
+          alphaPlaneDecoded: readBoolean(record.alphaPlaneDecoded, `${field}.alphaPlaneDecoded`),
+        }),
     colorSpace,
   };
 }
@@ -232,6 +323,7 @@ export function parsePlanVideosJson(value: unknown): PlanVideosJson {
       start: readFiniteNumber(video.start, `${field}.start`),
       end: readFiniteNumber(video.end, `${field}.end`),
       mediaStart: readFiniteNumber(video.mediaStart, `${field}.mediaStart`),
+      playbackRate: readRateSpec(video.playbackRate, `${field}.playbackRate`),
       loop: readBoolean(video.loop, `${field}.loop`),
       hasAudio: readBoolean(video.hasAudio, `${field}.hasAudio`),
     };
@@ -247,6 +339,9 @@ export function parsePlanVideosJson(value: unknown): PlanVideosJson {
       fps: readFiniteNumber(entry.fps, `${field}.fps`),
       totalFrames: readNonNegativeInteger(entry.totalFrames, `${field}.totalFrames`),
       metadata: readVideoMetadata(entry.metadata, `${field}.metadata`),
+      ...(entry.deferredRange === undefined
+        ? {}
+        : { deferredRange: readDeferredFrameRange(entry.deferredRange, `${field}.deferredRange`) }),
     };
   });
 
@@ -323,7 +418,7 @@ const execFile = promisify(execFileCallback);
  * same process (Cloud Run Jobs, Temporal activity workers) would otherwise
  * spawn ffmpeg once per chunk just to read the version — ~20-50ms each.
  */
-let cachedFfmpegVersion: string | null = null;
+const cachedFfmpegVersions = new Map<string, string>();
 
 /**
  * Read `ffmpeg -version` first line. The string is opaque — `planHash`
@@ -332,23 +427,38 @@ let cachedFfmpegVersion: string | null = null;
  * disagree with the plan's baked-in encoder args.
  */
 export async function readFfmpegVersion(): Promise<string> {
-  if (cachedFfmpegVersion !== null) return cachedFfmpegVersion;
-  const { stdout } = await execFile("ffmpeg", ["-version"], {
-    maxBuffer: 1024 * 1024,
-    // See runFfmpeg.ts: keeps a console window off the user's desktop on Windows.
-    windowsHide: true,
-  });
+  const binary = getFfmpegBinary();
+  const cached = cachedFfmpegVersions.get(binary);
+  if (cached !== undefined) return cached;
+  let stdout: string;
+  try {
+    ({ stdout } = await retrySpawnWhileLocked(binary, () =>
+      execFile(binary, ["-version"], {
+        maxBuffer: 1024 * 1024,
+        // See runFfmpeg.ts: keeps a console window off the user's desktop on Windows.
+        windowsHide: true,
+      }),
+    ));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    throw Object.assign(
+      new Error(`ffmpeg not found at "${binary}": install FFmpeg or set HYPERFRAMES_FFMPEG_PATH.`, {
+        cause: error,
+      }),
+      { code: "ENOENT" },
+    );
+  }
   const firstLine = stdout.split(/\r?\n/)[0]?.trim() ?? "";
   if (!firstLine) {
     throw new Error("ffmpeg -version returned empty output");
   }
-  cachedFfmpegVersion = firstLine;
+  cachedFfmpegVersions.set(binary, firstLine);
   return firstLine;
 }
 
 /** Test-only: clear the cached ffmpeg version so a fresh probe runs. */
 function _resetFfmpegVersionCacheForTests(): void {
-  cachedFfmpegVersion = null;
+  cachedFfmpegVersions.clear();
 }
 
 /**
@@ -373,6 +483,11 @@ export interface SyntheticRenderJobInput {
   producerConfig?: RenderConfig["producerConfig"];
   /** Render-time overrides consumed by the plan browser probe. */
   variables?: RenderConfig["variables"];
+  strictVariables?: RenderConfig["strictVariables"];
+  expectedOutputDimensions?: RenderConfig["expectedOutputDimensions"];
+  pageMotionBlur?: RenderConfig["pageMotionBlur"];
+  allowOutsideProjectAssets?: boolean;
+  includeOutsideScripts?: boolean;
 }
 
 /**
@@ -400,6 +515,11 @@ export function buildSyntheticRenderJob(input: SyntheticRenderJobInput): RenderJ
     strictness: input.strictness,
     producerConfig: input.producerConfig,
     variables: input.variables,
+    strictVariables: input.strictVariables,
+    expectedOutputDimensions: input.expectedOutputDimensions,
+    pageMotionBlur: input.pageMotionBlur,
+    allowOutsideProjectAssets: input.allowOutsideProjectAssets,
+    includeOutsideScripts: input.includeOutsideScripts,
   };
   return createRenderJob(renderConfig);
 }

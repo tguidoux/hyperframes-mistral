@@ -1,21 +1,32 @@
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { platform } from "node:os";
-import { findBrowser, type BrowserResult } from "./manager.js";
+import { buildChromeLaunchEnv } from "@hyperframes/core/chrome-env";
+import { findFfBinary } from "@hyperframes/parsers/ff-binaries";
+import {
+  ensureBrowser,
+  findRenderBrowser,
+  isLinuxArm,
+  managedChromeVersion,
+  type BrowserResult,
+} from "./manager.js";
+import { describeBrowserInstall, type BrowserInstallFacts } from "./installFacts.js";
 import {
   FFMPEG_PATH_ENV,
   FFPROBE_PATH_ENV,
-  findFFmpeg,
-  findFFprobe,
+  FIRST_LAUNCH_TIMEOUT_MS,
   getFFmpegInstallHint,
 } from "./ffmpeg.js";
 import {
   chromeDepsInstallCommand,
   detectLinuxDistro,
   distroLabel,
-  probeChromeSharedLibs,
+  fontInstallCommand,
+  parseLddMissingLibs,
 } from "./linuxDeps.js";
 import { getFreeDiskMb } from "../telemetry/system.js";
+import { runCancellableProcess } from "../utils/cancellableProcess.js";
+import { normalizeErrorMessage } from "../utils/errorMessage.js";
+import { windowsFileVersionMajor } from "../utils/windowsFileVersion.js";
 
 export type EnvironmentCheckLevel = "ok" | "warn" | "error";
 
@@ -25,15 +36,22 @@ export interface EnvironmentCheckOutcome {
   detail: string;
   level: EnvironmentCheckLevel;
   title?: string;
+  code?: string;
   hint?: string;
   path?: string;
+  /** Major version parsed from the tool's own `-version`/`--version` output, when available. */
+  versionMajor?: number;
 }
 
 export interface EnvironmentCheckResult {
   outcomes: EnvironmentCheckOutcome[];
+  renderToolsReady: boolean;
   ffmpegPath?: string;
   ffprobePath?: string;
   browser?: BrowserResult;
+  browserInstall?: BrowserInstallFacts;
+  ffmpegVersionMajor?: number;
+  browserVersionMajor?: number;
 }
 
 export interface EnvironmentCheckOptions {
@@ -43,11 +61,18 @@ export interface EnvironmentCheckOptions {
   includeBrowser?: boolean;
   includeDisk?: boolean;
   includeWindowsUnc?: boolean;
+  signal?: AbortSignal;
 }
 
 export function parseToolVersion(raw: string): string {
-  const m = raw.match(/(ffmpeg|ffprobe)\s+version\s+([\d][\d.\-\w]*)/i);
+  const m = raw.match(/(ffmpeg|ffprobe)\s+version\s+(n?\d[\d.\-\w]*)/i);
   return m ? `${m[1]} ${m[2]}` : raw.trim();
+}
+
+/** First `X.Y`-shaped number in a version banner, allowing the "n" of release-branch ffmpeg builds (n8.0.1). */
+export function extractMajorVersion(raw: string): number | undefined {
+  const m = raw.match(/\bn?(\d+)\.\d+/);
+  return m?.[1] ? Number(m[1]) : undefined;
 }
 
 function configuredMissingDetail(envName: string): string | undefined {
@@ -56,22 +81,46 @@ function configuredMissingDetail(envName: string): string | undefined {
   return `Configured path does not exist: ${envName}="${configured}"`;
 }
 
-type ToolVersionResult = { ok: true; detail: string } | { ok: false; detail: string };
+type ToolVersionResult =
+  | { ok: true; detail: string; majorVersion?: number }
+  | { ok: false; detail: string };
 
-function readToolVersion(binaryPath: string): ToolVersionResult {
+// fallow-ignore-next-line complexity
+async function readToolVersion(
+  binaryPath: string,
+  signal?: AbortSignal,
+): Promise<ToolVersionResult> {
   try {
-    const raw =
-      execFileSync(binaryPath, ["-version"], {
-        encoding: "utf-8",
-        timeout: 5000,
-        windowsHide: true,
-      }).split("\n")[0] ?? "";
+    const output = (
+      await runCancellableProcess(binaryPath, ["-version"], {
+        signal,
+        timeoutMs: FIRST_LAUNCH_TIMEOUT_MS,
+      })
+    ).stdout;
+    const raw = output.split("\n")[0] ?? "";
     const version = parseToolVersion(raw);
-    return { ok: true, detail: version ? `${version} at ${binaryPath}` : binaryPath };
+    return {
+      ok: true,
+      detail: version ? `${version} at ${binaryPath}` : binaryPath,
+      majorVersion: extractMajorVersion(raw),
+    };
   } catch (error) {
-    const status =
-      typeof error === "object" && error !== null && "status" in error ? error.status : undefined;
-    const exitDetail = typeof status === "number" ? ` (exit code ${status})` : "";
+    if (signal?.aborted) signal.throwIfAborted();
+    const field = (name: string) =>
+      typeof error === "object" && error !== null && name in error
+        ? (error as Record<string, unknown>)[name]
+        : undefined;
+    const status = field("status");
+    const code = field("code");
+    const killedBy = field("signal");
+    const exitDetail =
+      typeof status === "number"
+        ? ` (exit code ${status})`
+        : typeof code === "string"
+          ? ` (${code})`
+          : typeof killedBy === "string"
+            ? ` (signal ${killedBy})`
+            : "";
     return {
       ok: false,
       detail: `Failed to run "${binaryPath}" -version${exitDetail}.`,
@@ -79,7 +128,7 @@ function readToolVersion(binaryPath: string): ToolVersionResult {
   }
 }
 
-function checkFFmpeg(): EnvironmentCheckOutcome {
+async function checkFFmpeg(signal?: AbortSignal): Promise<EnvironmentCheckOutcome> {
   const missingConfigured = configuredMissingDetail(FFMPEG_PATH_ENV);
   if (missingConfigured) {
     return {
@@ -87,14 +136,15 @@ function checkFFmpeg(): EnvironmentCheckOutcome {
       ok: false,
       level: "error",
       title: "FFmpeg not found",
+      code: "ffmpeg_not_found",
       detail: missingConfigured,
       hint: getFFmpegInstallHint(),
     };
   }
 
-  const path = findFFmpeg();
+  const path = findFfBinary("ffmpeg", { configuredMustExist: true });
   if (path) {
-    const version = readToolVersion(path);
+    const version = await readToolVersion(path, signal);
     if (!version.ok) {
       return {
         name: "FFmpeg",
@@ -102,11 +152,21 @@ function checkFFmpeg(): EnvironmentCheckOutcome {
         level: "error",
         title: "FFmpeg cannot start",
         detail: version.detail,
-        hint: "Install a working 64-bit FFmpeg build with all required runtime DLLs.",
+        hint:
+          process.platform === "win32"
+            ? "Install a working 64-bit FFmpeg build with all required runtime DLLs."
+            : getFFmpegInstallHint(),
         path,
       };
     }
-    return { name: "FFmpeg", ok: true, level: "ok", detail: version.detail, path };
+    return {
+      name: "FFmpeg",
+      ok: true,
+      level: "ok",
+      detail: version.detail,
+      path,
+      versionMajor: version.majorVersion,
+    };
   }
 
   return {
@@ -114,6 +174,7 @@ function checkFFmpeg(): EnvironmentCheckOutcome {
     ok: false,
     level: "error",
     title: "FFmpeg not found",
+    code: "ffmpeg_not_found",
     // Second sentence dropped: "the render cannot proceed" is already said by
     // the error this accompanies, and in Studio by the disabled Export button.
     detail: "FFmpeg is required to encode video.",
@@ -121,7 +182,9 @@ function checkFFmpeg(): EnvironmentCheckOutcome {
   };
 }
 
-function checkFFprobe(): EnvironmentCheckOutcome {
+async function checkFFprobe(
+  signal?: AbortSignal,
+): Promise<EnvironmentCheckOutcome & { versionOk?: boolean }> {
   const missingConfigured = configuredMissingDetail(FFPROBE_PATH_ENV);
   if (missingConfigured) {
     return {
@@ -129,15 +192,23 @@ function checkFFprobe(): EnvironmentCheckOutcome {
       ok: false,
       level: "error",
       title: "FFprobe not found",
+      code: "ffprobe_not_found",
       detail: missingConfigured,
       hint: getFFmpegInstallHint(),
     };
   }
 
-  const path = findFFprobe();
+  const path = findFfBinary("ffprobe", { configuredMustExist: true });
   if (path) {
-    const version = readToolVersion(path);
-    return { name: "FFprobe", ok: true, level: "ok", detail: version.detail, path };
+    const version = await readToolVersion(path, signal);
+    return {
+      name: "FFprobe",
+      ok: true,
+      level: "ok",
+      detail: version.detail,
+      path,
+      versionOk: version.ok,
+    };
   }
 
   return {
@@ -145,6 +216,7 @@ function checkFFprobe(): EnvironmentCheckOutcome {
     ok: false,
     level: "error",
     title: "FFprobe not found",
+    code: "ffprobe_not_found",
     detail:
       "FFprobe is required to probe media assets. It ships with FFmpeg but was not found on PATH.",
     hint: getFFmpegInstallHint(),
@@ -160,12 +232,37 @@ function checkFFprobe(): EnvironmentCheckOutcome {
  * `Failed to launch the browser process` mid-render. No-op off Linux and when
  * `ldd` can't run (probe inconclusive).
  */
-function chromeSharedLibOutcome(
+// fallow-ignore-next-line complexity
+async function chromeSharedLibOutcome(
   executablePath: string,
   found: EnvironmentCheckOutcome,
-): EnvironmentCheckOutcome {
+  signal?: AbortSignal,
+): Promise<EnvironmentCheckOutcome> {
   if (process.platform !== "linux") return found;
-  const probe = probeChromeSharedLibs(executablePath);
+  let probe;
+  if (!existsSync(executablePath)) {
+    probe = { ok: true, missing: [], probeUnavailable: true };
+  } else {
+    try {
+      const result = await runCancellableProcess("ldd", [executablePath], {
+        signal,
+        timeoutMs: 5000,
+      });
+      probe = parseLddMissingLibs(result.stdout);
+    } catch (error) {
+      if (signal?.aborted) signal.throwIfAborted();
+      const stdout =
+        typeof error === "object" && error !== null && "stdout" in error
+          ? String(error.stdout ?? "")
+          : "";
+      const killed =
+        typeof error === "object" && error !== null && "killed" in error && error.killed === true;
+      probe =
+        stdout && !killed
+          ? parseLddMissingLibs(stdout)
+          : { ok: true, missing: [], probeUnavailable: true };
+    }
+  }
   if (probe.probeUnavailable || probe.ok) return found;
 
   const distro = detectLinuxDistro();
@@ -180,56 +277,188 @@ function chromeSharedLibOutcome(
   };
 }
 
-async function checkChrome(browserPath?: string): Promise<EnvironmentCheckOutcome> {
-  if (browserPath) {
-    if (existsSync(browserPath)) {
-      return chromeSharedLibOutcome(browserPath, {
+/** Chromium draws no text at all, web fonts included, when fontconfig lists zero fonts. */
+async function checkFonts(signal?: AbortSignal): Promise<EnvironmentCheckOutcome | undefined> {
+  if (process.platform !== "linux") return undefined;
+  let stdout: string;
+  try {
+    ({ stdout } = await runCancellableProcess("fc-list", [":", "file"], {
+      signal,
+      timeoutMs: 5000,
+      maxBufferBytes: 16 * 1024 * 1024,
+    }));
+  } catch (error) {
+    if (signal?.aborted) signal.throwIfAborted();
+    const timedOut = (error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+    return {
+      name: "Fonts",
+      ok: true,
+      level: "warn",
+      detail: timedOut
+        ? "Counting the fonts Chrome can use with fc-list timed out."
+        : "Could not run fc-list to count the fonts Chrome can use.",
+      hint: "If rendered text comes out blank, install a font package.",
+    };
+  }
+  const count = stdout.split("\n").filter((line) => line.trim()).length;
+  if (count > 0) return { name: "Fonts", ok: true, level: "ok", detail: `${count} fonts` };
+  return {
+    name: "Fonts",
+    ok: false,
+    level: "error",
+    title: "No fonts installed",
+    code: "fonts_missing",
+    detail: "fontconfig lists no fonts, so Chrome would render every frame without text.",
+    hint: fontInstallCommand(detectLinuxDistro().family),
+  };
+}
+
+function chromeLaunchFailureDetails(error: unknown): string {
+  if (typeof error !== "object" || error === null) return "";
+  const status = "status" in error ? error.status : undefined;
+  const signal = "signal" in error ? error.signal : undefined;
+  const code = "code" in error ? error.code : undefined;
+  return [
+    typeof status === "number" ? `exit code ${status}` : "",
+    typeof signal === "string" ? `signal ${signal}` : "",
+    typeof code === "string" ? code : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
+async function chromeLaunchOutcome(
+  executablePath: string,
+  found: EnvironmentCheckOutcome,
+  signal?: AbortSignal,
+): Promise<EnvironmentCheckOutcome> {
+  const libraries = await chromeSharedLibOutcome(executablePath, found, signal);
+  if (!libraries.ok) return libraries;
+  if (process.platform === "win32") {
+    return { ...found, versionMajor: await windowsFileVersionMajor(executablePath) };
+  }
+  try {
+    const { stdout } = await runCancellableProcess(executablePath, ["--version"], {
+      env: buildChromeLaunchEnv(),
+      signal,
+      timeoutMs: FIRST_LAUNCH_TIMEOUT_MS,
+      maxBufferBytes: 64 * 1024,
+    });
+    return { ...found, versionMajor: extractMajorVersion(stdout) };
+  } catch (error) {
+    if (signal?.aborted) signal.throwIfAborted();
+    const details = chromeLaunchFailureDetails(error);
+    return {
+      name: "Chrome",
+      ok: false,
+      level: "error",
+      title: "Chrome cannot start",
+      detail: `Failed to run "${executablePath}" --version${details ? ` (${details})` : ""}.`,
+      hint:
+        "Select a working Chrome/Chromium binary for this OS and architecture with " +
+        "HYPERFRAMES_BROWSER_PATH, or reinstall with: npx hyperframes browser ensure --force",
+      path: executablePath,
+    };
+  }
+}
+
+async function checkExplicitChrome(
+  browserPath: string,
+  signal?: AbortSignal,
+): Promise<EnvironmentCheckOutcome> {
+  if (existsSync(browserPath)) {
+    return chromeLaunchOutcome(
+      browserPath,
+      {
         name: "Chrome",
         ok: true,
         level: "ok",
         detail: `explicit: ${browserPath}`,
         path: browserPath,
-      });
-    }
-    return {
-      name: "Chrome",
-      ok: false,
-      level: "error",
-      title: "Chrome not found",
-      detail: `Chrome binary not found at "${browserPath}".`,
-      hint: "Run: npx hyperframes browser ensure",
-    };
+      },
+      signal,
+    );
   }
-
-  // A corrupt/partial browser cache (stub files where a version dir is
-  // expected, missing executable, malformed metadata) makes findBrowser throw.
-  // That is the exact condition this check exists to report, so treat any
-  // failure as "Chrome not found" rather than letting it crash the caller
-  // (notably `doctor`, which is documented to exit 0 even when checks fail).
-  let info: Awaited<ReturnType<typeof findBrowser>>;
-  try {
-    info = await findBrowser();
-  } catch {
-    info = undefined;
-  }
-  if (info) {
-    return chromeSharedLibOutcome(info.executablePath, {
-      name: "Chrome",
-      ok: true,
-      level: "ok",
-      detail: `${info.source}: ${info.executablePath}`,
-      path: info.executablePath,
-    });
-  }
-
   return {
     name: "Chrome",
     ok: false,
     level: "error",
     title: "Chrome not found",
-    detail: "Chrome Headless Shell is required for local rendering.",
+    code: "chrome_not_found",
+    detail: `Chrome binary not found at "${browserPath}".`,
     hint: "Run: npx hyperframes browser ensure",
   };
+}
+
+async function lookupRenderBrowser(
+  signal?: AbortSignal,
+): Promise<{ info?: BrowserResult; failure?: string }> {
+  // A refusal (a missing configured path, a cache folder another account can
+  // write, a failed download) is what this check reports, so it never throws
+  // to the caller (notably `doctor`, documented to exit 0 when checks fail).
+  try {
+    const info = signal
+      ? await ensureBrowser({ preferManagedChrome: true, signal })
+      : await findRenderBrowser();
+    return { info };
+  } catch (error) {
+    if (signal?.aborted) signal.throwIfAborted();
+    return { failure: normalizeErrorMessage(error) };
+  }
+}
+
+async function checkChrome(
+  browserPath?: string,
+  signal?: AbortSignal,
+): Promise<EnvironmentCheckOutcome> {
+  if (browserPath) return checkExplicitChrome(browserPath, signal);
+  const { info, failure } = await lookupRenderBrowser(signal);
+  if (info) {
+    return chromeLaunchOutcome(
+      info.executablePath,
+      {
+        name: "Chrome",
+        ok: true,
+        level: "ok",
+        detail: `${info.source}: ${info.executablePath}`,
+        path: info.executablePath,
+      },
+      signal,
+    );
+  }
+  if (failure === undefined) return renderDownloadsChrome();
+  return {
+    name: "Chrome",
+    ok: false,
+    level: "error",
+    title: "Chrome not found",
+    code: "chrome_not_found",
+    detail: failure,
+    ...(signal ? { hint: "Run: npx hyperframes browser ensure" } : {}),
+  };
+}
+
+const renderDownloadsChrome = (): EnvironmentCheckOutcome => ({
+  name: "Chrome",
+  ok: true,
+  level: "warn",
+  detail: isLinuxArm()
+    ? "Not installed yet: render installs system Chromium with apt-get first."
+    : `Not downloaded yet: render downloads chrome-headless-shell ${managedChromeVersion()} first.`,
+  hint: "Run: npx hyperframes browser ensure",
+});
+
+/** Resolves the render browser the way `hyperframes render` does; a refusal carries the check's own message. */
+export async function resolveRenderBrowser(signal?: AbortSignal): Promise<BrowserResult> {
+  const { outcomes, browser } = await runEnvironmentChecks({ includeBrowser: true, signal });
+  const fonts = outcomes.find((outcome) => outcome.name === "Fonts" && !outcome.ok);
+  if (browser && !fonts) return browser;
+  const refusal = fonts ?? outcomes.find((outcome) => outcome.name === "Chrome");
+  const headline = [refusal?.title, refusal?.detail].filter(Boolean).join(": ");
+  throw new Error(
+    [headline, refusal?.hint].filter(Boolean).join(" ") ||
+      "Chrome Headless Shell could not be resolved for rendering.",
+  );
 }
 
 export function checkDisk(
@@ -272,15 +501,16 @@ export async function runEnvironmentChecks(
 ): Promise<EnvironmentCheckResult> {
   const outcomes: EnvironmentCheckOutcome[] = [];
 
-  const ffmpeg = checkFFmpeg();
+  const ffmpeg = await checkFFmpeg(options.signal);
   outcomes.push(ffmpeg);
 
-  const ffprobe = checkFFprobe();
+  const ffprobe = await checkFFprobe(options.signal);
   outcomes.push(ffprobe);
 
   let browser: BrowserResult | undefined;
+  let browserVersionMajor: number | undefined;
   if (options.includeBrowser) {
-    const chrome = await checkChrome(options.browserPath);
+    const chrome = await checkChrome(options.browserPath, options.signal);
     outcomes.push(chrome);
     if (chrome.ok && chrome.path) {
       browser = {
@@ -288,6 +518,9 @@ export async function runEnvironmentChecks(
         source: options.browserPath ? "env" : "cache",
       };
     }
+    browserVersionMajor = chrome.versionMajor;
+    const fonts = chrome.ok ? await checkFonts(options.signal) : undefined;
+    if (fonts) outcomes.push(fonts);
   }
 
   if (options.includeDisk) {
@@ -302,8 +535,11 @@ export async function runEnvironmentChecks(
 
   return {
     outcomes,
+    renderToolsReady: Boolean(ffmpeg.ok && ffprobe.versionOk && browser),
     ...(ffmpeg.ok && ffmpeg.path ? { ffmpegPath: ffmpeg.path } : {}),
     ...(ffprobe.path ? { ffprobePath: ffprobe.path } : {}),
-    ...(browser ? { browser } : {}),
+    ...(browser ? { browser, browserInstall: describeBrowserInstall(browser.executablePath) } : {}),
+    ...(ffmpeg.versionMajor != null ? { ffmpegVersionMajor: ffmpeg.versionMajor } : {}),
+    ...(browserVersionMajor != null ? { browserVersionMajor } : {}),
   };
 }

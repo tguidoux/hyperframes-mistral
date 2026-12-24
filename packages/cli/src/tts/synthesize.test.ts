@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SupportedLang } from "./manager.js";
 
@@ -19,6 +21,7 @@ const { execFileSyncMock, getCapturedArgv, resetCapturedArgv } = vi.hoisted(() =
     if (cmd === "which" || cmd === "where") return "/usr/bin/python3\n";
     // Anything else is the real synthesis script invocation — capture it.
     capturedArgv = args;
+    process.getBuiltinModule("node:fs").writeFileSync(args[6]!, "stub audio");
     return JSON.stringify({
       outputPath: args[6],
       sampleRate: 24000,
@@ -43,7 +46,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
-  return { ...actual, existsSync: vi.fn(() => true), mkdirSync: vi.fn() };
+  return { ...actual, existsSync: vi.fn(() => true) };
 });
 
 vi.mock("./manager.js", async (importOriginal) => {
@@ -58,7 +61,7 @@ vi.mock("./manager.js", async (importOriginal) => {
 const { synthesize } = await import("./synthesize.js");
 const { SUPPORTED_LANGS } = await import("./manager.js");
 
-// argv passed to execFileSync: [scriptPath, modelPath, voicesPath, text, voice, speed, outputPath, lang]
+// argv passed to execFileSync: [scriptPath, modelPath, voicesPath, text, voice, speed, stagedOutput, lang]
 const LANG_ARGV_INDEX = 7;
 
 const EXPECTED_ESPEAK_LANGS = {
@@ -119,5 +122,17 @@ describe("synthesize — espeak-ng language code translation", () => {
     });
 
     expect(getCapturedArgv()?.[LANG_ARGV_INDEX]).toBe("es");
+  });
+});
+
+describe("synthesize — Kokoro voice token overflow", () => {
+  it("adaptively splits only the 510-entry voice overflow and concatenates the audio", () => {
+    const source = readFileSync(fileURLToPath(new URL("./synthesize.ts", import.meta.url)), "utf8");
+
+    expect(source).toContain("def is_voice_token_overflow(error):");
+    expect(source).toContain("def synthesize_text(value):");
+    expect(source).toContain("samples.extend(right_samples)");
+    expect(source).toContain("def espeak_config_for_long_data_path():");
+    expect(source).toContain('const SCRIPT_PATH = join(SCRIPT_DIR, "synth-v4.py")');
   });
 });

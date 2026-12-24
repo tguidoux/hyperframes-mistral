@@ -2,6 +2,7 @@ import { DEFAULT_MAX_CUBE_LUT_SIZE } from "./colorLuts";
 import type { HfColorCurvePoint, HfHueCurvePoint } from "./colorGradingCurves";
 import {
   COLOR_GRADING_ADJUST_KEYS,
+  COLOR_GRADING_EXAMPLE,
   COLOR_GRADING_ADVANCED_LIMITS,
   COLOR_GRADING_COLOR_SPACE,
   COLOR_GRADING_CONTRACT_VERSION,
@@ -12,6 +13,7 @@ import {
   COLOR_GRADING_LUT_KEYS,
   COLOR_GRADING_MAX_CURVE_POINTS,
   COLOR_GRADING_MAX_SECONDARIES,
+  COLOR_GRADING_SOURCE_TAGS,
   COLOR_GRADING_TOP_LEVEL_KEYS,
   COLOR_GRADING_WHEEL_KEYS,
 } from "@hyperframes/parsers/color-grading-contract";
@@ -37,9 +39,21 @@ export const COLOR_GRADING_SOURCE_HIDDEN_ATTR = "data-hf-color-grading-source-hi
  */
 export const COLOR_GRADING_AUTHORED_OPACITY_ATTR = "data-hf-authored-opacity";
 
+export function readStampedAuthoredOpacity(element: {
+  getAttribute(name: string): string | null;
+}): string | null {
+  return element.getAttribute(COLOR_GRADING_AUTHORED_OPACITY_ATTR);
+}
+
+export function applyAuthoredInlineOpacity(style: CSSStyleDeclaration, authored: string): void {
+  if (authored === "") style.removeProperty("opacity");
+  else style.setProperty("opacity", authored);
+}
+
 export const HF_COLOR_GRADING_CANVAS_ID_PREFIX = "__hf_color_grading_";
 
 export const HF_COLOR_GRADING_COLOR_SPACE = COLOR_GRADING_COLOR_SPACE;
+export const HF_COLOR_GRADING_SOURCE_TAGS = COLOR_GRADING_SOURCE_TAGS;
 
 export type HfColorGradingPresetId =
   | "neutral"
@@ -632,6 +646,10 @@ const PRESETS_BY_ID = new Map<string, HfColorGradingPreset>(
 
 const VARIABLE_REF_RE = /^\$(?:\{([A-Za-z0-9_.:-]+)\}|([A-Za-z0-9_.:-]+))$/;
 
+export function isHfColorGradingVariableRef(value: unknown): boolean {
+  return typeof value === "string" && VARIABLE_REF_RE.test(value.trim());
+}
+
 const ADJUST_LIMITS: Record<HfColorGradingAdjustKey, { min: number; max: number }> = {
   exposure: { min: -2, max: 2 },
   contrast: { min: -1, max: 1 },
@@ -737,7 +755,12 @@ const EFFECT_FAMILIES = [
 
 type EffectFamilyId = (typeof EFFECT_FAMILIES)[number]["id"];
 
-const EFFECT_METADATA = {
+const EFFECT_METADATA: Readonly<
+  Record<
+    HfColorGradingActiveEffectKey,
+    { family: EffectFamilyId; label: string; description: string }
+  >
+> = {
   blur: {
     family: "essentials",
     label: "Blur",
@@ -828,10 +851,7 @@ const EFFECT_METADATA = {
     label: "Kuwahara Paint",
     description: "Apply edge-preserving painterly smoothing.",
   },
-} as const satisfies Record<
-  HfColorGradingActiveEffectKey,
-  { family: EffectFamilyId; label: string; description: string }
->;
+};
 
 export const HF_COLOR_GRADING_EFFECT_PRESETS = HF_COLOR_GRADING_PRESETS.filter((preset) =>
   HF_COLOR_GRADING_ACTIVE_EFFECT_KEYS.some((key) => preset.effects[key] > 0.0001),
@@ -967,7 +987,8 @@ export function getHfColorGradingCapabilities() {
         intensity: preset.intensity,
       }),
     ),
-    adjustments: HF_COLOR_GRADING_ADJUST_KEYS.map((key) => ({
+    example: COLOR_GRADING_EXAMPLE,
+    adjust: HF_COLOR_GRADING_ADJUST_KEYS.map((key) => ({
       key,
       identity: ADJUST_ZERO[key],
       ...ADJUST_LIMITS[key],
@@ -1038,7 +1059,7 @@ export function getHfColorGradingCapabilities() {
       },
     },
     effectFamilies: EFFECT_FAMILIES,
-    finishing: HF_COLOR_GRADING_DETAIL_KEYS.map((key) => ({
+    details: HF_COLOR_GRADING_DETAIL_KEYS.map((key) => ({
       key,
       identity: DETAIL_DEFAULTS[key],
       ...DETAIL_LIMITS[key],
@@ -1504,6 +1525,15 @@ export function hasHfColorGradingSecondaryValues(
   );
 }
 
+function authoredHueCurves(curves: NormalizedHfColorGradingHueCurves): HfColorGradingHueCurves {
+  return Object.fromEntries(
+    HF_COLOR_GRADING_HUE_CURVE_KEYS.filter((key) => curves[key].length > 0).map((key) => [
+      key,
+      curves[key],
+    ]),
+  );
+}
+
 export function serializeHfColorGrading(
   grading: NormalizedHfColorGrading | HfColorGrading | null,
 ): string {
@@ -1522,7 +1552,9 @@ export function serializeHfColorGrading(
     ...serializable,
     ...(hasWheelGrade(wheels) ? { wheels } : {}),
     ...(hasHfColorGradingRgbCurveValues(curves) ? { curves } : {}),
-    ...(hasHfColorGradingHueCurveValues(hueCurves) ? { hueCurves } : {}),
+    ...(hasHfColorGradingHueCurveValues(hueCurves)
+      ? { hueCurves: authoredHueCurves(hueCurves) }
+      : {}),
     // Preserve a keyed secondary even before it changes pixels so Studio and
     // CLI can author its qualifier and correction in separate transactions.
     ...(secondaries.length > 0 ? { secondaries } : {}),

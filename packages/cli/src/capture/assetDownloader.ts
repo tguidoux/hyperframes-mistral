@@ -5,14 +5,28 @@
  * resolution) as the single source of truth for images. Favicon links are passed separately.
  */
 
-import { writeFileSync, mkdirSync } from "node:fs";
+import { isBlockedNetworkHost } from "@hyperframes/engine";
+import { publicRequest } from "@hyperframes/engine/public-network";
+import { fetchLocalPageUrl } from "./localPage.js";
+import { ensureCaptureDirSync, writeCaptureFileSync } from "./captureFile.js";
 import { join, extname } from "node:path";
 import { createHash } from "node:crypto";
 import type { DesignTokens, DownloadedAsset } from "./types.js";
 import type { CatalogedAsset } from "./assetCataloger.js";
+import { CAPTURE_USER_AGENT } from "./userAgent.js";
 import { rankIconCandidates, type IconCandidate } from "./faviconRanker.js";
+import { classifyIcon, type IconShape } from "./iconClassifier.js";
+import {
+  readBoundedResponse,
+  createCaptureDownloadBudget,
+  type DownloadByteBudget,
+} from "./readBoundedResponse.js";
+import { captureFontExtension, captureFontFilename } from "./captureFontValidation.js";
+import { captureImageExtension, passiveInlineSvg } from "./captureImageValidation.js";
+import { loadSharp } from "../utils/optionalPackages.js";
 
 interface DownloadBudgetOptions {
+  byteBudget?: DownloadByteBudget;
   remainingMs?: () => number;
 }
 
@@ -29,6 +43,8 @@ interface DownloadBudgetOptions {
 export type AssetDropReason =
   /** Fetched, then judged too small to be a real asset rather than a spacer or tracking pixel. */
   | "size-floor"
+  /** Larger than any one asset may be; skipped whole, never cut. */
+  | "size-ceiling"
   /** The post-navigation clock ran out before this one was reached. */
   | "budget-exhausted"
   /** A per-run or per-family limit was already met. */
@@ -40,7 +56,13 @@ export type AssetDropCounts = Record<AssetDropReason, number>;
 
 /** A tally with every reason at zero — the shape a caller merges into. */
 export function noDrops(): AssetDropCounts {
-  return { "size-floor": 0, "budget-exhausted": 0, "cap-reached": 0, unavailable: 0 };
+  return {
+    "size-floor": 0,
+    "size-ceiling": 0,
+    "budget-exhausted": 0,
+    "cap-reached": 0,
+    unavailable: 0,
+  };
 }
 
 /** Sum two tallies. Used to fold the font pass and the asset pass into one capture-wide count. */
@@ -55,6 +77,33 @@ export function mergeDrops(a: AssetDropCounts, b: AssetDropCounts): AssetDropCou
 /** How many assets were dropped in total, for a caller deciding whether to say anything at all. */
 export function totalDrops(drops: AssetDropCounts): number {
   return Object.values(drops).reduce((sum, n) => sum + n, 0);
+}
+
+/** Reasons that mean the capture stopped short of the page, as opposed to an asset that was never there to get. */
+const TRUNCATING_DROPS: readonly AssetDropReason[] = [
+  "budget-exhausted",
+  "cap-reached",
+  "size-ceiling",
+];
+
+/**
+ * The one warning a capture gives about dropped assets. It calls the capture truncated only
+ * when a limit cut it short; a 404 or a spacer pixel is not truncation.
+ */
+export function assetDropWarning(drops: AssetDropCounts): string {
+  const entries = Object.entries(drops).filter(([, n]) => n > 0);
+  const breakdown = entries.map(([reason, n]) => `${n} ${reason}`).join(", ");
+  const truncated = TRUNCATING_DROPS.some((reason) => drops[reason] > 0);
+  const why = [
+    ...(drops.unavailable > 0 ? ["could not be fetched"] : []),
+    ...(drops["size-floor"] > 0 ? ["were too small to be real assets"] : []),
+  ].join(" or ");
+  return (
+    `${totalDrops(drops)} referenced asset(s) are not in this capture (${breakdown}). ` +
+    (truncated
+      ? "A limit (time budget, asset cap or size ceiling) cut this capture short."
+      : `None were cut by a limit: they ${why}.`)
+  );
 }
 
 // SVGs: hash-of-bytes filename so it can't drift from content; label-derived names mis-assigned brands.
@@ -89,6 +138,212 @@ export function toStandaloneSvg(outerHTML: string): string {
   return outerHTML.replace(original, tag);
 }
 
+/** One icon the page declared, as downloaded and inspected. */
+export interface IconRecord {
+  /** Path inside the capture, e.g. `assets/icon-apple-touch-icon-180x180.png`. */
+  file: string;
+  url: string;
+  rel: string;
+  sizes: string | null;
+  type: string | null;
+  /** Position in the declared-quality ranking; 0 is the best-ranked icon. */
+  rank: number;
+  shape: IconShape;
+  shapeReason: string;
+}
+
+/**
+ * Every icon a page declared, plus which one became `assets/favicon.<ext>` and why.
+ *
+ * The `reason` field is the point of this file. The downloader chooses among candidates, and a
+ * choice whose losers are invisible is indistinguishable from having had no choice at all — the
+ * failure mode that let a silent 403 substitute a worse icon without anything recording it.
+ */
+export interface IconManifest {
+  schema: "hyperframes.capture.icons.v1";
+  headline: {
+    /** The backwards-compatible stem, e.g. `assets/favicon.png`. */
+    file: string;
+    /** The `icons[].file` it was copied from, so a consumer can avoid showing it twice. */
+    source: string;
+    rank: number;
+    shape: IconShape;
+    reason: string;
+  } | null;
+  icons: IconRecord[];
+}
+
+function emptyIconManifest(): IconManifest {
+  return { schema: "hyperframes.capture.icons.v1", headline: null, icons: [] };
+}
+
+/** Icons downloaded per capture. Pages declare up to a dozen apple-touch sizes; a few is plenty. */
+const MAX_ICONS = 8;
+
+/**
+ * Headline preference, deliberately BINARY: a positively identified bare mark first, then the
+ * existing declared-quality ranking for everything else.
+ *
+ * `unknown` is not promoted above `badge`. Ranking it in between looked reasonable and is wrong:
+ * a `.ico` cannot be decoded for inspection, so on a site whose icons are all badges the
+ * undecodable legacy file would outrank the good SVG purely for being unexaminable. Absence of
+ * evidence is not evidence of a bare mark.
+ */
+const SHAPE_PREFERENCE: Record<IconShape, number> = { "bare-mark": 0, unknown: 1, badge: 1 };
+
+/** `<link rel="apple-touch-icon" sizes="180x180">` -> `icon-apple-touch-icon-180x180`. */
+function iconFileStem(icon: IconCandidate): string {
+  const slug = `${icon.rel} ${icon.sizes ?? "unsized"}`
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `icon-${slug || "unknown"}`;
+}
+
+function headlineReason(chosen: IconRecord, all: IconRecord[]): string {
+  const badges = all.filter((i) => i.shape === "badge").length;
+  if (chosen.shape === "bare-mark") {
+    return badges > 0
+      ? `bare mark preferred over ${badges} badge(s)`
+      : "the only candidate is a bare mark";
+  }
+  const bare = all.filter((i) => i.shape === "bare-mark").length;
+  if (bare > 0) return `best-ranked bare mark was unavailable; used a ${chosen.shape}`;
+  return `no bare-mark candidate among ${all.length} icon(s); used the best-ranked ${chosen.shape}`;
+}
+
+/**
+ * Download every icon the page declared, classify each, and copy the best onto the historical
+ * `assets/favicon.<ext>` stem.
+ *
+ * Downloading all of them rather than stopping at the first success is what makes the choice
+ * possible: shape can only be read from bytes, so a ranking that stops early can never know
+ * whether the candidate it skipped was the bare mark the brand band actually wants.
+ */
+/** A stem not yet used in this capture; sites declare the same rel+sizes pair more than once. */
+function uniqueStem(icon: IconCandidate, used: Set<string>): string {
+  const base = iconFileStem(icon);
+  let stem = base;
+  for (let n = 2; used.has(stem); n++) stem = `${base}-${n}`;
+  used.add(stem);
+  return stem;
+}
+
+/** Fetch one icon, write it under `stem`, and inspect what it is. Null when it did not arrive. */
+async function fetchAndInspectIcon(
+  icon: IconCandidate,
+  rank: number,
+  stem: string,
+  outputDir: string,
+  timeoutMs: number,
+  byteBudget?: DownloadByteBudget,
+): Promise<{ record: IconRecord; buffer: Buffer } | null> {
+  const buffer = await fetchBuffer(icon.href, timeoutMs, 2 * 1024 * 1024, byteBudget);
+  if (!buffer) return null;
+  const ext = await captureImageExtension(buffer);
+  if (!ext) return null;
+
+  const file = `assets/${stem}${ext}`;
+  writeCaptureFileSync(join(outputDir, file), buffer);
+  const verdict = await classifyIcon(buffer, ext);
+  return {
+    buffer,
+    record: {
+      file,
+      url: icon.href,
+      rel: icon.rel,
+      sizes: icon.sizes ?? null,
+      type: icon.type ?? null,
+      rank,
+      shape: verdict.shape,
+      shapeReason: verdict.reason,
+    },
+  };
+}
+
+/** Copy the winning icon onto the historical `assets/favicon.<ext>` stem consumers match on. */
+function promoteHeadline(
+  manifest: IconManifest,
+  bytesByFile: Map<string, Buffer>,
+  outputDir: string,
+): DownloadedAsset | null {
+  const chosen = [...manifest.icons].sort(
+    (a, b) => SHAPE_PREFERENCE[a.shape] - SHAPE_PREFERENCE[b.shape] || a.rank - b.rank,
+  )[0];
+  if (!chosen) return null;
+
+  const file = `assets/favicon${extname(chosen.file)}`;
+  writeCaptureFileSync(join(outputDir, file), bytesByFile.get(chosen.file)!);
+  manifest.headline = {
+    file,
+    source: chosen.file,
+    rank: chosen.rank,
+    shape: chosen.shape,
+    reason: headlineReason(chosen, manifest.icons),
+  };
+  return { url: chosen.url, localPath: file, type: "favicon" };
+}
+
+/**
+ * Download every icon the page declared, classify each, and promote the best one.
+ *
+ * Downloading all of them rather than stopping at the first success is what makes the choice
+ * possible: shape can only be read from bytes, so a ranking that stops early can never know
+ * whether the candidate it skipped was the bare mark the brand band actually wants.
+ */
+async function downloadDeclaredIcons(
+  faviconLinks: IconCandidate[],
+  outputDir: string,
+  drops: AssetDropCounts,
+  options: DownloadBudgetOptions,
+): Promise<{ assets: DownloadedAsset[]; manifest: IconManifest }> {
+  const ranked = rankIconCandidates(faviconLinks);
+  const attempted = ranked.slice(0, MAX_ICONS);
+  drops["cap-reached"] += ranked.length - attempted.length;
+
+  const assets: DownloadedAsset[] = [];
+  const manifest = emptyIconManifest();
+  const bytesByFile = new Map<string, Buffer>();
+  const usedStems = new Set<string>();
+
+  for (const [rank, icon] of attempted.entries()) {
+    const remainingMs = options.remainingMs?.() ?? 10_000;
+    if (remainingMs <= 0) {
+      drops["budget-exhausted"] += attempted.length - rank;
+      break;
+    }
+    try {
+      const stem = uniqueStem(icon, usedStems);
+      const got = await fetchAndInspectIcon(
+        icon,
+        rank,
+        stem,
+        outputDir,
+        Math.min(10_000, remainingMs),
+        options.byteBudget,
+      );
+      if (!got) {
+        drops.unavailable++;
+        continue;
+      }
+      bytesByFile.set(got.record.file, got.buffer);
+      manifest.icons.push(got.record);
+      assets.push({ url: icon.href, localPath: got.record.file, type: "favicon" });
+    } catch {
+      drops.unavailable++;
+    }
+  }
+
+  try {
+    const headline = promoteHeadline(manifest, bytesByFile, outputDir);
+    if (headline) assets.push(headline);
+  } catch {
+    drops.unavailable++;
+  }
+
+  return { assets, manifest };
+}
+
 // fallow-ignore-next-line complexity
 export async function downloadAssets(
   tokens: DesignTokens,
@@ -96,17 +351,21 @@ export async function downloadAssets(
   catalogedAssets?: CatalogedAsset[],
   faviconLinks?: IconCandidate[],
   options: DownloadBudgetOptions = {},
-): Promise<{ assets: DownloadedAsset[]; drops: AssetDropCounts }> {
+): Promise<{ assets: DownloadedAsset[]; drops: AssetDropCounts; icons: IconManifest }> {
+  await loadSharp("website capture");
+  options = { ...options, byteBudget: options.byteBudget ?? createCaptureDownloadBudget() };
   const assetsDir = join(outputDir, "assets");
-  mkdirSync(assetsDir, { recursive: true });
+  ensureCaptureDirSync(outputDir, assetsDir);
 
   const assets: DownloadedAsset[] = [];
   const drops = noDrops();
   const downloadedUrls = new Set<string>();
+  let icons: IconManifest = emptyIconManifest();
 
-  mkdirSync(join(outputDir, "assets", "svgs"), { recursive: true });
+  ensureCaptureDirSync(outputDir, join(outputDir, "assets", "svgs"));
   const usedSvgNames = new Set<string>();
   const MAX_INLINE_SVGS = 30;
+  const MAX_INLINE_SVG_BYTES = 2 * 1024 * 1024;
   drops["cap-reached"] += Math.max(0, tokens.svgs.length - MAX_INLINE_SVGS);
   for (let i = 0; i < tokens.svgs.length && i < MAX_INLINE_SVGS; i++) {
     const svg = tokens.svgs[i]!;
@@ -116,6 +375,14 @@ export async function downloadAssets(
     }
     // Hash the bytes that actually land on disk, so the filename still can't drift from content.
     const svgFile = toStandaloneSvg(svg.outerHTML);
+    if (Buffer.byteLength(svgFile, "utf-8") > MAX_INLINE_SVG_BYTES) {
+      drops["size-ceiling"]++;
+      continue;
+    }
+    if (!passiveInlineSvg(svgFile)) {
+      drops.unavailable++;
+      continue;
+    }
     const slug = svgContentHashSlug(svgFile, !!svg.isLogo);
     let finalSlug = slug;
     let suffix = 2;
@@ -127,37 +394,17 @@ export async function downloadAssets(
     const name = `${finalSlug}.svg`;
     const localPath = `assets/svgs/${name}`;
     try {
-      writeFileSync(join(outputDir, localPath), svgFile, "utf-8");
+      writeCaptureFileSync(join(outputDir, localPath), svgFile, "utf-8");
       assets.push({ url: "", localPath, type: "svg" });
     } catch {
       drops.unavailable++;
     }
   }
 
-  // 2. Favicon — best declared candidate first, falling back through the rest on failure.
-  const icons = rankIconCandidates(faviconLinks || []);
-  for (const [index, icon] of icons.entries()) {
-    const remainingMs = options.remainingMs?.() ?? 10_000;
-    if (remainingMs <= 0) {
-      drops["budget-exhausted"] += icons.length - index;
-      break;
-    }
-    if (!icon.href) continue;
-    try {
-      const ext = extname(new URL(icon.href).pathname) || ".ico";
-      const name = `favicon${ext}`;
-      const localPath = `assets/${name}`;
-      const buffer = await fetchBuffer(icon.href, Math.min(10_000, remainingMs));
-      if (buffer) {
-        writeFileSync(join(outputDir, localPath), buffer);
-        assets.push({ url: icon.href, localPath, type: "favicon" });
-        break;
-      }
-      drops.unavailable++;
-    } catch {
-      drops.unavailable++;
-    }
-  }
+  // 2. Icons — keep every one the page declares, then choose the headline among them.
+  const iconPass = await downloadDeclaredIcons(faviconLinks || [], outputDir, drops, options);
+  assets.push(...iconPass.assets);
+  icons = iconPass.manifest;
 
   // 3. Images — use the catalog as the single source of truth (highest resolution, deduplicated)
   // If the catalog is empty, asset download produces zero images — this is surfaced as a warning
@@ -219,14 +466,22 @@ export async function downloadAssets(
     const results = await Promise.allSettled(
       batch.map(async ({ url, isPoster, catalog }) => {
         const parsedUrl = new URL(url);
-        const pathExt = extname(parsedUrl.pathname);
-        const ext = pathExt && pathExt.length <= 5 ? pathExt : ".jpg";
-        const buffer = await fetchBuffer(url, Math.min(10_000, remainingMs));
+        const buffer = await fetchBuffer(
+          url,
+          Math.min(10_000, remainingMs),
+          20 * 1024 * 1024,
+          options.byteBudget,
+        );
         if (!buffer) {
           drops.unavailable++;
           return null;
         }
-        const isSvg = ext === ".svg" || url.includes(".svg");
+        const ext = await captureImageExtension(buffer);
+        if (!ext) {
+          drops.unavailable++;
+          return null;
+        }
+        const isSvg = ext === ".svg";
         const minSize = isSvg ? 200 : 10000;
         if (buffer.length < minSize) {
           drops["size-floor"]++;
@@ -265,7 +520,7 @@ export async function downloadAssets(
         const name = `${slug}${ext}`;
         usedNames.add(slug);
         const localPath = `assets/${name}`;
-        writeFileSync(join(outputDir, localPath), buffer);
+        writeCaptureFileSync(join(outputDir, localPath), buffer);
         assets.push({ url, localPath, type: "image" });
         imgIdx++;
       } catch {
@@ -278,18 +533,23 @@ export async function downloadAssets(
   if (tokens.ogImage && !downloadedUrls.has(normalizeUrl(tokens.ogImage))) {
     const remainingMs = options.remainingMs?.() ?? 10_000;
     try {
-      const ext = extname(new URL(tokens.ogImage).pathname) || ".jpg";
-      const localPath = `assets/og-image${ext}`;
       if (remainingMs <= 0) {
         drops["budget-exhausted"]++;
       } else {
-        const buffer = await fetchBuffer(tokens.ogImage, Math.min(10_000, remainingMs));
-        if (!buffer) {
+        const buffer = await fetchBuffer(
+          tokens.ogImage,
+          Math.min(10_000, remainingMs),
+          20 * 1024 * 1024,
+          options.byteBudget,
+        );
+        const ext = buffer && (await captureImageExtension(buffer));
+        if (!buffer || !ext) {
           drops.unavailable++;
         } else if (buffer.length <= 5000) {
           drops["size-floor"]++;
         } else {
-          writeFileSync(join(outputDir, localPath), buffer);
+          const localPath = `assets/og-image${ext}`;
+          writeCaptureFileSync(join(outputDir, localPath), buffer);
           assets.push({ url: tokens.ogImage, localPath, type: "image" });
         }
       }
@@ -298,7 +558,7 @@ export async function downloadAssets(
     }
   }
 
-  return { assets, drops };
+  return { assets, drops, icons };
 }
 
 /** Normalize URL for deduplication — unwrap Next.js image proxy, strip w/q params */
@@ -327,8 +587,9 @@ export async function downloadAndRewriteFonts(
   outputDir: string,
   options: DownloadBudgetOptions = {},
 ): Promise<{ css: string; drops: AssetDropCounts }> {
+  options = { ...options, byteBudget: options.byteBudget ?? createCaptureDownloadBudget() };
   const assetsDir = join(outputDir, "assets", "fonts");
-  mkdirSync(assetsDir, { recursive: true });
+  ensureCaptureDirSync(outputDir, assetsDir);
   const drops = noDrops();
 
   const fontUrlRegex = /url\(['"]?(https?:\/\/[^'")\s]+\.(?:woff2?|ttf|otf)[^'")\s]*?)['"]?\)/g;
@@ -366,7 +627,8 @@ export async function downloadAndRewriteFonts(
     return aLatin - bLatin;
   });
 
-  let rewritten = css;
+  const usedFontNames = new Set<string>();
+  const localFontPaths = new Map<string, string>();
   let count = 0;
 
   for (const [index, fontUrl] of sortedUrls.entries()) {
@@ -389,15 +651,19 @@ export async function downloadAndRewriteFonts(
     count++;
 
     try {
-      const urlObj = new URL(fontUrl);
-      const filename = urlObj.pathname.split("/").pop() || `font-${count}.woff2`;
-      const localPath = join(assetsDir, filename);
-      const relativePath = `assets/fonts/${filename}`;
-
-      const buffer = await fetchBuffer(fontUrl, Math.min(10_000, remainingMs));
-      if (buffer) {
-        writeFileSync(localPath, buffer);
-        rewritten = rewritten.split(fontUrl).join(relativePath);
+      const buffer = await fetchBuffer(
+        fontUrl,
+        Math.min(10_000, remainingMs),
+        10 * 1024 * 1024,
+        options.byteBudget,
+      );
+      const extension = buffer && captureFontExtension(buffer);
+      if (buffer && extension) {
+        const filename = captureFontFilename(fontUrl, extension, usedFontNames);
+        const localPath = join(assetsDir, filename);
+        const relativePath = `assets/fonts/${filename}`;
+        writeCaptureFileSync(localPath, buffer);
+        localFontPaths.set(fontUrl, relativePath);
       } else {
         drops.unavailable++;
       }
@@ -406,64 +672,24 @@ export async function downloadAndRewriteFonts(
     }
   }
 
+  const rewritten = css.replace(fontUrlRegex, (match: string, url: string) => {
+    const localPath = localFontPaths.get(url);
+    return localPath ? match.replace(url, localPath) : match;
+  });
   return { css: rewritten, drops };
-}
-
-// Reserved/loopback/private IPv4 blocks as [firstOctet, secondOctetLo, secondOctetHi].
-const PRIVATE_V4_BLOCKS: ReadonlyArray<readonly [number, number, number]> = [
-  [0, 0, 255], // 0.0.0.0/8 (incl. 0.0.0.0, which routes to localhost)
-  [10, 0, 255], // 10.0.0.0/8
-  [127, 0, 255], // 127.0.0.0/8 loopback
-  [172, 16, 31], // 172.16.0.0/12
-  [192, 168, 168], // 192.168.0.0/16
-  [169, 254, 254], // 169.254.0.0/16 link-local (cloud metadata)
-];
-
-/** True for a dotted-quad IPv4 literal in a loopback/private/reserved range. */
-function isPrivateIpv4(host: string): boolean {
-  const octets = host.split(".").map(Number);
-  if (octets.length !== 4) return false;
-  const [a, b] = octets as [number, number, number, number];
-  return PRIVATE_V4_BLOCKS.some(([first, lo, hi]) => a === first && b >= lo && b <= hi);
-}
-
-/** True for a bracketed IPv6 hostname in a loopback/private/reserved range. */
-function isPrivateIpv6(bracketed: string): boolean {
-  const addr = bracketed.replace(/^\[|\]$/g, "").toLowerCase();
-  if (addr === "::1" || addr === "::") return true; // loopback / unspecified
-  const mapped = /^::ffff:(.+)$/.exec(addr); // IPv4-mapped ::ffff:a.b.c.d or ::ffff:hhhh:hhhh
-  if (mapped) {
-    const tail = mapped[1]!;
-    if (tail.includes(".")) return isPrivateIpv4(tail);
-    const hex = tail.split(":");
-    if (hex.length === 2) {
-      const n = ((parseInt(hex[0]!, 16) << 16) | parseInt(hex[1]!, 16)) >>> 0;
-      return isPrivateIpv4(
-        [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join("."),
-      );
-    }
-  }
-  if (/^f[cd]/.test(addr)) return true; // fc00::/7 unique-local
-  if (/^fe[89ab]/.test(addr)) return true; // fe80::/10 link-local
-  return false;
 }
 
 /**
  * Block requests to private/internal hosts to prevent SSRF. WHATWG URL parsing
  * canonicalizes alternate IPv4 encodings (decimal/octal/hex) to dotted-quad
  * before we see them, so only dotted IPv4 and bracketed IPv6 literals reach the
- * classifiers below.
+ * shared engine classifier.
  */
 export function isPrivateUrl(url: string): boolean {
   try {
     const u = new URL(url);
     if (u.protocol !== "http:" && u.protocol !== "https:") return true; // no file:, etc.
-    const hostname = u.hostname;
-    if (hostname === "localhost") return true;
-    if (hostname.endsWith(".internal") || hostname.endsWith(".local")) return true;
-    if (hostname.startsWith("[")) return isPrivateIpv6(hostname);
-    if (/^\d+(\.\d+){3}$/.test(hostname)) return isPrivateIpv4(hostname);
-    return false;
+    return isBlockedNetworkHost(u.hostname);
   } catch {
     return true; // reject unparseable URLs
   }
@@ -480,13 +706,16 @@ const MAX_FETCH_REDIRECTS = 5;
  * or on network error.
  */
 export async function safeFetch(url: string, init?: RequestInit): Promise<Response | null> {
+  const local = fetchLocalPageUrl(url, init);
+  if (local) return local;
   let current = url;
   for (let hop = 0; hop <= MAX_FETCH_REDIRECTS; hop++) {
     if (isPrivateUrl(current)) return null;
-    const res = await fetch(current, { ...init, redirect: "manual" });
+    const res = await publicRequest(current, { ...init, redirect: "manual" });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
       if (!loc) return res;
+      await res.body?.cancel().catch(() => {});
       try {
         current = new URL(loc, current).toString();
       } catch {
@@ -499,11 +728,17 @@ export async function safeFetch(url: string, init?: RequestInit): Promise<Respon
   return null; // too many redirects
 }
 
-async function fetchBuffer(url: string, timeoutMs = 10_000): Promise<Buffer | null> {
+async function fetchBuffer(
+  url: string,
+  timeoutMs: number,
+  maxBytes: number,
+  budget: DownloadByteBudget = createCaptureDownloadBudget(),
+): Promise<Buffer | null> {
+  if (budget.remainingBytes <= 0) return null;
   try {
     const res = await safeFetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
-      headers: { "User-Agent": "HyperFrames/1.0" },
+      headers: { "User-Agent": CAPTURE_USER_AGENT },
     });
     if (!res || !res.ok) return null;
     // Reject XML/HTML error pages disguised as 200 OK (common with S3/CloudFront)
@@ -511,8 +746,7 @@ async function fetchBuffer(url: string, timeoutMs = 10_000): Promise<Buffer | nu
     if (ct.includes("text/xml") || ct.includes("text/html") || ct.includes("application/xml")) {
       return null;
     }
-    const ab = await res.arrayBuffer();
-    return Buffer.from(ab);
+    return await readBoundedResponse(res, maxBytes, budget);
   } catch {
     return null;
   }
@@ -526,32 +760,15 @@ function slugify(text: string): string {
     .slice(0, 40);
 }
 
-/**
- * Derive a human-readable filename from catalog context.
- * Priority: alt text > nearest heading > meaningful URL path > fallback index.
- */
-function deriveAssetName(
-  parsedUrl: URL,
-  catalog: CatalogedAsset | undefined,
-  isPoster: boolean,
-  idx: number,
-  usedNames: Set<string>,
-): string {
-  const candidates: string[] = [];
+/** Catalog text stripped to filename-safe characters, if its length falls strictly between the bounds. */
+function textCandidate(text: string | undefined, maxLength: number): string | undefined {
+  if (!text) return undefined;
+  const cleaned = text.replace(/[^a-zA-Z0-9 -]/g, "").trim();
+  return cleaned.length > 3 && cleaned.length < maxLength ? cleaned : undefined;
+}
 
-  // 1. Alt text / description from catalog
-  if (catalog?.description) {
-    const desc = catalog.description.replace(/[^a-zA-Z0-9 -]/g, "").trim();
-    if (desc.length > 3 && desc.length < 80) candidates.push(desc);
-  }
-
-  // 2. Nearest heading context
-  if (catalog?.nearestHeading) {
-    const heading = catalog.nearestHeading.replace(/[^a-zA-Z0-9 -]/g, "").trim();
-    if (heading.length > 3 && heading.length < 60) candidates.push(heading);
-  }
-
-  // 3. Meaningful URL path segment
+/** The URL's last path segment without extension, unless it looks like a hash, a number or a build path. */
+function urlNameCandidate(parsedUrl: URL): string | undefined {
   const rawName =
     parsedUrl.pathname
       .split("/")
@@ -564,38 +781,63 @@ function deriveAssetName(
     !/^\d+$/.test(rawName) &&
     !rawName.includes("_next") &&
     !rawName.includes("?");
-  if (isMeaningful) candidates.push(rawName);
+  return isMeaningful ? rawName : undefined;
+}
 
-  // 4. Section classes as context
-  if (catalog?.sectionClasses) {
-    const classes = catalog.sectionClasses
-      .split(/\s+/)
-      .filter((c) => c.length > 3 && c.length < 30 && !/^(w-|h-|p-|m-|flex|grid|block)/.test(c))
-      .slice(0, 2)
-      .join("-");
-    if (classes.length > 3) candidates.push(classes);
-  }
+/** Up to two non-utility section classes joined, as context for the name. */
+function sectionClassCandidate(sectionClasses: string | undefined): string | undefined {
+  if (!sectionClasses) return undefined;
+  const classes = sectionClasses
+    .split(/\s+/)
+    .filter((c) => c.length > 3 && c.length < 30 && !/^(w-|h-|p-|m-|flex|grid|block)/.test(c))
+    .slice(0, 2)
+    .join("-");
+  return classes.length > 3 ? classes : undefined;
+}
 
-  // Pick the best candidate
-  const prefix = isPoster ? "poster" : catalog?.aboveFold ? "hero" : "image";
-  let slug = "";
-
-  for (const c of candidates) {
-    slug = slugify(c);
-    if (slug.length > 3 && !usedNames.has(slug)) break;
-  }
-
-  if (!slug || slug.length <= 3 || usedNames.has(slug)) {
-    slug = `${prefix}-${idx}`;
-  }
-
-  // Deduplicate
+/** `slug`, or `slug-2`, `slug-3`, ... until it is not in `usedNames`. */
+function uniqueName(slug: string, usedNames: Set<string>): string {
   let final = slug;
   let suffix = 2;
   while (usedNames.has(final)) {
     final = `${slug}-${suffix}`;
     suffix++;
   }
-
   return final;
+}
+
+/** Name candidates in priority order: alt text, nearest heading, URL path, section classes. */
+function assetNameCandidates(parsedUrl: URL, catalog: CatalogedAsset | undefined): string[] {
+  return [
+    textCandidate(catalog?.description, 80),
+    textCandidate(catalog?.nearestHeading, 60),
+    urlNameCandidate(parsedUrl),
+    sectionClassCandidate(catalog?.sectionClasses),
+  ].filter((candidate): candidate is string => candidate !== undefined);
+}
+
+/** The first candidate whose slug is long enough and unused; else `fallback`. */
+function pickSlug(candidates: string[], usedNames: Set<string>, fallback: string): string {
+  let slug = "";
+  for (const c of candidates) {
+    slug = slugify(c);
+    if (slug.length > 3 && !usedNames.has(slug)) break;
+  }
+  return !slug || slug.length <= 3 || usedNames.has(slug) ? fallback : slug;
+}
+
+/**
+ * Derive a human-readable filename from catalog context.
+ * Priority: alt text > nearest heading > meaningful URL path > fallback index.
+ */
+function deriveAssetName(
+  parsedUrl: URL,
+  catalog: CatalogedAsset | undefined,
+  isPoster: boolean,
+  idx: number,
+  usedNames: Set<string>,
+): string {
+  const prefix = isPoster ? "poster" : catalog?.aboveFold ? "hero" : "image";
+  const slug = pickSlug(assetNameCandidates(parsedUrl, catalog), usedNames, `${prefix}-${idx}`);
+  return uniqueName(slug, usedNames);
 }

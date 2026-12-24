@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { projectAxes, projectCubeFaces, wrapDeg } from "./transform3dProjection";
+import { useDelayedStudioEdit } from "../../hooks/useDelayedStudioEdit";
 
 export interface CubePose {
   rotationX: number;
@@ -77,11 +78,11 @@ export function Transform3DCube({
   const lens = perspective > 0 ? perspective : defaultPerspective;
   const depthRef = useRef({ z, onDepthDraft, onDepthCommit, lens });
   depthRef.current = { z, onDepthDraft, onDepthCommit, lens };
+  const delayedDepth = useDelayedStudioEdit("drop");
   useEffect(() => {
     const el = svgRef.current;
     if (!el) return;
     let pending: number | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
     const onWheel = (e: WheelEvent) => {
       const { onDepthCommit: commit, onDepthDraft: draft } = depthRef.current;
       if (!commit) return;
@@ -98,19 +99,16 @@ export function Transform3DCube({
       pending = next;
       draft?.(pending);
       setDepthDraft(pending); // live-scale the cube while scrolling
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (pending != null) commit(pending);
+      delayedDepth.schedule(() => {
+        const depth = pending;
         pending = null;
         setDepthDraft(null); // fall back to the committed z prop
+        return depth != null ? commit(depth) : undefined;
       }, 160);
     };
     el.addEventListener("wheel", onWheel, { passive: false });
-    return () => {
-      el.removeEventListener("wheel", onWheel);
-      if (timer) clearTimeout(timer);
-    };
-  }, []);
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [delayedDepth]);
 
   // Depth feedback: the cube scales like the element would — translateZ(z) under
   // a perspective lens P appears scaled by P/(P-z). Closer (z>0) reads bigger,
@@ -183,7 +181,7 @@ export function Transform3DCube({
   };
 
   return (
-    <div className="relative overflow-hidden rounded-lg border border-neutral-800 bg-gradient-to-b from-neutral-900 to-neutral-950">
+    <div className="relative overflow-hidden rounded-lg border border-neutral-800 bg-linear-to-b from-neutral-900 to-neutral-950">
       <svg
         ref={svgRef}
         viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
@@ -294,7 +292,7 @@ export function Transform3DCube({
           onClick={onRecenter}
           title="Reset 3D orientation"
           aria-label="Reset 3D orientation"
-          className="absolute right-1.5 top-1.5 rounded p-0.5 text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
+          className="absolute right-1.5 top-1.5 rounded-sm p-0.5 text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
         >
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor">
             <circle cx="12" cy="12" r="9" strokeWidth="2" />
@@ -308,13 +306,13 @@ export function Transform3DCube({
           onClick={onKeyframe}
           title={
             keyframed
-              ? "3D transform is keyframed — click a field diamond to add keyframes"
+              ? "3D transform is keyframed. Click a field diamond to add keyframes"
               : "Keyframe the 3D transform (animate it over time)"
           }
           aria-label="Keyframe 3D transform"
           aria-pressed={keyframed}
           className={`absolute left-1.5 top-1.5 rounded p-0.5 hover:bg-neutral-800 ${
-            keyframed ? "text-[#5ff0bf]" : "text-neutral-500 hover:text-neutral-200"
+            keyframed ? "text-accent-ink" : "text-neutral-500 hover:text-neutral-200"
           }`}
         >
           <svg

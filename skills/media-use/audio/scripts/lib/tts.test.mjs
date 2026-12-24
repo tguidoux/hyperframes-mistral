@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, existsSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+  chmodSync,
+  rmSync,
+  existsSync,
+} from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -9,6 +17,12 @@ import {
   synthesizeOne,
   synthesizeHeygen,
   synthResult,
+  pickProvider,
+  pickVoxtralVoice,
+  resolveVoiceId,
+  synthesizeVoxtral,
+  transcribeWav,
+  _resetNpxResolutionWarnForTests,
 } from "./tts.mjs";
 
 test("parseFfmpegDurationBanner reads ffmpeg's stderr Duration line", () => {
@@ -154,4 +168,182 @@ test("synthResult names a non-zero subprocess exit", () => {
   const res = synthResult({ status: 2 }, "/tmp/none.wav", "kokoro (npx hyperframes tts)");
   assert.equal(res.ok, false);
   assert.match(res.error, /kokoro .* exited with status 2/);
+});
+
+// Kokoro runs `hyperframes tts` through the CLI its caller hands over in HYPERFRAMES_CLI_ENTRY; a
+// fake entry records the argv synthesizeOne really builds, so a dropped flag fails here.
+async function kokoroArgv(options) {
+  const dir = mkdtempSync(join(tmpdir(), "tts-kokoro-argv-"));
+  const argvLog = join(dir, "argv.txt");
+  const cli = join(dir, "cli.mjs");
+  writeFileSync(
+    cli,
+    `import { writeFileSync } from "node:fs";\n` +
+      `writeFileSync(${JSON.stringify(argvLog)}, process.argv.slice(2).join("\\n"));\n`,
+  );
+  const originalEntry = process.env.HYPERFRAMES_CLI_ENTRY;
+  try {
+    process.env.HYPERFRAMES_CLI_ENTRY = cli;
+    await synthesizeOne({
+      provider: "kokoro",
+      text: "hi",
+      voiceId: "am_michael",
+      wavAbs: join(dir, "line-0.wav"),
+      hyperframesDir: dir,
+      ...options,
+    });
+    return readFileSync(argvLog, "utf8").trim().split("\n");
+  } finally {
+    if (originalEntry === undefined) delete process.env.HYPERFRAMES_CLI_ENTRY;
+    else process.env.HYPERFRAMES_CLI_ENTRY = originalEntry;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("synthesizeOne(kokoro) forwards a non-default speed to the CLI", async () => {
+  const argv = await kokoroArgv({ speed: 0.8, lang: "es" });
+  assert.equal(argv[0], "tts");
+  assert.deepEqual(argv.slice(-4), ["--lang", "es", "--speed", "0.8"]);
+});
+
+test("synthesizeOne(kokoro) leaves --speed off at the default", async () => {
+  assert.ok(!(await kokoroArgv({})).includes("--speed"));
+});
+
+test(
+  "kokoro and transcription without a handed-over CLI fail with the fix, never npx",
+  { skip: process.platform === "win32" },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tts-kokoro-no-cli-"));
+    const marker = join(dir, "npx-ran");
+    writeFileSync(join(dir, "npx"), `#!/bin/sh\ntouch "${marker}"\n`);
+    chmodSync(join(dir, "npx"), 0o755);
+    const saved = { PATH: process.env.PATH, entry: process.env.HYPERFRAMES_CLI_ENTRY };
+    const originalError = console.error;
+    const errors = [];
+    try {
+      process.env.PATH = dir;
+      delete process.env.HYPERFRAMES_CLI_ENTRY;
+      console.error = (message) => errors.push(String(message));
+      _resetNpxResolutionWarnForTests();
+      const res = await synthesizeOne({
+        provider: "kokoro",
+        text: "hi",
+        voiceId: "am_michael",
+        wavAbs: join(dir, "line-0.wav"),
+        hyperframesDir: dir,
+      });
+      assert.equal(res.ok, false);
+      assert.match(res.error, /HYPERFRAMES_CLI_ENTRY/);
+      assert.equal(await transcribeWav({ wavRel: "line-0.wav", hyperframesDir: dir }), null);
+      assert.equal(existsSync(marker), false);
+      assert.equal(errors.length, 1);
+    } finally {
+      console.error = originalError;
+      process.env.PATH = saved.PATH;
+      if (saved.entry !== undefined) process.env.HYPERFRAMES_CLI_ENTRY = saved.entry;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("pickProvider heygen with an unreadable credentials path says to fix that path", () => {
+  const saved = ["HEYGEN_API_KEY", "HYPERFRAMES_API_KEY", "HYPERFRAMES_CONFIG_DIR"].map((k) => [
+    k,
+    process.env[k],
+  ]);
+  const dir = mkdtempSync(join(tmpdir(), "tts-cred-"));
+  try {
+    delete process.env.HEYGEN_API_KEY;
+    delete process.env.HYPERFRAMES_API_KEY;
+    process.env.HYPERFRAMES_CONFIG_DIR = dir;
+    mkdirSync(join(dir, "credentials"));
+    assert.throws(() => pickProvider("heygen"), /fix or remove that path/);
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("synthesizeHeygen refuses under a credit limit before any request", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hf-tts-limit-"));
+  mkdirSync(join(dir, ".hyperframes"));
+  writeFileSync(join(dir, ".hyperframes", "credit-limit.json"), '{"credits": 5}');
+  let asked = false;
+  const r = await synthesizeHeygen(
+    { text: "hi", voiceId: "v", lang: "en", speed: 1, wavAbs: join(dir, "a.wav") },
+    { projectDir: dir, heygenJSON: async () => ((asked = true), {}) },
+  );
+  assert.equal(r.ok, false);
+  assert.match(r.error, /credit limit of 5/);
+  assert.equal(asked, false);
+});
+
+test("pickVoxtralVoice picks by language family and tone, falling back to neutral", () => {
+  assert.equal(pickVoxtralVoice("en"), "en_paul_neutral");
+  assert.equal(pickVoxtralVoice("fr-FR", "excited"), "fr_marie_excited");
+  assert.equal(pickVoxtralVoice("en_gb", "tense"), "gb_jane_frustrated");
+  assert.equal(pickVoxtralVoice("en", "tense"), "en_paul_frustrated");
+  assert.equal(pickVoxtralVoice("fr", "sarcasm"), "fr_marie_neutral");
+});
+
+test("resolveVoiceId keeps a pinned voice over the Voxtral auto-pick", async () => {
+  assert.equal(await resolveVoiceId({ provider: "voxtral", lang: "fr" }), "fr_marie_neutral");
+  assert.equal(
+    await resolveVoiceId({ provider: "voxtral", userVoice: "gb_jane_curious", lang: "fr" }),
+    "gb_jane_curious",
+  );
+});
+
+test("pickProvider prefers Voxtral when $MISTRAL_API_KEY is set, and validates an explicit pick", () => {
+  const saved = process.env.MISTRAL_API_KEY;
+  try {
+    process.env.MISTRAL_API_KEY = "k";
+    assert.equal(pickProvider(), "voxtral");
+    delete process.env.MISTRAL_API_KEY;
+    assert.throws(() => pickProvider("voxtral"), /MISTRAL_API_KEY/);
+  } finally {
+    if (saved === undefined) delete process.env.MISTRAL_API_KEY;
+    else process.env.MISTRAL_API_KEY = saved;
+  }
+});
+
+test("synthesizeVoxtral decodes base64 audio and surfaces HTTP errors", async () => {
+  const saved = process.env.MISTRAL_API_KEY;
+  const dir = mkdtempSync(join(tmpdir(), "hf-voxtral-"));
+  try {
+    process.env.MISTRAL_API_KEY = "k";
+    let sent;
+    const ok = await synthesizeVoxtral(
+      { text: "hi", voiceId: "en_paul_neutral", wavAbs: join(dir, "a.mp3") },
+      {
+        fetch: async (url, init) => {
+          sent = { url, body: JSON.parse(init.body), auth: init.headers.Authorization };
+          return {
+            ok: true,
+            json: async () => ({ audio_data: Buffer.from("ID3").toString("base64") }),
+          };
+        },
+      },
+    );
+    assert.deepEqual(ok, { ok: true, words: null });
+    assert.equal(readFileSync(join(dir, "a.mp3"), "utf8"), "ID3");
+    assert.equal(sent.url, "https://api.mistral.ai/v1/audio/speech");
+    assert.equal(sent.body.voice_id, "en_paul_neutral");
+    assert.equal(sent.auth, "Bearer k");
+
+    const bad = await synthesizeVoxtral(
+      { text: "hi", voiceId: "x", wavAbs: join(dir, "b.mp3") },
+      { fetch: async () => ({ ok: false, status: 401, text: async () => "unauthorized" }) },
+    );
+    assert.equal(bad.ok, false);
+    assert.match(bad.error, /HTTP 401: unauthorized/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    if (saved === undefined) delete process.env.MISTRAL_API_KEY;
+    else process.env.MISTRAL_API_KEY = saved;
+  }
 });

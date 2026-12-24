@@ -1,4 +1,9 @@
 import { useCallback } from "react";
+import { inCapturedStudioEdit } from "../utils/studioPendingEdits";
+import {
+  serializeStudioFileMutation,
+  type StudioProjectFileWriter,
+} from "../utils/studioFileMutationCoordinator";
 import type { Composition } from "@hyperframes/sdk";
 import type { DomEditSelection } from "../components/editor/domEditingTypes";
 import { roundTo3 } from "../utils/rounding";
@@ -10,10 +15,9 @@ import {
   cutoverCommittedOrThrow,
   type CutoverDeps,
 } from "../utils/sdkCutover";
-import {
-  assignGsapTargetAutoIdIfNeeded,
-  ensureElementAddressable,
-} from "./gsapScriptCommitHelpers";
+import { ensureElementAddressable } from "./gsapScriptCommitHelpers";
+import { idSelector } from "./gsapShared";
+import { assignGsapTargetAutoIdIfNeeded } from "./useDomEditCommitsHelpers";
 import type { CommitMutation, SafeGsapCommitMutation } from "./gsapScriptCommitTypes";
 
 interface SdkAnimationDeps {
@@ -27,6 +31,7 @@ interface GsapAnimationOpsParams extends SdkAnimationDeps {
   commitMutation: CommitMutation;
   commitMutationSafely: SafeGsapCommitMutation;
   showToast: (message: string, tone?: "error" | "info") => void;
+  writeProjectFile?: StudioProjectFileWriter;
 }
 
 export function useGsapAnimationOps({
@@ -37,6 +42,7 @@ export function useGsapAnimationOps({
   showToast,
   sdkSession,
   sdkDeps,
+  writeProjectFile,
 }: GsapAnimationOpsParams) {
   const updateGsapMeta = useCallback(
     async (
@@ -44,6 +50,7 @@ export function useGsapAnimationOps({
       animationId: string,
       updates: { duration?: number; ease?: string; easeEach?: string; position?: number },
     ) => {
+      const commit = inCapturedStudioEdit(commitMutationSafely);
       if (sdkSession && sdkDeps) {
         const targetPath = selection.sourceFile || activeCompPath || "index.html";
         const handled = await sdkGsapTweenPersist(
@@ -55,7 +62,7 @@ export function useGsapAnimationOps({
         );
         if (cutoverCommittedOrThrow(handled)) return;
       }
-      return commitMutationSafely(
+      return commit(
         selection,
         { type: "update-meta", animationId, updates },
         { label: "Edit GSAP animation", coalesceKey: `gsap:${animationId}:meta`, softReload: true },
@@ -66,6 +73,7 @@ export function useGsapAnimationOps({
 
   const deleteGsapAnimation = useCallback(
     async (selection: DomEditSelection, animationId: string) => {
+      const commit = inCapturedStudioEdit(commitMutationSafely);
       if (sdkSession && sdkDeps) {
         const targetPath = selection.sourceFile || activeCompPath || "index.html";
         const handled = await sdkGsapTweenPersist(
@@ -77,7 +85,7 @@ export function useGsapAnimationOps({
         );
         if (cutoverCommittedOrThrow(handled)) return;
       }
-      return commitMutationSafely(
+      return commit(
         selection,
         { type: "delete", animationId, stripStudioEdits: true },
         { label: "Delete GSAP animation", softReload: true },
@@ -88,6 +96,7 @@ export function useGsapAnimationOps({
 
   const deleteAllForSelector = useCallback(
     async (selection: DomEditSelection, targetSelector: string) => {
+      const commit = inCapturedStudioEdit(commitMutation);
       if (sdkSession && sdkDeps) {
         const targetPath = selection.sourceFile || activeCompPath || "index.html";
         const handled = await sdkGsapDeleteAllForSelectorPersist(
@@ -99,7 +108,7 @@ export function useGsapAnimationOps({
         );
         if (cutoverCommittedOrThrow(handled)) return;
       }
-      void commitMutation(
+      return commit(
         selection,
         { type: "delete-all-for-selector", targetSelector },
         { label: "Delete all animations for element", softReload: true },
@@ -116,20 +125,29 @@ export function useGsapAnimationOps({
       method: "to" | "from" | "set" | "fromTo",
       _currentTime?: number,
     ) => {
-      const { selector, autoId } = ensureElementAddressable(selection);
+      const commit = inCapturedStudioEdit(commitMutation);
+      const address = ensureElementAddressable(selection);
+      const { autoId } = address;
+      let selector = address.selector;
 
       if (autoId) {
         const pid = projectIdRef.current;
-        const targetPath = selection.sourceFile || activeCompPath || "index.html";
         if (!pid) return;
-        const assigned = await assignGsapTargetAutoIdIfNeeded({
-          projectId: pid,
-          targetPath,
-          selection,
-          autoId,
-          showToast,
-        });
-        if (!assigned) return;
+        const targetPath = selection.sourceFile || activeCompPath || "index.html";
+        const assign = () =>
+          assignGsapTargetAutoIdIfNeeded({
+            projectId: pid,
+            targetPath,
+            selection,
+            autoId,
+            showToast,
+          });
+        const savedId = await (writeProjectFile
+          ? serializeStudioFileMutation(writeProjectFile, targetPath, assign)
+          : assign());
+        if (!savedId) return;
+        selection.element.setAttribute("id", savedId);
+        selector = idSelector(savedId);
       }
 
       const elStart = Number.parseFloat(selection.dataAttributes?.start ?? "0") || 0;
@@ -143,10 +161,8 @@ export function useGsapAnimationOps({
         fromTo: { x: 0, y: 0, opacity: 1 },
       };
 
-      // Skip SDK path when an id was just assigned server-side (autoId): the
-      // SDK session hasn't reloaded that write yet, so persisting its
-      // serialization would clobber the new id — let the server add the tween
-      // atomically with the id it wrote.
+      // After an id write (autoId) the SDK session has not reloaded the file yet,
+      // so persisting its serialization would drop the new id.
       if (!autoId && selection.hfId && sdkSession && sdkDeps) {
         const targetPath = selection.sourceFile || activeCompPath || "index.html";
         const spec = {
@@ -166,7 +182,7 @@ export function useGsapAnimationOps({
         if (cutoverCommittedOrThrow(handled)) return;
       }
 
-      await commitMutation(
+      await commit(
         selection,
         {
           type: "add",
@@ -181,7 +197,15 @@ export function useGsapAnimationOps({
         { label: `Add GSAP ${method} animation`, softReload: true },
       );
     },
-    [activeCompPath, commitMutation, projectIdRef, showToast, sdkSession, sdkDeps],
+    [
+      activeCompPath,
+      commitMutation,
+      projectIdRef,
+      showToast,
+      sdkSession,
+      sdkDeps,
+      writeProjectFile,
+    ],
   );
 
   type KeyframeEntry = {
@@ -201,6 +225,7 @@ export function useGsapAnimationOps({
       ease?: string,
       label = "Add animation with keyframes",
     ) => {
+      const commit = inCapturedStudioEdit(commitMutation);
       if (sdkSession && sdkDeps) {
         const targetPath = selection.sourceFile || activeCompPath || "index.html";
         const handled = await sdkAddWithKeyframesPersist(
@@ -216,7 +241,7 @@ export function useGsapAnimationOps({
         );
         if (cutoverCommittedOrThrow(handled)) return;
       }
-      void commitMutation(
+      return commit(
         selection,
         {
           type: "add-with-keyframes",
@@ -243,6 +268,7 @@ export function useGsapAnimationOps({
       ease?: string,
       label = "Replace animation with keyframes",
     ) => {
+      const commit = inCapturedStudioEdit(commitMutation);
       if (sdkSession && sdkDeps) {
         const targetPath = selection.sourceFile || activeCompPath || "index.html";
         const handled = await sdkReplaceWithKeyframesPersist(
@@ -259,7 +285,7 @@ export function useGsapAnimationOps({
         );
         if (cutoverCommittedOrThrow(handled)) return;
       }
-      void commitMutation(
+      return commit(
         selection,
         {
           type: "replace-with-keyframes",

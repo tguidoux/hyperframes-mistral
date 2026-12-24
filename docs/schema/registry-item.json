@@ -27,6 +27,16 @@
       "type": "string",
       "minLength": 1
     },
+    "seoTitle": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Search-result title for the item's docs page, when it should differ from title (the H1 and nav label)."
+    },
+    "seoDescription": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Meta description for the item's docs page, when it should differ from description (the standfirst)."
+    },
     "tags": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 }
@@ -91,6 +101,12 @@
             "type": "string",
             "minLength": 1,
             "description": "Source path, relative to registry-item.json."
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://",
+            "description": "Absolute https:// URL the bytes are fetched from, instead of <registry base>/<type dir>/<item>/<path>. Used for CDN-hosted binary assets so the registry stays text-only; `path` still says where the file lands relative to the item."
           },
           "target": {
             "type": "string",

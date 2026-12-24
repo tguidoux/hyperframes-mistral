@@ -1,3 +1,4 @@
+import { wallClearTimeout, wallSetTimeout } from "../wallClock";
 import { swallow } from "../diagnostics";
 
 /**
@@ -20,9 +21,34 @@ import { swallow } from "../diagnostics";
 
 let _lastDispatchedTime = -1;
 type SeekCompletionResult = { status: "fulfilled" } | { status: "rejected"; reason: unknown };
-let _pendingCompletions = new Set<Promise<SeekCompletionResult>>();
+/** What a seek waits on, named when the barrier stops waiting for it. */
+export type SeekHold =
+  | "video-frame"
+  | "hf-seek"
+  | "frame-source"
+  | "scene-window"
+  | "motion-blur"
+  | "vfx"
+  | "image-decode";
+type PendingHold = { hold: SeekHold; copy?: HTMLVideoElement; untilServed: boolean };
+let _pendingCompletions = new Map<Promise<SeekCompletionResult>, PendingHold>();
 let _pendingFailure: { reason: unknown } | undefined;
 let _activeCompletionBarriers = 0;
+const releaseOnDrop = new Set<() => void>();
+
+/** `work`'s result, or "dropped" once the waits are dropped first; the release is forgotten either way. */
+async function untilDropped<T>(work: Promise<T>, signal?: AbortSignal): Promise<T | "dropped"> {
+  let release = () => {};
+  const dropped = new Promise<"dropped">((resolve) => (release = () => resolve("dropped")));
+  releaseOnDrop.add(release);
+  signal?.addEventListener("abort", release);
+  try {
+    return await Promise.race([work, dropped]);
+  } finally {
+    releaseOnDrop.delete(release);
+    signal?.removeEventListener("abort", release);
+  }
+}
 
 export interface HfSeekEventDetail {
   time: number;
@@ -41,6 +67,9 @@ function dispatch(time: number): void {
       pending.push(promise);
     },
   };
+  const gpuWindow = window as Window & { __hfThreeTime?: number; __hfTypegpuTime?: number };
+  gpuWindow.__hfThreeTime = time;
+  gpuWindow.__hfTypegpuTime = time;
   try {
     window.dispatchEvent(new CustomEvent<HfSeekEventDetail>("hf-seek", { detail }));
   } catch (err) {
@@ -49,10 +78,29 @@ function dispatch(time: number): void {
     accepting = false;
   }
   if (pending.length === 0) return;
-  const completion = Promise.all(pending)
+  registerSeekCompletion(Promise.all(pending), "hf-seek");
+}
+
+/**
+ * Join `promise` to the seek-completion barrier: `waitForSeekCompletion` will
+ * not resolve until it settles, and its rejection (the first one) becomes the
+ * barrier's.
+ *
+ * Exported because the `"hf-seek"` event's synchronous `waitUntil()` is not
+ * the only asynchronous seek work a frame can owe. `runtime/vfx.ts` registers
+ * its preview-side capture here, so the CLI seek paths that already await this
+ * barrier wait for a `self` chain's paint instead of racing it.
+ */
+export function registerSeekCompletion(
+  promise: Promise<unknown>,
+  hold: SeekHold,
+  copy?: HTMLVideoElement,
+  untilServed = false,
+): void {
+  const completion = promise
     .then<SeekCompletionResult>(() => ({ status: "fulfilled" }))
     .catch<SeekCompletionResult>((reason: unknown) => ({ status: "rejected", reason }));
-  _pendingCompletions.add(completion);
+  _pendingCompletions.set(completion, { hold, copy, untilServed });
   void completion.then((result) => {
     if (!_pendingCompletions.delete(completion)) return;
     if (result.status === "rejected" && _pendingFailure === undefined) {
@@ -86,15 +134,81 @@ export function isSeekCompletionBarrierActive(): boolean {
   return _activeCompletionBarriers > 0;
 }
 
-export async function waitForSeekCompletion(): Promise<void> {
+type NeedsCopy = (video: HTMLVideoElement) => boolean;
+
+function pendingForTimeline(needsCopy?: NeedsCopy, offScreenServed = false) {
+  return [..._pendingCompletions].filter(([, { copy, untilServed }]) =>
+    untilServed ? offScreenServed : !copy || !needsCopy || needsCopy(copy),
+  );
+}
+
+export async function seekCompletionsSettled(
+  needsCopy?: NeedsCopy,
+  signal?: AbortSignal,
+): Promise<void> {
+  while (!signal?.aborted) {
+    const pending = pendingForTimeline(needsCopy);
+    if (!pending.length) return;
+    const work = Promise.all(pending.map(([completion]) => completion));
+    if ((await untilDropped(work, signal)) === "dropped") return;
+  }
+}
+
+export function hasPendingSeekCompletion(needsCopy?: NeedsCopy): boolean {
+  return pendingForTimeline(needsCopy).length > 0;
+}
+
+/** All of `pending` settled, null once `deadline` (epoch ms) passes first, or "dropped" once the waits are dropped. */
+async function settledBy(
+  pending: Promise<SeekCompletionResult>[],
+  deadline: number | undefined,
+): Promise<SeekCompletionResult[] | "dropped" | null> {
+  if (deadline === undefined) return untilDropped(Promise.all(pending));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = wallSetTimeout(() => resolve(null), Math.max(0, deadline - Date.now()));
+  });
+  try {
+    return await untilDropped(Promise.race([Promise.all(pending), late]));
+  } finally {
+    wallClearTimeout(timer);
+  }
+}
+
+/** `videoFrames: false` skips only video-frame holds. Past a caller's `timeoutMs` it throws, naming what is pending. */
+export async function waitForSeekCompletion(
+  options?: { videoFrames?: boolean; timeoutMs?: number; offScreenCopies?: boolean },
+  needsCopy?: NeedsCopy,
+): Promise<void> {
+  const awaited = () =>
+    pendingForTimeline(needsCopy, options?.offScreenCopies === false).filter(
+      ([, { hold }]) => options?.videoFrames !== false || hold !== "video-frame",
+    );
+  const timeoutMs = options?.timeoutMs;
+  const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
   _activeCompletionBarriers += 1;
   let failed = _pendingFailure;
   try {
     // Let concurrently started barriers snapshot the same retained failure
     // before either one consumes it.
     await Promise.resolve();
-    while (_pendingCompletions.size > 0) {
-      const results = await Promise.all([..._pendingCompletions]);
+    for (let pending = awaited(); pending.length > 0; pending = awaited()) {
+      // Holds that keep arriving past the deadline must not outrun it.
+      const results =
+        deadline === undefined || Date.now() < deadline
+          ? await settledBy(
+              pending.map(([completion]) => completion),
+              deadline,
+            )
+          : null;
+      if (results === "dropped") return;
+      if (!results) {
+        const holds = [...new Set(awaited().map(([, { hold }]) => hold))].join(", ");
+        throw Object.assign(
+          new Error(`seek did not settle within ${timeoutMs} ms: still waiting on ${holds}`),
+          { name: "SeekNotSettledError" },
+        );
+      }
       const rejected = results.find((result) => result.status === "rejected");
       if (failed === undefined && rejected?.status === "rejected") {
         failed = { reason: rejected.reason };
@@ -113,10 +227,15 @@ export async function waitForSeekCompletion(): Promise<void> {
   }
 }
 
+/** Forgets a torn-down composition's seek waits and releases whoever awaits them. */
+export function dropPendingSeeks(): void {
+  _lastDispatchedTime = -1;
+  _pendingCompletions = new Map();
+  _pendingFailure = undefined;
+  for (const release of releaseOnDrop) release();
+}
+
 /** Reset internal state — used in tests to prevent cross-test contamination. */
 export function resetSeekDispatchState(): void {
-  _lastDispatchedTime = -1;
-  _pendingCompletions = new Set();
-  _pendingFailure = undefined;
-  _activeCompletionBarriers = 0;
+  dropPendingSeeks();
 }

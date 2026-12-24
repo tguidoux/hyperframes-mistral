@@ -1,15 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 
 import {
@@ -18,16 +23,23 @@ import {
   SCHEMA_PREFIX,
   cacheEntryDirName,
   computeCacheKey,
+  createCacheLease,
   ensureCacheEntryDir,
   gcExtractionCache,
   lookupCacheEntry,
   markCacheEntryComplete,
-  partialCacheEntryDir,
+  createPartialCacheEntryDir,
+  createPartialDir,
+  privateCacheRoot,
   publishCacheEntry,
+  readContentSha256,
   readKeyStat,
   rehydrateCacheEntry,
+  touchCacheDir,
   type CacheKeyInput,
 } from "./extractionCache.js";
+import { defaultExtractCacheDir } from "../config.js";
+import { processOwnerRecord } from "../utils/processOwner.js";
 
 const keyFor = (videoPath: string, overrides: Partial<CacheKeyInput> = {}): CacheKeyInput => {
   const stat = readKeyStat(videoPath);
@@ -57,15 +69,14 @@ function removeCacheRoot(tmpRoot: string): void {
 
 /** Create and populate a partial dir for `entry` with one frame file. */
 function seedPartialDir(entry: { dir: string; keyHash: string }, frameContent: string): string {
-  const partialDir = partialCacheEntryDir(entry);
-  mkdirSync(partialDir, { recursive: true });
+  const partialDir = createPartialCacheEntryDir(entry);
   writeFileSync(join(partialDir, "frame_00001.jpg"), frameContent, "utf-8");
   return partialDir;
 }
 
 describe("extractionCache constants", () => {
-  it("exposes the v4 schema prefix", () => {
-    expect(SCHEMA_PREFIX).toBe("hfcache-v4-");
+  it("exposes the v12 schema prefix", () => {
+    expect(SCHEMA_PREFIX).toBe("hfcache-v12-");
   });
 
   it("exposes the frame filename prefix shared with the extractor", () => {
@@ -136,6 +147,34 @@ describe("computeCacheKey", () => {
   it("produces a 64-char hex SHA-256 digest", () => {
     const key = computeCacheKey(base(sourceFile));
     expect(key).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("keys a path-keyed source exactly as before content keys existed", () => {
+    const input = base(sourceFile);
+    const legacyBlob = JSON.stringify({
+      p: input.videoPath,
+      m: input.mtimeMs,
+      s: input.size,
+      ms: 0,
+      d: 3,
+      f: "30",
+      fmt: "jpg",
+    });
+    expect(computeCacheKey(input)).toBe(createHash("sha256").update(legacyBlob).digest("hex"));
+  });
+
+  it("keys a content-addressed source by its bytes, not its path or mtime", () => {
+    const moved = join(tmpRoot, "moved.mp4");
+    writeFileSync(moved, "fake-video-bytes", "utf-8");
+    const original = computeCacheKey({ ...base(sourceFile), contentSha256: "a1" });
+    expect(computeCacheKey({ ...base(moved), mtimeMs: 1, contentSha256: "a1" })).toBe(original);
+    expect(computeCacheKey({ ...base(sourceFile), contentSha256: "b2" })).not.toBe(original);
+  });
+
+  it("hashes a file's bytes for its content key, or skips the cache when unreadable", async () => {
+    const expected = createHash("sha256").update("fake-video-bytes").digest("hex");
+    expect(await readContentSha256(sourceFile)).toBe(expected);
+    expect(await readContentSha256(join(tmpRoot, "missing.mp4"))).toBeNull();
   });
 
   it("changes when path changes (moved files re-extract)", () => {
@@ -255,6 +294,19 @@ describe("lookupCacheEntry / markCacheEntryComplete", () => {
     expect(lookup.entry.dir).toBe(join(tmpRoot, `${SCHEMA_PREFIX}${keyHash.slice(0, 16)}`));
   });
 
+  it("does not reuse a complete v6 entry, whose VFR frames were sampled by packet duration", () => {
+    const input = base(sourceFile);
+    const keyHash = computeCacheKey(input);
+    const staleV6Dir = join(tmpRoot, `hfcache-v6-${keyHash.slice(0, 16)}`);
+    mkdirSync(staleV6Dir, { recursive: true });
+    writeFileSync(join(staleV6Dir, "frame_00001.jpg"), "old", "utf-8");
+    writeFileSync(join(staleV6Dir, COMPLETE_SENTINEL), "", "utf-8");
+
+    const lookup = lookupCacheEntry(tmpRoot, input);
+    expect(lookup.hit).toBe(false);
+    expect(lookup.entry.dir).toBe(join(tmpRoot, `${SCHEMA_PREFIX}${keyHash.slice(0, 16)}`));
+  });
+
   it("misses on an empty cache root", () => {
     const lookup = lookupCacheEntry(tmpRoot, base(sourceFile));
     expect(lookup.hit).toBe(false);
@@ -339,7 +391,7 @@ describe("publishCacheEntry", () => {
     const cacheEntry = entry();
     const partialDir = seedPartialDir(cacheEntry, "frame");
 
-    const result = publishCacheEntry(cacheEntry, partialDir);
+    const result = publishCacheEntry(cacheEntry, partialDir, 1);
 
     expect(result).toEqual({ dir: cacheEntry.dir, published: true });
     expect(existsSync(partialDir)).toBe(false);
@@ -355,7 +407,7 @@ describe("publishCacheEntry", () => {
 
     const partialDir = seedPartialDir(cacheEntry, "loser");
 
-    const result = publishCacheEntry(cacheEntry, partialDir);
+    const result = publishCacheEntry(cacheEntry, partialDir, 1);
 
     expect(result).toEqual({ dir: cacheEntry.dir, published: true });
     expect(existsSync(partialDir)).toBe(false);
@@ -370,12 +422,75 @@ describe("publishCacheEntry", () => {
 
     const partialDir = seedPartialDir(cacheEntry, "fresh");
 
-    const result = publishCacheEntry(cacheEntry, partialDir);
+    const result = publishCacheEntry(cacheEntry, partialDir, 1);
 
     expect(result).toEqual({ dir: cacheEntry.dir, published: true });
     expect(existsSync(partialDir)).toBe(false);
     expect(statSync(join(cacheEntry.dir, "frame_00001.jpg")).size).toBe("fresh".length);
     expect(existsSync(join(cacheEntry.dir, COMPLETE_SENTINEL))).toBe(true);
+  });
+
+  it("replaces a sentineled winner whose frames are gone instead of discarding fresh frames", () => {
+    const cacheEntry = entry();
+    ensureCacheEntryDir(cacheEntry);
+    markCacheEntryComplete(cacheEntry);
+    expect(lookupCacheEntry(tmpRoot, keyFor(sourceFile)).hit).toBe(false);
+    const partialDir = seedPartialDir(cacheEntry, "fresh");
+
+    const result = publishCacheEntry(cacheEntry, partialDir, 1);
+
+    expect(result).toEqual({ dir: cacheEntry.dir, published: true });
+    expect(existsSync(partialDir)).toBe(false);
+    expect(lookupCacheEntry(tmpRoot, keyFor(sourceFile)).hit).toBe(true);
+    expect(statSync(join(cacheEntry.dir, "frame_00001.jpg")).size).toBe("fresh".length);
+  });
+
+  it.each([
+    ["fewer", 2],
+    ["more", 0],
+  ])("does not publish a partial directory holding %s frames than its writer made", (_, made) => {
+    const cacheEntry = entry();
+    const partialDir = seedPartialDir(cacheEntry, "frame");
+
+    const result = publishCacheEntry(cacheEntry, partialDir, made);
+
+    expect(result).toEqual({ dir: partialDir, published: false });
+    expect(existsSync(cacheEntry.dir)).toBe(false);
+    expect(existsSync(join(partialDir, COMPLETE_SENTINEL))).toBe(false);
+  });
+});
+
+describe("createPartialDir", () => {
+  let tmpRoot: string;
+
+  beforeEach(() => {
+    ({ tmpRoot } = makeCacheRoot());
+  });
+
+  afterEach(() => {
+    removeCacheRoot(tmpRoot);
+  });
+
+  it("creates a new empty directory per call under a name the aged-partial sweep matches", () => {
+    const first = createPartialDir(tmpRoot, "__superset-0");
+    const second = createPartialDir(tmpRoot, "__superset-0");
+
+    expect(first).not.toBe(second);
+    for (const dir of [first, second]) {
+      expect(readdirSync(dir)).toEqual([]);
+      expect(basename(dir)).toMatch(
+        new RegExp(`^__superset-0\\.partial-${process.pid}-[A-Za-z0-9]{6}$`),
+      );
+    }
+  });
+
+  it("leaves another writer's directory of the same group in place", () => {
+    const other = createPartialDir(tmpRoot, "__superset-0");
+    writeFileSync(join(other, "frame_00001.jpg"), "other", "utf-8");
+
+    createPartialDir(tmpRoot, "__superset-0");
+
+    expect(readFileSync(join(other, "frame_00001.jpg"), "utf-8")).toBe("other");
   });
 });
 
@@ -415,6 +530,19 @@ describe("gcExtractionCache", () => {
     expect(stats.evictedEntries).toBe(1);
   });
 
+  it("counts the same evictions in a dry run and removes nothing", () => {
+    const old = makeEntry("old", 60, 120_000);
+    const young = makeEntry("young", 60, 1_000);
+    const options = { maxBytes: 0, minAgeMs: 60_000 };
+
+    const planned = gcExtractionCache(tmpRoot, { ...options, dryRun: true });
+    expect(existsSync(old)).toBe(true);
+    expect(gcExtractionCache(tmpRoot, options)).toEqual(planned);
+    expect(planned.evictedEntries).toBe(1);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(young)).toBe(true);
+  });
+
   it("evicts oldest complete entries first until under maxBytes while respecting minAge", () => {
     const oldest = makeEntry("oldest", 60, 120_000);
     const middle = makeEntry("middle", 60, 90_000);
@@ -441,6 +569,23 @@ describe("gcExtractionCache", () => {
     expect(existsSync(freshPartial)).toBe(true);
   });
 
+  // A render still writing into its own (unpublished) partial dir depends on
+  // it exactly like a symlinked complete entry does. The aged-partial check
+  // reads the DIRECTORY's own mtime, not any sentinel — touchCacheDir must
+  // renew that too, or a long-lived partial dir is just as vulnerable to a
+  // concurrent GC sweep as an untouched complete entry.
+  it("touchCacheDir renews a partial directory's own mtime so a live writer survives the aged-partial sweep", () => {
+    const dependedOnPartial = join(tmpRoot, `${SCHEMA_PREFIX}ghi.partial-1234-cafef00d`);
+    mkdirSync(dependedOnPartial, { recursive: true });
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(dependedOnPartial, old, old);
+
+    touchCacheDir(dependedOnPartial);
+    gcExtractionCache(tmpRoot, { maxBytes: 1_000_000, minAgeMs: 60_000 });
+
+    expect(existsSync(dependedOnPartial)).toBe(true);
+  });
+
   it("ignores non-cache-prefix directories under the same root", () => {
     const animatedGif = join(tmpRoot, "animated-gif");
     mkdirSync(animatedGif, { recursive: true });
@@ -457,5 +602,170 @@ describe("gcExtractionCache", () => {
     expect(() =>
       gcExtractionCache(join(tmpRoot, "missing"), { maxBytes: 1, minAgeMs: 60_000 }),
     ).not.toThrow();
+  });
+
+  // A render can keep reading an entry long after the one-time touch its
+  // cache-hit lookup performed. touchCacheDir is how a live reader proves the
+  // entry is still in use — without it, an in-use entry idle past minAge is
+  // indistinguishable from an abandoned one and gets swept like `oldest` above.
+  it("touchCacheDir renews an entry's LRU clock so a live dependent survives the sweep", () => {
+    const dependedOnDir = makeEntry("depended-on", 60, 120_000);
+
+    touchCacheDir(dependedOnDir);
+    gcExtractionCache(tmpRoot, { maxBytes: 1, minAgeMs: 60_000 });
+
+    expect(existsSync(dependedOnDir)).toBe(true);
+  });
+});
+
+describe("cache lease", () => {
+  const HOUR = 60 * 60 * 1000;
+  const sweepAll = () => gcExtractionCache(tmpRoot, { maxBytes: 0, minAgeMs: HOUR });
+  let tmpRoot: string;
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), "hf-extract-cache-lease-test-"));
+  });
+
+  afterEach(() => {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  function agedEntry(name: string): string {
+    const dir = join(tmpRoot, `${SCHEMA_PREFIX}${name}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "frame_00001.jpg"), "frame", "utf-8");
+    markCacheEntryComplete({ dir, keyHash: name.padEnd(64, "0") });
+    const old = new Date(Date.now() - 2 * HOUR);
+    utimesSync(join(dir, COMPLETE_SENTINEL), old, old);
+    utimesSync(dir, old, old);
+    return dir;
+  }
+
+  it("keeps an entry a running render holds, however long ago it was last touched", () => {
+    const held = agedEntry("held");
+    const free = agedEntry("free");
+    const lease = createCacheLease();
+    lease.hold(held);
+
+    sweepAll();
+    expect(existsSync(join(held, "frame_00001.jpg"))).toBe(true);
+    expect(existsSync(free)).toBe(false);
+
+    lease.release();
+    expect(readdirSync(tmpRoot).some((name) => name.includes(".hold-"))).toBe(false);
+    sweepAll();
+    expect(existsSync(held)).toBe(false);
+  });
+
+  it("keeps a held partial directory past the aged-partial sweep", () => {
+    const partial = join(tmpRoot, `${SCHEMA_PREFIX}abc.partial-${process.pid}-deadbeef`);
+    mkdirSync(partial);
+    const old = new Date(Date.now() - 2 * HOUR);
+    utimesSync(partial, old, old);
+    const lease = createCacheLease();
+    lease.hold(partial);
+
+    sweepAll();
+    expect(existsSync(partial)).toBe(true);
+    lease.release();
+  });
+
+  it("keeps the hold while another render in the same process still holds the entry", () => {
+    const shared = agedEntry("shared");
+    const first = createCacheLease();
+    const second = createCacheLease();
+    first.hold(shared);
+    second.hold(shared);
+
+    first.release();
+    sweepAll();
+    expect(existsSync(shared)).toBe(true);
+
+    second.release();
+    sweepAll();
+    expect(existsSync(shared)).toBe(false);
+  });
+
+  it("takes no hold after the render released its lease", () => {
+    const late = agedEntry("late");
+    const lease = createCacheLease();
+    lease.release();
+    lease.hold(late);
+
+    expect(readdirSync(tmpRoot).some((name) => name.includes(".hold-"))).toBe(false);
+    sweepAll();
+    expect(existsSync(late)).toBe(false);
+  });
+
+  it("drops the hold of a process that has exited, and the entry with it", () => {
+    const orphaned = agedEntry("orphaned");
+    const exited = spawnSync(process.execPath, ["-e", ""]).pid;
+    const holdFile = `${orphaned}.hold-${exited}`;
+    writeFileSync(holdFile, JSON.stringify({ ...processOwnerRecord(), pid: exited }));
+
+    sweepAll();
+    expect(existsSync(orphaned)).toBe(false);
+    expect(existsSync(holdFile)).toBe(false);
+  });
+
+  it("leaves a hold it cannot read to the age guard alone", () => {
+    const unreadable = agedEntry("unreadable");
+    const holdFile = `${unreadable}.hold-1`;
+    writeFileSync(holdFile, "not json");
+
+    sweepAll();
+    expect(existsSync(unreadable)).toBe(false);
+    expect(existsSync(holdFile)).toBe(true);
+  });
+});
+
+describe.skipIf(process.getuid === undefined)("privateCacheRoot", () => {
+  const savedTmpdir = process.env.TMPDIR;
+  let sharedTmp: string;
+  beforeEach(() => {
+    sharedTmp = mkdtempSync(join(tmpdir(), "hf-shared-tmp-"));
+    process.env.TMPDIR = sharedTmp;
+  });
+  afterEach(() => {
+    if (savedTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmpdir;
+    rmSync(sharedTmp, { recursive: true, force: true });
+  });
+  const uid = () => process.getuid!();
+
+  it("creates the default root closed to other users", () => {
+    const root = defaultExtractCacheDir();
+    expect(privateCacheRoot(root)).toBe(root);
+    expect(statSync(root).mode & 0o777).toBe(0o700);
+  });
+
+  it("closes an existing default root of this user and keeps its entries", () => {
+    const root = defaultExtractCacheDir();
+    mkdirSync(join(root, "hfcache-entry"), { recursive: true, mode: 0o755 });
+    chmodSync(root, 0o755);
+    expect(privateCacheRoot(root)).toBe(root);
+    expect(statSync(root).mode & 0o777).toBe(0o700);
+    expect(existsSync(join(root, "hfcache-entry"))).toBe(true);
+  });
+
+  it("refuses a default root owned by another user", () => {
+    const root = defaultExtractCacheDir();
+    mkdirSync(root, { mode: 0o777 });
+    expect(privateCacheRoot(root, uid() + 1)).toBeUndefined();
+  });
+
+  it("refuses a default root that is a link to another directory", () => {
+    const elsewhere = mkdtempSync(join(sharedTmp, "elsewhere-"));
+    symlinkSync(elsewhere, defaultExtractCacheDir());
+    expect(privateCacheRoot(defaultExtractCacheDir())).toBeUndefined();
+  });
+
+  it("leaves a configured root as it is", () => {
+    const configured = join(sharedTmp, "team-cache");
+    mkdirSync(configured, { mode: 0o775 });
+    chmodSync(configured, 0o775);
+    expect(privateCacheRoot(configured, uid() + 1)).toBe(configured);
+    expect(statSync(configured).mode & 0o777).toBe(0o775);
   });
 });

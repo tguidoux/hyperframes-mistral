@@ -1,20 +1,21 @@
 // @vitest-environment happy-dom
 import { act, createElement, useRef } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GsapAnimation } from "@hyperframes/core/gsap-parser";
 import type { DomEditSelection } from "../components/editor/domEditingTypes";
 import {
   applyArcKeyframeAtPlayhead,
   animatedProps,
-  buildExtendedKeyframes,
   isPlayheadWithinTween,
   promoteSetToKeyframes,
   resolveNewTweenRange,
   useEnableKeyframes,
   type EnableKeyframesSession,
 } from "./useEnableKeyframes";
+import { buildExtendedKeyframes } from "./gsapDragPositionCommit";
 import { usePlayerStore } from "../player/store/playerStore";
+import { isPreviewChanging } from "../player/previewReloading";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -109,17 +110,11 @@ describe("isPlayheadWithinTween", () => {
     expect(isPlayheadWithinTween(anim({ position: "+=1" }), 99)).toBe(true);
   });
 
-  // The toolbar's "extends animation" tooltip has to agree with what the edit
-  // paths do. Those span a duration-less tween across its clip, so answering
-  // from GSAP's 0.5s default reported the playhead outside a window the click
-  // then treated as clip-wide.
-  it("spans the clip for a duration-less tween when given the selection", () => {
+  it("uses the window GSAP plays a duration-less tween in, not its clip", () => {
     const durationless = anim({ position: 0 });
-    const selection = { dataAttributes: { duration: "16" } } as unknown as DomEditSelection;
 
+    expect(isPlayheadWithinTween(durationless, 0.4)).toBe(true);
     expect(isPlayheadWithinTween(durationless, 5)).toBe(false);
-    expect(isPlayheadWithinTween(durationless, 5, selection)).toBe(true);
-    expect(isPlayheadWithinTween(durationless, 20, selection)).toBe(false);
   });
 });
 
@@ -238,6 +233,7 @@ describe("applyArcKeyframeAtPlayhead", () => {
     id: "#el-to-0-position",
     position: 0,
     duration: 10,
+    ease: "none",
     keyframes: {
       format: "object-array",
       keyframes: [
@@ -314,12 +310,12 @@ describe("applyArcKeyframeAtPlayhead", () => {
         ],
         ease: "none",
       },
-      { label: "Add keyframe", softReload: true },
+      { label: "Add keyframe", softReload: true, keyframeAction: "add" },
     );
   });
 
-  it("uses the owning clip duration when an arc omits its outer duration", async () => {
-    const fixture = arcFixture(25, 25);
+  it("extends a duration-less arc to a later playhead, keeping the other nodes' times", async () => {
+    const fixture = arcFixture(100, 0);
     const durationlessArc = { ...arcAnim, duration: undefined };
 
     await applyArcKeyframeAtPlayhead(
@@ -330,13 +326,23 @@ describe("applyArcKeyframeAtPlayhead", () => {
       fixture.iframe,
     );
 
+    // GSAP plays it 0-0.5 s, so the nodes stay at 0, 0.25 and 0.5 s.
     expect(fixture.commitMutation).toHaveBeenCalledWith(
-      expect.objectContaining({
+      {
         type: "replace-with-keyframes",
-        duration: 10,
-        keyframes: expect.arrayContaining([{ percentage: 25, properties: { x: 25, y: 25 } }]),
-      }),
-      { label: "Add keyframe", softReload: true },
+        animationId: arcAnim.id,
+        targetSelector: "#el",
+        position: 0,
+        duration: 2.5,
+        keyframes: [
+          { percentage: 0, properties: { x: 0, y: 0 } },
+          { percentage: 10, properties: { x: 50, y: 50 } },
+          { percentage: 20, properties: { x: 100, y: 0 } },
+          { percentage: 100, properties: { x: 100, y: 0 } },
+        ],
+        ease: "none",
+      },
+      { label: "Add keyframe", softReload: true, keyframeAction: "add" },
     );
   });
 });
@@ -378,7 +384,10 @@ function makeElementSelection(): DomEditSelection {
   } as DomEditSelection;
 }
 
-function stubFlatTweenConversion(id: string): {
+function stubFlatTweenConversion(
+  id: string,
+  easeEach?: string,
+): {
   flat: GsapAnimation;
   converted: GsapAnimation;
 } {
@@ -393,6 +402,7 @@ function stubFlatTweenConversion(id: string): {
         { percentage: 0, properties: { x: 0 } },
         { percentage: 100, properties: { x: 10 } },
       ],
+      ...(easeEach && { easeEach }),
     },
   });
   flatTweenResponses(flat, converted);
@@ -400,6 +410,10 @@ function stubFlatTweenConversion(id: string): {
 }
 
 describe("useEnableKeyframes — flat tween transaction", () => {
+  beforeEach(() => {
+    usePlayerStore.setState({ timelineProjectId: "test-project", previewBooted: true });
+  });
+
   it("skips the convert reload and coalesces an outside-range terminal soft reload", async () => {
     window.location.hash = "#/project/test-project";
     usePlayerStore.setState({ currentTime: 3 });
@@ -431,6 +445,33 @@ describe("useEnableKeyframes — flat tween transaction", () => {
       coalesceKey: convertOptions?.coalesceKey,
     });
     expect(convertOptions?.coalesceKey).toEqual(expect.any(String));
+  });
+
+  it("keeps the converted tween's easeEach when it extends it to the playhead", async () => {
+    window.location.hash = "#/project/test-project";
+    usePlayerStore.setState({ currentTime: 3 });
+    const { flat } = stubFlatTweenConversion("flat-1", "none");
+    const commitMutation = vi.fn(async () => undefined);
+    const enable = renderEnableKeyframes({
+      domEditSelection: makeElementSelection(),
+      selectedGsapAnimations: [flat],
+      previewIframeRef: {
+        current: {
+          contentWindow: { gsap: { getProperty: () => 10 } },
+        } as unknown as HTMLIFrameElement,
+      },
+      handleGsapAddAnimation: vi.fn(),
+      handleGsapConvertToKeyframes: vi.fn(async () => undefined),
+      handleGsapRemoveKeyframe: vi.fn(),
+      commitMutation,
+    });
+
+    await act(async () => enable());
+
+    expect(commitMutation.mock.calls[0]?.[0]).toMatchObject({
+      type: "replace-with-keyframes",
+      easeEach: "none",
+    });
   });
 
   it("passes the convert coalesce key to an inside-range batch edit", async () => {
@@ -468,6 +509,10 @@ describe("useEnableKeyframes — flat tween transaction", () => {
 });
 
 describe("useEnableKeyframes — new tween on a class-only element", () => {
+  beforeEach(() => {
+    usePlayerStore.setState({ timelineProjectId: "test-project", previewBooted: true });
+  });
+
   it("targets the selected sibling alone, not every element sharing its class", async () => {
     window.location.hash = "#/project/test-project";
     usePlayerStore.setState({ currentTime: 1 });
@@ -508,5 +553,67 @@ describe("useEnableKeyframes — new tween on a class-only element", () => {
     expect(mutation?.targetSelector).toBeTruthy();
     expect(document.querySelectorAll(mutation.targetSelector)).toHaveLength(1);
     expect(document.querySelector(mutation.targetSelector)).toBe(groups[3]);
+  });
+});
+
+describe("useEnableKeyframes — a canvas press while the keyframe is being added", () => {
+  function pressWhileAdding(
+    read: Promise<Response>,
+    commitMutation: EnableKeyframesSession["commitMutation"],
+  ) {
+    window.location.hash = "#/project/press-while-adding";
+    usePlayerStore.setState({
+      timelineProjectId: "press-while-adding",
+      previewBooted: true,
+      currentTime: 1,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => read),
+    );
+    return renderEnableKeyframes({
+      domEditSelection: makeElementSelection(),
+      selectedGsapAnimations: [],
+      previewIframeRef: {
+        current: {
+          contentWindow: { gsap: { getProperty: () => 10 } },
+        } as unknown as HTMLIFrameElement,
+      },
+      handleGsapAddAnimation: vi.fn(),
+      handleGsapConvertToKeyframes: vi.fn(),
+      handleGsapRemoveKeyframe: vi.fn(),
+      commitMutation,
+    });
+  }
+  const noAnimations = { ok: true, json: async () => ({ animations: [] }) } as Response;
+
+  // fails without the fix: a drag pressed while Studio was still reading the element's animations started on the plain
+  // element, saved as a plain move the new keyframes override, and its edit was lost (edit bench seqfastkeys, 209 px).
+  it("holds the press from the click until the keyframe is written", async () => {
+    let answer: (response: Response) => void = () => {};
+    const read = new Promise<Response>((resolve) => (answer = resolve));
+    const heldAtWrite: boolean[] = [];
+    const adding = pressWhileAdding(
+      read,
+      vi.fn(async () => void heldAtWrite.push(isPreviewChanging())),
+    )();
+    expect(isPreviewChanging(), "while the animations are read").toBe(true);
+
+    await act(async () => {
+      answer(noAnimations);
+      await adding;
+    });
+    expect(heldAtWrite, "through the write").toEqual([true]);
+    expect(isPreviewChanging(), "once it is written").toBe(false);
+  });
+
+  it.each([
+    ["the read fails", () => Promise.reject(new Error("offline")), async () => {}],
+    ["the write fails", async () => noAnimations, async () => Promise.reject(new Error("refused"))],
+  ])("lets the press go when %s", async (_, read, write) => {
+    const adding = pressWhileAdding(read(), vi.fn(write))();
+    expect(isPreviewChanging()).toBe(true);
+    await act(async () => void (await adding.catch(() => {})));
+    expect(isPreviewChanging()).toBe(false);
   });
 });

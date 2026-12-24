@@ -39,7 +39,7 @@ import { arch, platform, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer-core";
-import { resolveChromeExecutable } from "./chrome-executable.mjs";
+import { resolveChromeExecutable, screenshotInPlace } from "./chrome-executable.mjs";
 
 const E2E_DIR = dirname(fileURLToPath(import.meta.url));
 const STUDIO_DIR = resolve(E2E_DIR, "../..");
@@ -267,7 +267,7 @@ async function savePreviewScreenshot(page, name) {
   });
   const element = handle.asElement();
   assert(element, "Could not find the Studio preview iframe");
-  await element.screenshot({ path: join(EVIDENCE_DIR, name) });
+  await screenshotInPlace(element, { path: join(EVIDENCE_DIR, name) });
   await handle.dispose();
 }
 
@@ -278,7 +278,7 @@ async function capturePreviewHash(page) {
   });
   const element = handle.asElement();
   assert(element, "Could not find the Studio preview iframe");
-  const bytes = await element.screenshot({ type: "png" });
+  const bytes = await screenshotInPlace(element, { type: "png" });
   await handle.dispose();
   return sha256(bytes);
 }
@@ -344,16 +344,16 @@ async function fetchImage(url, evidenceName, expectedContentType = null) {
 async function findMountedThumbnailUrl(page, sourceFile, previous = null) {
   await page.waitForFunction(
     ({ source, old }) =>
-      [...document.querySelectorAll('#sidebar-panel-compositions img[src*="/thumbnail/"]')].some(
+      [...document.querySelectorAll('.hf-dock img[src*="/thumbnail/"]')].some(
         (image) => image.src.includes(source) && (!old || image.src !== old),
       ),
     { timeout: RENDER_TIMEOUT_MS },
     { source: sourceFile, old: previous },
   );
   return page.evaluate((source) => {
-    const image = [
-      ...document.querySelectorAll('#sidebar-panel-compositions img[src*="/thumbnail/"]'),
-    ].find((candidate) => candidate.src.includes(source));
+    const image = [...document.querySelectorAll('.hf-dock img[src*="/thumbnail/"]')].find(
+      (candidate) => candidate.src.includes(source),
+    );
     return image?.src ?? null;
   }, sourceFile);
 }

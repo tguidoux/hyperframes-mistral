@@ -1,8 +1,14 @@
-import type { RuntimeSeekOptions, RuntimeTimelineMessage, RuntimeTimelineLike } from "./types";
-import type { RuntimeColorGradingApi } from "./colorGrading";
+import type {
+  RuntimeTimelineChildLike,
+  RuntimeTimelineMessage,
+  RuntimeTimelineLike,
+  SceneAnimation,
+} from "./types";
 import type { HyperframePickerApi } from "../inline-scripts/pickerApi";
 import type { PlayerAPI } from "../core.types";
 import type { ClipTree } from "./clipTree";
+import type { RuntimeGifFinding } from "./runtimeGif";
+import type { SvgSelectorAliases } from "../compiler/svgSelectorAliases";
 
 type ThreeClockLike = {
   elapsedTime: number;
@@ -28,9 +34,14 @@ type ThreeLike = {
 
 declare global {
   interface Window {
+    __hfHasFrameSources?: () => boolean;
     __timelines: Record<string, RuntimeTimelineLike>;
     __player?: PlayerAPI;
     __hyperframes?: {
+      registerFrameSource: typeof import("./frameSources").registerFrameSource;
+      createFilmBridge: typeof import("./filmBridge").createFilmBridge;
+      /** A path the calling composition wrote relative to its own file, as a URL the page can load. */
+      assetUrl?: (path: string) => string;
       registerRuntimeDataHandler?: (
         channel: string,
         handler: (payload: unknown) => void,
@@ -41,15 +52,20 @@ declare global {
     };
     __clipManifest?: RuntimeTimelineMessage;
     __clipTree?: ClipTree;
-    __hf?: {
-      colorGrading?: RuntimeColorGradingApi;
-      onSwallowed?: (label: string, err: unknown) => void;
-      seek?: (timeSeconds: number, options?: RuntimeSeekOptions) => void;
-      duration?: number;
-    };
+    __hfSvgSelectorAliases?: SvgSelectorAliases;
     __playerReady?: boolean;
     __renderReady?: boolean;
+    /** Set when start-up or the render-ready publish threw; readiness waits fail with it instead of seeking. */
+    __hfStartupError?: string;
+    /** The rejected `buildReady` key, the startup error it recorded (a later startup error no longer equals `message`), and the other keys unsettled then. */
+    __hfBuildReadyRejection?: { key: string; message: string; pending: string[] };
     __hfRuntimeTeardown?: (() => void) | null;
+    /** What each composition's scripts started on gsap's global timeline, by composition id. */
+    __hfSceneAnimations?: Record<string, SceneAnimation[]> | null;
+    /** Swap edited scenes from a rebuilt preview document; refuses before changing anything when it cannot. */
+    __hfSwapScenes?: (html: string, signal?: AbortSignal) => Promise<void>;
+    __hfHoldScenes?: (names: string[], holder?: string) => Promise<void>;
+    __hfParkedSceneMarkup?: (placeholder: Element) => Element | null;
     __HF_EXPORT_RENDER_SEEK_CONFIG?: {
       mode?: string;
       diagnostics?: boolean;
@@ -61,6 +77,9 @@ declare global {
       owner?: string;
     };
     __HF_PARITY_MODE?: boolean;
+    /** Set by still-capture pages: seeks replay skipped frames at the composition fps, as a render does. */
+    __HF_REPLAY_SKIPPED_FRAMES?: boolean;
+
     /** Legacy debug-only fps hint. Render-mode runtime fps uses __HF_EXPORT_RENDER_SEEK_CONFIG.fps. */
     __HF_FPS?: number;
     __HF_MAX_DURATION_SEC?: number;
@@ -83,23 +102,38 @@ declare global {
     __hfReseekGpu?: (time: number) => void;
     /**
      * Await GPU work registered synchronously by `hf-seek` listeners through
-     * `event.detail.waitUntil(...)`.
+     * `event.detail.waitUntil(...)`; `videoFrames: false` skips the video-frame holds, `offScreenCopies: false`
+     * only those of clips not shown now, which may never load.
      */
-    __hfWaitForSeekCompletion?: () => Promise<void>;
+    __hfWaitForSeekCompletion?: (options?: {
+      videoFrames?: boolean;
+      offScreenCopies?: boolean;
+      timeoutMs?: number;
+    }) => Promise<void>;
     /**
      * Canonical root-timeline start for a media element. Snapshot capture uses
      * this runtime-owned resolver so reference expressions, authored timing
      * restoration, and arbitrary composition nesting cannot drift.
      */
     __hfResolveMediaStartSeconds?: (element: Element) => number;
+    __hfRuntimeGifs?: () => Promise<RuntimeGifFinding[]>;
     __HF_PICKER_API?: HyperframePickerApi;
     gsap?: {
       timeline: (params?: { paused?: boolean }) => RuntimeTimelineLike;
+      set?: (target: Element, vars: Record<string, unknown>) => unknown;
+      config?: (vars: Record<string, unknown>) => unknown;
       parseEase?: (
         ease: string | ((progress: number) => number),
         ...args: unknown[]
       ) => ((progress: number) => number) | null;
       registerPlugin?: (plugin: unknown) => void;
+      globalTimeline?: {
+        getChildren?: (
+          nested?: boolean,
+          tweens?: boolean,
+          timelines?: boolean,
+        ) => RuntimeTimelineChildLike[];
+      };
       ticker?: {
         tick: () => void;
       };

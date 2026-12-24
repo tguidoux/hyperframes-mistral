@@ -16,7 +16,7 @@
  * flow, and captures the TRUE prior styles for its failure rollback.
  *
  * The prop MUST be wired at the call site to route through the full persist
- * path. PreviewOverlays.tsx builds the per-patch PatchTargets (the selected
+ * path. useDomEditZOrder.ts builds the per-patch PatchTargets (the selected
  * element carries its full selection identity; sibling elements are iframe DOM
  * nodes, so their id / selector are derived from the node and they share the
  * selection's sourceFile) and forwards them to handleDomZIndexReorderCommit.
@@ -26,14 +26,16 @@
 import { memo } from "react";
 import { createPortal } from "react-dom";
 import type { DomEditSelection } from "./domEditing";
+import { keyHint, useStudioKeys } from "../../player/components/studioShortcuts";
 import { useContextMenuDismiss } from "../../hooks/useContextMenuDismiss";
 import {
   isZOrderActionEnabled,
-  resolveCrossedNeighbor,
-  resolveZOrderChange,
+  resolveZOrderStep,
   type ZOrderAction,
   type ZOrderPatch,
 } from "./canvasContextMenuZOrder";
+import { menuClasses } from "../ui/menuStyle";
+import { placeMenu, pointAnchor } from "../ui/menuPosition";
 
 interface CanvasContextMenuProps {
   /** Viewport x of the right-click event. */
@@ -153,30 +155,25 @@ export const CanvasContextMenu = memo(function CanvasContextMenu({
   // a z-write reverts on reload and Delete silently no-ops. Hide the group
   // instead. If nothing is actionable (a legacy mount with no handlers at all),
   // don't render the menu — an empty menu is itself a dead-end.
+  const keys = useStudioKeys();
   const hasZActions = Boolean(onApplyZIndex);
   const hasDelete = Boolean(onDelete);
   const hasDivider = hasZActions && hasDelete;
 
-  // Overflow correction — match ClipContextMenu approach. Only the rendered
-  // groups contribute height (keeps positioning correct when a group is hidden).
-  const menuWidth = 200;
+  // Only the rendered groups contribute height (keeps placement correct when a group is hidden).
   const menuHeight =
     8 + (hasZActions ? Z_ACTIONS.length * 28 : 0) + (hasDivider ? 1 : 0) + (hasDelete ? 28 : 0) + 8; // padding + items + divider + delete + padding
-  const overflowY = y + menuHeight - window.innerHeight;
-  const adjustedX = x + menuWidth > window.innerWidth ? x - menuWidth : x;
-  const adjustedY = overflowY > 0 ? y - overflowY - 8 : y;
+  const { left, top } = placeMenu(pointAnchor(x, y), { width: 200, height: menuHeight });
 
   const el = selection.element;
 
   function handleZAction(action: ZAction) {
     if (!onApplyZIndex) return;
-    const patches = resolveZOrderChange(el, action);
-    if (patches === null) return;
-    // Resolve the crossed neighbor BEFORE the commit path mutates live styles —
-    // both resolvers must read the same pre-change render order. Always resolved
-    // (not only for the flash): onApplyZIndex forwards it so the host can mirror
-    // the z step into a timeline lane move.
-    const crossed = resolveCrossedNeighbor(el, action);
+    // Resolved BEFORE the commit path mutates live styles. `crossed` is always
+    // resolved (not only for the flash): the host mirrors it into a lane move.
+    const step = resolveZOrderStep(el, action);
+    if (step === null) return;
+    const { patches, crossed } = step;
     // Do NOT pre-apply styles here: handleDomZIndexReorderCommit writes the
     // live z-index (and injects position:relative for static elements) in the
     // same synchronous flow, so feedback is still instant — and it must read
@@ -212,8 +209,8 @@ export const CanvasContextMenu = memo(function CanvasContextMenu({
   return createPortal(
     <div
       ref={menuRef}
-      className="fixed z-[200] bg-neutral-900 border border-neutral-700 rounded-md shadow-lg py-1 min-w-[180px]"
-      style={{ left: adjustedX, top: adjustedY }}
+      className={`${menuClasses.panel} fixed z-200 min-w-[180px]`}
+      style={{ left, top }}
       onPointerDown={stopBubble}
       onMouseDown={stopBubble}
       onClick={stopBubble}
@@ -255,12 +252,12 @@ export const CanvasContextMenu = memo(function CanvasContextMenu({
           );
         })}
 
-      {hasDivider && <div className="my-1 border-t border-neutral-700/60" />}
+      {hasDivider && <div className={menuClasses.divider} />}
 
       {hasDelete && (
         <button
           type="button"
-          className="w-full flex items-center justify-between px-3 py-1.5 text-xs text-red-400 hover:bg-neutral-800 cursor-pointer text-left"
+          className="w-full flex items-center justify-between px-3 py-1.5 text-xs text-danger-ink hover:bg-neutral-800 cursor-pointer text-left"
           onPointerDown={(e) => {
             if (e.button !== 0) return;
             e.preventDefault();
@@ -269,7 +266,9 @@ export const CanvasContextMenu = memo(function CanvasContextMenu({
           }}
         >
           <span>Delete</span>
-          <span className="text-neutral-500 text-[10px] ml-3">⌫</span>
+          <span className="text-neutral-500 text-[10px] ml-3">
+            {keyHint("deleteSelectedAlt", keys)}
+          </span>
         </button>
       )}
     </div>,
