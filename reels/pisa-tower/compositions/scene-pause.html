@@ -1,0 +1,150 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      background: #f6f5f1;
+      overflow: hidden;
+      font-family: Inter, sans-serif;
+      color: #1a1a1a;
+    }
+    .layer {
+      position: absolute;
+      inset: 0;
+    }
+    .label {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 330px;
+      text-align: center;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 30px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #6b6b6b;
+    }
+    .headline {
+      position: absolute;
+      left: 120px;
+      right: 300px;
+      top: 384px;
+      text-align: center;
+      font-weight: 900;
+      font-size: 76px;
+      letter-spacing: -0.03em;
+      line-height: 1.02;
+      color: #0a0a0a;
+    }
+    .headline .accent {
+      color: #1a7a0a;
+    }
+    .timeline-rail {
+      stroke: #d0cfcb;
+      stroke-width: 6;
+      stroke-linecap: round;
+    }
+    .timeline-progress {
+      stroke: #1a7a0a;
+      stroke-width: 6;
+      stroke-linecap: round;
+    }
+    .tick {
+      stroke: #1a1a1a;
+      stroke-width: 3;
+      stroke-linecap: round;
+    }
+    .year {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 30px;
+      fill: #6b6b6b;
+      text-anchor: middle;
+    }
+    .year-on {
+      fill: #1a7a0a;
+      font-weight: 600;
+    }
+    .grain {
+      fill: #d97706;
+      opacity: 0.85;
+    }
+    .grain-bed {
+      fill: #efe4d0;
+      stroke: #a9a59d;
+      stroke-width: 3;
+    }
+  </style>
+  <div id="root" data-composition-id="scene-pause" data-width="1080" data-height="1920">
+    <svg class="layer" id="pause-svg" viewBox="0 0 1080 1920" data-layout-ignore>
+      <!-- Sand bed that settles: grains drop and pack tighter. -->
+      <rect id="pause-bed" class="grain-bed" x="180" y="1230" width="720" height="60" rx="8" opacity="0" />
+      <g id="pause-grains"></g>
+
+      <!-- Timeline rail: 1173 → 1272 → 1372 (a century of pause). -->
+      <line id="pause-rail" class="timeline-rail" x1="180" y1="1480" x2="900" y2="1480" />
+      <line id="pause-progress" class="timeline-progress" x1="180" y1="1480" x2="180" y2="1480" />
+      <line id="pause-tick-a" class="tick" x1="180" y1="1462" x2="180" y2="1498" />
+      <line id="pause-tick-b" class="tick" x1="540" y1="1462" x2="540" y2="1498" />
+      <line id="pause-tick-c" class="tick" x1="900" y1="1462" x2="900" y2="1498" />
+      <text id="pause-year-a" class="year" x="180" y="1550">1173</text>
+      <text id="pause-year-b" class="year" x="540" y="1550">1272</text>
+      <text id="pause-year-c" class="year" x="900" y="1550">1372</text>
+      <text id="pause-note" class="year" x="540" y="1620" font-size="34" fill="#1a7a0a" opacity="0">un siècle de pause</text>
+    </svg>
+
+    <div id="pause-label" class="clip label" data-start="0" data-duration="7" data-track-index="0">
+      <div class="inner">1272 · le chantier s'arrête</div>
+    </div>
+    <div id="pause-title" class="clip headline" data-start="0" data-duration="7" data-track-index="0">
+      <div class="inner">Près d'un <span class="accent">siècle</span><br />de pause.</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    gsap.set("#pause-title .inner", { opacity: 0, y: 30 });
+    gsap.set("#pause-label .inner", { opacity: 0, y: 14 });
+    gsap.set("#pause-note", { opacity: 0 });
+
+    // Deterministic grains: a fixed grid, each grain gets a fixed seed from its index.
+    (function buildGrains() {
+      const g = document.getElementById("pause-grains");
+      let html = "";
+      let i = 0;
+      for (let row = 0; row < 3; row++) {
+        for (let col = 0; col < 18; col++) {
+          const x = 200 + col * 38 + (row % 2 ? 19 : 0);
+          const y = 1215 - row * 14;
+          const r = 6 + ((i * 7) % 5);
+          html += '<circle id="grain-' + i + '" class="grain" cx="' + x + '" cy="' + y + '" r="' + r + '" opacity="0" />';
+          i++;
+        }
+      }
+      g.innerHTML = html;
+    })();
+
+    // ── Headline and bed (0 → 1.0) ───────────────────────────────────────
+    tl.to("#pause-label .inner", { opacity: 1, y: 0, duration: 0.4, ease: "power3.out" }, 0.2);
+    tl.to("#pause-title .inner", { opacity: 1, y: 0, duration: 0.5, ease: "power3.out" }, 0.25);
+    tl.fromTo("#pause-bed", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.5, ease: "power3.out" }, 0.5);
+    tl.to("#pause-grains circle", { opacity: 1, duration: 0.4, stagger: { each: 0.012, from: "start" } }, 0.7);
+
+    // ── The century runs along the rail (1.6 → 4.6) ──────────────────────
+    tl.to("#pause-progress", { attr: { x2: 900 }, duration: 2.6, ease: "power1.inOut" }, 1.6);
+    tl.to("#pause-year-b", { fill: "#1a7a0a", fontWeight: 600, duration: 0.3 }, 2.6);
+    tl.to("#pause-year-c", { fill: "#1a7a0a", fontWeight: 600, duration: 0.3 }, 4.2);
+    tl.to("#pause-note", { opacity: 1, duration: 0.4 }, 4.3);
+    tl.to("#pause-title .inner .accent", { color: "#b45309", duration: 0.3 }, 1.8);
+
+    // ── The soil settles: grains pack down and tighten (3.0 → 5.2) ──────
+    tl.to("#pause-grains circle", { y: 26, duration: 1.6, ease: "power2.inOut", stagger: { each: 0.01, from: "center" } }, 3.0);
+    tl.to("#pause-bed", { scaleY: 0.6, svgOrigin: "540 1290", duration: 1.6, ease: "power2.inOut" }, 3.0);
+    tl.to("#pause-grains circle", { scale: 0.8, svgOrigin: "540 1230", duration: 1.2, ease: "power2.inOut" }, 3.4);
+
+    // ── Clear (6.0 → 7.0) ────────────────────────────────────────────────
+    tl.to("#pause-title .inner", { opacity: 0, y: -24, duration: 0.3, ease: "power2.in" }, 6.0);
+    tl.to("#pause-label .inner", { opacity: 0, y: -14, duration: 0.25, ease: "power2.in" }, 6.05);
+    tl.to("#pause-svg", { opacity: 0, duration: 0.5, ease: "power2.in" }, 6.5);
+    window.__timelines["scene-pause"] = tl;
+  </script>
+</template>

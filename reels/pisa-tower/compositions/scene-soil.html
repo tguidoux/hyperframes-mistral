@@ -1,0 +1,139 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      background: #f6f5f1;
+      overflow: hidden;
+      font-family: Inter, sans-serif;
+      color: #1a1a1a;
+    }
+    .layer {
+      position: absolute;
+      inset: 0;
+    }
+    .label {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 330px;
+      text-align: center;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 30px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #6b6b6b;
+    }
+    .headline {
+      position: absolute;
+      left: 120px;
+      right: 300px;
+      top: 384px;
+      text-align: center;
+      font-weight: 900;
+      font-size: 76px;
+      letter-spacing: -0.03em;
+      line-height: 1.02;
+      color: #0a0a0a;
+    }
+    .headline .accent {
+      color: #1a7a0a;
+    }
+    .tower-wall {
+      fill: #e9e7e1;
+      stroke: #a9a59d;
+      stroke-width: 3;
+    }
+    .tower-band {
+      fill: #d97706;
+      opacity: 0.85;
+    }
+    .soil {
+      stroke: #a9a59d;
+      stroke-width: 3;
+    }
+    .soil-sand {
+      fill: #efe4d0;
+    }
+    .soil-clay {
+      fill: #e2d6c2;
+    }
+    .soil-arrow {
+      fill: #1a7a0a;
+    }
+    .axis {
+      stroke: #1a1a1a;
+      stroke-width: 2;
+      stroke-dasharray: 10 12;
+      opacity: 0.35;
+    }
+  </style>
+  <div id="root" data-composition-id="scene-soil" data-width="1080" data-height="1920">
+    <svg class="layer" id="soil-svg" viewBox="0 0 1080 1920" data-layout-ignore>
+      <defs>
+        <clipPath id="soil-cut">
+          <rect x="160" y="1180" width="760" height="420" rx="16" />
+        </clipPath>
+      </defs>
+      <rect id="soil-frame" x="160" y="1180" width="760" height="420" rx="16" fill="#ffffff" stroke="#e0dfdb" stroke-width="2" />
+      <g clip-path="url(#soil-cut)">
+        <rect id="soil-clay-top" class="soil-clay soil" x="140" y="1180" width="800" height="120" />
+        <rect id="soil-sand-left" class="soil-sand soil" x="140" y="1300" width="400" height="300" />
+        <rect id="soil-sand-right" class="soil-sand soil" x="540" y="1300" width="400" height="300" />
+      </g>
+      <line id="soil-axis" class="axis" x1="540" y1="1180" x2="540" y2="1600" />
+      <g id="soil-tower" transform="translate(540 1300)">
+        <g id="soil-tower-body">
+          <rect class="tower-wall" x="-110" y="-520" width="220" height="520" rx="10" />
+          <rect class="tower-band" x="-110" y="-520" width="220" height="24" rx="10" />
+          <rect class="tower-band" x="-110" y="-390" width="220" height="20" />
+          <rect class="tower-band" x="-110" y="-260" width="220" height="20" />
+          <rect class="tower-band" x="-110" y="-130" width="220" height="20" />
+        </g>
+      </g>
+      <path id="soil-arrow-1" class="soil-arrow" d="M 700 1500 l -18 34 h 36 z" opacity="0" />
+      <path id="soil-arrow-2" class="soil-arrow" d="M 700 1540 l -18 34 h 36 z" opacity="0" />
+      <path id="soil-arrow-3" class="soil-arrow" d="M 700 1580 l -18 34 h 36 z" opacity="0" />
+    </svg>
+
+    <div id="soil-label" class="clip label" data-start="0" data-duration="5.2" data-track-index="0">
+      <div class="inner">1173 · troisième étage</div>
+    </div>
+    <div id="soil-title" class="clip headline" data-start="0" data-duration="5.2" data-track-index="0">
+      <div class="inner">Le sol<br /><span class="accent">cède</span> d'un côté.</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    gsap.set("#soil-title .inner", { opacity: 0, y: 30 });
+    gsap.set("#soil-label .inner", { opacity: 0, y: 14 });
+    gsap.set("#soil-tower-body", { rotation: 0, svgOrigin: "0 0" });
+    gsap.set("#soil-clay-top", { y: 0 });
+    gsap.set("#soil-sand-right", { scaleY: 1, svgOrigin: "540 1300" });
+    gsap.set("#soil-arrow-1, #soil-arrow-2, #soil-arrow-3", { opacity: 0, y: 0 });
+
+    // ── The cut-away frame appears (0 → 0.5) ──────────────────────────────
+    tl.fromTo("#soil-frame", { opacity: 0, scale: 0.96, svgOrigin: "540 1390" }, { opacity: 1, scale: 1, duration: 0.45, ease: "power3.out" }, 0.05);
+    tl.fromTo("#soil-clay-top, #soil-sand-left, #soil-sand-right", { opacity: 0 }, { opacity: 1, duration: 0.4, stagger: 0.08 }, 0.15);
+
+    // ── Headline (0.3 → 2.9) ─────────────────────────────────────────────
+    tl.to("#soil-label .inner", { opacity: 1, y: 0, duration: 0.4, ease: "power3.out" }, 0.3);
+    tl.to("#soil-title .inner", { opacity: 1, y: 0, duration: 0.5, ease: "power3.out" }, 0.35);
+    tl.to("#soil-title .inner .accent", { color: "#b45309", duration: 0.3 }, 1.9);
+
+    // ── The sand on the right compresses, the tower leans (1.6 → 3.4) ────
+    tl.to("#soil-sand-right", { scaleY: 0.78, svgOrigin: "540 1300", duration: 1.5, ease: "power2.inOut" }, 1.6);
+    tl.to("#soil-tower-body", { rotation: 3.5, svgOrigin: "110 0", duration: 1.5, ease: "power2.inOut" }, 1.6);
+    tl.to("#soil-arrow-1", { opacity: 1, duration: 0.25 }, 1.7);
+    tl.to("#soil-arrow-2", { opacity: 1, duration: 0.25 }, 1.95);
+    tl.to("#soil-arrow-3", { opacity: 1, duration: 0.25 }, 2.2);
+    tl.to("#soil-arrow-1, #soil-arrow-2, #soil-arrow-3", { y: 18, duration: 0.5, ease: "power2.inOut", yoyo: true, repeat: 1 }, 2.6);
+
+    // ── Clear (3.9 → 4.4) ────────────────────────────────────────────────
+    tl.to("#soil-title .inner", { opacity: 0, y: -24, duration: 0.3, ease: "power2.in" }, 3.9);
+    tl.to("#soil-label .inner", { opacity: 0, y: -14, duration: 0.25, ease: "power2.in" }, 3.95);
+    tl.to("#soil-svg", { opacity: 0, duration: 0.4, ease: "power2.in" }, 4.7);
+    window.__timelines["scene-soil"] = tl;
+  </script>
+</template>

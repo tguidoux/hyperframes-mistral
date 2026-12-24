@@ -1,0 +1,638 @@
+[
+  {
+    "id": "w0",
+    "text": "La",
+    "start": 0,
+    "end": 0.275
+  },
+  {
+    "id": "w1",
+    "text": "tour",
+    "start": 0.275,
+    "end": 0.55
+  },
+  {
+    "id": "w2",
+    "text": "de",
+    "start": 0.55,
+    "end": 0.825
+  },
+  {
+    "id": "w3",
+    "text": "Pise",
+    "start": 0.825,
+    "end": 1.1
+  },
+  {
+    "id": "w4",
+    "text": "penche",
+    "start": 1.1,
+    "end": 1.375
+  },
+  {
+    "id": "w5",
+    "text": "depuis",
+    "start": 1.375,
+    "end": 1.925
+  },
+  {
+    "id": "w6",
+    "text": "800",
+    "start": 1.925,
+    "end": 2.2
+  },
+  {
+    "id": "w7",
+    "text": "ans",
+    "start": 2.2,
+    "end": 2.475
+  },
+  {
+    "id": "w8",
+    "text": "et",
+    "start": 2.475,
+    "end": 2.75
+  },
+  {
+    "id": "w9",
+    "text": "pourtant",
+    "start": 2.75,
+    "end": 3.3
+  },
+  {
+    "id": "w10",
+    "text": "elle",
+    "start": 3.3,
+    "end": 3.575
+  },
+  {
+    "id": "w11",
+    "text": "ne",
+    "start": 3.575,
+    "end": 3.85
+  },
+  {
+    "id": "w12",
+    "text": "tombe",
+    "start": 3.85,
+    "end": 4.125
+  },
+  {
+    "id": "w13",
+    "text": "pas.",
+    "start": 4.125,
+    "end": 4.4
+  },
+  {
+    "id": "w14",
+    "text": "Pourquoi?",
+    "start": 5.3,
+    "end": 5.7
+  },
+  {
+    "id": "w15",
+    "text": "Dès",
+    "start": 6.3,
+    "end": 6.563
+  },
+  {
+    "id": "w16",
+    "text": "le",
+    "start": 6.563,
+    "end": 6.826
+  },
+  {
+    "id": "w17",
+    "text": "troisième",
+    "start": 6.826,
+    "end": 7.353
+  },
+  {
+    "id": "w18",
+    "text": "étage,",
+    "start": 7.353,
+    "end": 7.879
+  },
+  {
+    "id": "w19",
+    "text": "le",
+    "start": 7.879,
+    "end": 8.142
+  },
+  {
+    "id": "w20",
+    "text": "sol",
+    "start": 8.142,
+    "end": 8.405
+  },
+  {
+    "id": "w21",
+    "text": "sablonneux",
+    "start": 8.405,
+    "end": 9.195
+  },
+  {
+    "id": "w22",
+    "text": "cède",
+    "start": 9.195,
+    "end": 9.458
+  },
+  {
+    "id": "w23",
+    "text": "d'un",
+    "start": 9.458,
+    "end": 9.721
+  },
+  {
+    "id": "w24",
+    "text": "côté",
+    "start": 9.721,
+    "end": 9.984
+  },
+  {
+    "id": "w25",
+    "text": "et",
+    "start": 9.984,
+    "end": 10.247
+  },
+  {
+    "id": "w26",
+    "text": "la",
+    "start": 10.247,
+    "end": 10.511
+  },
+  {
+    "id": "w27",
+    "text": "tour",
+    "start": 10.511,
+    "end": 10.774
+  },
+  {
+    "id": "w28",
+    "text": "s'incline.",
+    "start": 10.774,
+    "end": 11.3
+  },
+  {
+    "id": "w29",
+    "text": "Les",
+    "start": 11.7,
+    "end": 11.875
+  },
+  {
+    "id": "w30",
+    "text": "architectes",
+    "start": 11.875,
+    "end": 12.575
+  },
+  {
+    "id": "w31",
+    "text": "compensent.",
+    "start": 12.575,
+    "end": 13.1
+  },
+  {
+    "id": "w32",
+    "text": "Ils",
+    "start": 13.6,
+    "end": 13.81
+  },
+  {
+    "id": "w33",
+    "text": "bâtissent",
+    "start": 13.81,
+    "end": 14.44
+  },
+  {
+    "id": "w34",
+    "text": "les",
+    "start": 14.44,
+    "end": 14.65
+  },
+  {
+    "id": "w35",
+    "text": "étages",
+    "start": 14.65,
+    "end": 15.28
+  },
+  {
+    "id": "w36",
+    "text": "suivants",
+    "start": 15.28,
+    "end": 15.7
+  },
+  {
+    "id": "w37",
+    "text": "plus",
+    "start": 15.7,
+    "end": 15.91
+  },
+  {
+    "id": "w38",
+    "text": "haut",
+    "start": 15.91,
+    "end": 16.12
+  },
+  {
+    "id": "w39",
+    "text": "d'un",
+    "start": 16.12,
+    "end": 16.33
+  },
+  {
+    "id": "w40",
+    "text": "côté,",
+    "start": 16.33,
+    "end": 16.54
+  },
+  {
+    "id": "w41",
+    "text": "d'où",
+    "start": 16.54,
+    "end": 16.75
+  },
+  {
+    "id": "w42",
+    "text": "cette",
+    "start": 16.75,
+    "end": 16.96
+  },
+  {
+    "id": "w43",
+    "text": "courbure",
+    "start": 16.96,
+    "end": 17.38
+  },
+  {
+    "id": "w44",
+    "text": "étrange.",
+    "start": 17.38,
+    "end": 17.8
+  },
+  {
+    "id": "w45",
+    "text": "Puis",
+    "start": 18.8,
+    "end": 19.047
+  },
+  {
+    "id": "w46",
+    "text": "le",
+    "start": 19.047,
+    "end": 19.294
+  },
+  {
+    "id": "w47",
+    "text": "chantier",
+    "start": 19.294,
+    "end": 19.788
+  },
+  {
+    "id": "w48",
+    "text": "s'arrête,",
+    "start": 19.788,
+    "end": 20.282
+  },
+  {
+    "id": "w49",
+    "text": "pendant",
+    "start": 20.282,
+    "end": 20.776
+  },
+  {
+    "id": "w50",
+    "text": "près",
+    "start": 20.776,
+    "end": 21.024
+  },
+  {
+    "id": "w51",
+    "text": "d'un",
+    "start": 21.024,
+    "end": 21.271
+  },
+  {
+    "id": "w52",
+    "text": "siècle,",
+    "start": 21.271,
+    "end": 21.518
+  },
+  {
+    "id": "w53",
+    "text": "et",
+    "start": 21.518,
+    "end": 21.765
+  },
+  {
+    "id": "w54",
+    "text": "c'est",
+    "start": 21.765,
+    "end": 22.012
+  },
+  {
+    "id": "w55",
+    "text": "ce",
+    "start": 22.012,
+    "end": 22.259
+  },
+  {
+    "id": "w56",
+    "text": "qui",
+    "start": 22.259,
+    "end": 22.506
+  },
+  {
+    "id": "w57",
+    "text": "la",
+    "start": 22.506,
+    "end": 22.753
+  },
+  {
+    "id": "w58",
+    "text": "sauve.",
+    "start": 22.753,
+    "end": 23
+  },
+  {
+    "id": "w59",
+    "text": "Le",
+    "start": 23.6,
+    "end": 23.767
+  },
+  {
+    "id": "w60",
+    "text": "sol",
+    "start": 23.767,
+    "end": 23.933
+  },
+  {
+    "id": "w61",
+    "text": "a",
+    "start": 23.933,
+    "end": 24.1
+  },
+  {
+    "id": "w62",
+    "text": "le",
+    "start": 24.1,
+    "end": 24.267
+  },
+  {
+    "id": "w63",
+    "text": "temps",
+    "start": 24.267,
+    "end": 24.433
+  },
+  {
+    "id": "w64",
+    "text": "de",
+    "start": 24.433,
+    "end": 24.6
+  },
+  {
+    "id": "w65",
+    "text": "se",
+    "start": 24.6,
+    "end": 24.767
+  },
+  {
+    "id": "w66",
+    "text": "tasser.",
+    "start": 24.767,
+    "end": 25.1
+  },
+  {
+    "id": "w67",
+    "text": "Aujourd'hui,",
+    "start": 25.5,
+    "end": 26.154
+  },
+  {
+    "id": "w68",
+    "text": "la",
+    "start": 26.154,
+    "end": 26.371
+  },
+  {
+    "id": "w69",
+    "text": "tour",
+    "start": 26.371,
+    "end": 26.589
+  },
+  {
+    "id": "w70",
+    "text": "penche",
+    "start": 26.589,
+    "end": 26.807
+  },
+  {
+    "id": "w71",
+    "text": "de",
+    "start": 26.807,
+    "end": 27.025
+  },
+  {
+    "id": "w72",
+    "text": "4",
+    "start": 27.025,
+    "end": 27.243
+  },
+  {
+    "id": "w73",
+    "text": "degrés,",
+    "start": 27.243,
+    "end": 27.679
+  },
+  {
+    "id": "w74",
+    "text": "après",
+    "start": 27.679,
+    "end": 28.114
+  },
+  {
+    "id": "w75",
+    "text": "20",
+    "start": 28.114,
+    "end": 28.332
+  },
+  {
+    "id": "w76",
+    "text": "ans",
+    "start": 28.332,
+    "end": 28.55
+  },
+  {
+    "id": "w77",
+    "text": "de",
+    "start": 28.55,
+    "end": 28.768
+  },
+  {
+    "id": "w78",
+    "text": "travaux",
+    "start": 28.768,
+    "end": 29.204
+  },
+  {
+    "id": "w79",
+    "text": "qui",
+    "start": 29.204,
+    "end": 29.421
+  },
+  {
+    "id": "w80",
+    "text": "l'ont",
+    "start": 29.421,
+    "end": 29.639
+  },
+  {
+    "id": "w81",
+    "text": "redressée",
+    "start": 29.639,
+    "end": 30.293
+  },
+  {
+    "id": "w82",
+    "text": "de",
+    "start": 30.293,
+    "end": 30.511
+  },
+  {
+    "id": "w83",
+    "text": "15",
+    "start": 30.511,
+    "end": 30.729
+  },
+  {
+    "id": "w84",
+    "text": "centimètres.",
+    "start": 30.729,
+    "end": 31.6
+  },
+  {
+    "id": "w85",
+    "text": "Elle",
+    "start": 32.3,
+    "end": 32.531
+  },
+  {
+    "id": "w86",
+    "text": "tient",
+    "start": 32.531,
+    "end": 32.763
+  },
+  {
+    "id": "w87",
+    "text": "parce",
+    "start": 32.763,
+    "end": 32.994
+  },
+  {
+    "id": "w88",
+    "text": "que",
+    "start": 32.994,
+    "end": 33.225
+  },
+  {
+    "id": "w89",
+    "text": "son",
+    "start": 33.225,
+    "end": 33.456
+  },
+  {
+    "id": "w90",
+    "text": "centre",
+    "start": 33.456,
+    "end": 33.688
+  },
+  {
+    "id": "w91",
+    "text": "de",
+    "start": 33.688,
+    "end": 33.919
+  },
+  {
+    "id": "w92",
+    "text": "gravité",
+    "start": 33.919,
+    "end": 34.381
+  },
+  {
+    "id": "w93",
+    "text": "reste",
+    "start": 34.381,
+    "end": 34.613
+  },
+  {
+    "id": "w94",
+    "text": "au-dessus",
+    "start": 34.613,
+    "end": 35.306
+  },
+  {
+    "id": "w95",
+    "text": "de",
+    "start": 35.306,
+    "end": 35.538
+  },
+  {
+    "id": "w96",
+    "text": "sa",
+    "start": 35.538,
+    "end": 35.769
+  },
+  {
+    "id": "w97",
+    "text": "base.",
+    "start": 35.769,
+    "end": 36
+  },
+  {
+    "id": "w98",
+    "text": "Tant",
+    "start": 36.6,
+    "end": 36.79
+  },
+  {
+    "id": "w99",
+    "text": "que",
+    "start": 36.79,
+    "end": 36.98
+  },
+  {
+    "id": "w100",
+    "text": "c'est",
+    "start": 36.98,
+    "end": 37.17
+  },
+  {
+    "id": "w101",
+    "text": "vrai,",
+    "start": 37.17,
+    "end": 37.36
+  },
+  {
+    "id": "w102",
+    "text": "elle",
+    "start": 37.36,
+    "end": 37.55
+  },
+  {
+    "id": "w103",
+    "text": "ne",
+    "start": 37.55,
+    "end": 37.74
+  },
+  {
+    "id": "w104",
+    "text": "tombera",
+    "start": 37.74,
+    "end": 38.31
+  },
+  {
+    "id": "w105",
+    "text": "pas.",
+    "start": 38.31,
+    "end": 38.5
+  }
+]

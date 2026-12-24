@@ -1,0 +1,133 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      background: #f6f5f1;
+      overflow: hidden;
+      font-family: Inter, sans-serif;
+      color: #1a1a1a;
+    }
+    .layer {
+      position: absolute;
+      inset: 0;
+    }
+    .label {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 330px;
+      text-align: center;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 30px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #6b6b6b;
+    }
+    .headline {
+      position: absolute;
+      left: 120px;
+      right: 300px;
+      top: 384px;
+      text-align: center;
+      font-weight: 900;
+      font-size: 76px;
+      letter-spacing: -0.03em;
+      line-height: 1.02;
+      color: #0a0a0a;
+    }
+    .headline .accent {
+      color: #1a7a0a;
+    }
+    .tower-wall {
+      fill: #e9e7e1;
+      stroke: #a9a59d;
+      stroke-width: 3;
+    }
+    .tower-band {
+      fill: #d97706;
+      opacity: 0.85;
+    }
+    .floor-new {
+      fill: #ffffff;
+      stroke: #1a7a0a;
+      stroke-width: 4;
+    }
+    .floor-guide {
+      stroke: #1a7a0a;
+      stroke-width: 3;
+      stroke-dasharray: 8 10;
+      opacity: 0.8;
+    }
+    .axis {
+      stroke: #1a1a1a;
+      stroke-width: 2;
+      stroke-dasharray: 10 12;
+      opacity: 0.35;
+    }
+  </style>
+  <div id="root" data-composition-id="scene-architects" data-width="1080" data-height="1920">
+    <svg class="layer" id="arch-svg" viewBox="0 0 1080 1920" data-layout-ignore>
+      <line id="arch-ground" x1="120" y1="1440" x2="960" y2="1440" stroke="#a9a59d" stroke-width="4" stroke-linecap="round" />
+      <g id="arch-tower" transform="translate(540 1440)">
+        <g id="arch-tower-body">
+          <rect class="tower-wall" x="-110" y="-400" width="220" height="400" rx="10" />
+          <rect class="tower-band" x="-110" y="-400" width="220" height="24" rx="10" />
+          <rect class="tower-band" x="-110" y="-270" width="220" height="20" />
+          <rect class="tower-band" x="-110" y="-140" width="220" height="20" />
+        </g>
+        <!-- Upper floors: each one built with its left side taller (compensating). -->
+        <g id="arch-floor-1" transform="rotate(0)">
+          <path class="floor-new" d="M -110 -400 L 110 -400 L 110 -520 L -110 -560 Z" opacity="0" />
+        </g>
+        <g id="arch-floor-2">
+          <path class="floor-new" d="M -110 -560 L 110 -520 L 110 -640 L -110 -700 Z" opacity="0" />
+        </g>
+        <g id="arch-floor-3">
+          <path class="floor-new" d="M -110 -700 L 110 -640 L 110 -760 L -110 -840 Z" opacity="0" />
+        </g>
+        <line id="arch-guide" class="floor-guide" x1="0" y1="0" x2="0" y2="-860" opacity="0" />
+      </g>
+    </svg>
+
+    <div id="arch-label" class="clip label" data-start="0" data-duration="6.8" data-track-index="0">
+      <div class="inner">1272 · la compensation</div>
+    </div>
+    <div id="arch-title" class="clip headline" data-start="0" data-duration="6.8" data-track-index="0">
+      <div class="inner">Ils bâtissent<br /><span class="accent">plus haut</span> d'un côté.</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    gsap.set("#arch-title .inner", { opacity: 0, y: 30 });
+    gsap.set("#arch-label .inner", { opacity: 0, y: 14 });
+    gsap.set("#arch-tower-body", { rotation: 0, svgOrigin: "0 0" });
+    gsap.set("#arch-floor-1 path, #arch-floor-2 path, #arch-floor-3 path", { opacity: 0, scaleY: 0, svgOrigin: "0 0" });
+
+    // ── Ground and base (0 → 0.8) ────────────────────────────────────────
+    tl.fromTo("#arch-ground", { scaleX: 0, svgOrigin: "540 1440" }, { scaleX: 1, duration: 0.5, ease: "power3.out" }, 0.05);
+    tl.fromTo("#arch-tower-body", { scaleY: 0, svgOrigin: "0 0" }, { scaleY: 1, duration: 0.6, ease: "power3.out" }, 0.2);
+
+    // ── Headline (0.4 → 3.0) ─────────────────────────────────────────────
+    tl.to("#arch-label .inner", { opacity: 1, y: 0, duration: 0.4, ease: "power3.out" }, 0.4);
+    tl.to("#arch-title .inner", { opacity: 1, y: 0, duration: 0.5, ease: "power3.out" }, 0.45);
+    tl.to("#arch-title .inner .accent", { color: "#b45309", duration: 0.3 }, 2.4);
+
+    // ── The floors stack, each one leaning a little more (1.4 → 4.4) ────
+    tl.to("#arch-floor-1 path", { opacity: 1, duration: 0.3 }, 1.4);
+    tl.to("#arch-floor-1 path", { scaleY: 1, duration: 0.6, ease: "back.out(1.4)" }, 1.4);
+    tl.to("#arch-floor-2 path", { opacity: 1, duration: 0.3 }, 2.3);
+    tl.to("#arch-floor-2 path", { scaleY: 1, duration: 0.6, ease: "back.out(1.4)" }, 2.3);
+    tl.to("#arch-floor-3 path", { opacity: 1, duration: 0.3 }, 3.2);
+    tl.to("#arch-floor-3 path", { scaleY: 1, duration: 0.6, ease: "back.out(1.4)" }, 3.2);
+    tl.to("#arch-guide", { opacity: 1, duration: 0.3 }, 4.2);
+    tl.fromTo("#arch-guide", { scaleY: 0, svgOrigin: "540 1440" }, { scaleY: 1, duration: 0.6, ease: "power2.out" }, 4.2);
+
+    // ── Clear (5.4 → 6.4) ────────────────────────────────────────────────
+    tl.to("#arch-title .inner", { opacity: 0, y: -24, duration: 0.3, ease: "power2.in" }, 5.4);
+    tl.to("#arch-label .inner", { opacity: 0, y: -14, duration: 0.25, ease: "power2.in" }, 5.45);
+    tl.to("#arch-svg", { opacity: 0, duration: 0.5, ease: "power2.in" }, 6.0);
+    window.__timelines["scene-architects"] = tl;
+  </script>
+</template>

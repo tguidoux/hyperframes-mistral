@@ -208,3 +208,9 @@ chrome/
 # Python bytecode from running skill scripts
 __pycache__/
 *.pyc
+
+# Reel review stills (regenerate with `npx hyperframes snapshot`) and rendered reels
+reels/*/snapshots/
+export/
+# …but a reel's own scene files are its source, not a per-site capture.
+!reels/*/compositions/
