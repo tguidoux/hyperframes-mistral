@@ -185,6 +185,8 @@ export MISTRAL_API_KEY=...   # or put it in a project .env
 
 The engine calls `POST https://api.mistral.ai/v1/audio/speech` with model `voxtral-mini-tts-2603`. The response is JSON with base64 `audio_data`, decoded and written to disk. Supports mp3, wav, pcm, flac, and opus output formats.
 
+To route the call through a Mistral-compatible gateway or proxy instead of the public API, set `MISTRAL_API_BASE` to its absolute `http(s)://` origin (a trailing slash is ignored); unset, the call goes to `https://api.mistral.ai`. `$MISTRAL_API_KEY` is still sent as the Bearer token, so a proxy that needs none accepts any placeholder value.
+
 ## Gemini narration
 
 Use the shared audio engine, not `hyperframes tts`. Authenticate with either:

@@ -1,0 +1,107 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      font-family: Inter, sans-serif;
+      color: #1a1a1a;
+    }
+    .layer {
+      position: absolute;
+      inset: 0;
+    }
+    .inner {
+      display: block;
+      width: 100%;
+    }
+    .label {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 360px;
+      text-align: center;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 30px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #6b6b6b;
+    }
+    .stroke-amber {
+      fill: none;
+      stroke: #d97706;
+      stroke-width: 9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .bee-body {
+      fill: #1a1a1a;
+    }
+    .bee-wing {
+      fill: rgba(26, 122, 10, 0.22);
+      stroke: #1a7a0a;
+      stroke-width: 2;
+    }
+    .bee-stripe {
+      fill: #d97706;
+    }
+    .draw-on {
+      stroke-dasharray: 100 100;
+      stroke-dashoffset: 100;
+    }
+  </style>
+  <div id="root" data-composition-id="scene-dance" data-width="1080" data-height="1920">
+    <!-- Round dance: nectar nearby (6.9 → 9.9) -->
+    <div id="circle-label" class="clip label" data-start="0" data-duration="3.0" data-track-index="0">
+      <div class="inner">Nectar proche</div>
+    </div>
+    <svg class="layer" id="circle-svg" viewBox="0 0 1080 1920" data-layout-ignore>
+      <circle id="circle-ring" class="stroke-amber draw-on" cx="540" cy="980" r="170" pathLength="100" />
+      <g id="circle-bee" transform="translate(710 980) scale(1.3)" opacity="0">
+        <ellipse class="bee-body" cx="0" cy="0" rx="40" ry="25" />
+        <rect class="bee-stripe" x="-10" y="-24" width="10" height="48" rx="4" />
+        <rect class="bee-stripe" x="10" y="-22" width="10" height="44" rx="4" />
+      </g>
+    </svg>
+
+    <!-- Waggle dance: the harvest is far (9.6 → 15) -->
+    <div id="waggle-label" class="clip label" data-start="2.7" data-duration="5.4" data-track-index="0">
+      <div class="inner">Récolte lointaine</div>
+    </div>
+    <svg class="layer" id="waggle-svg" viewBox="0 0 1080 1920" data-layout-ignore>
+      <path id="waggle-eight" class="stroke-amber draw-on" d="M 540 980 C 640 820, 820 860, 820 980 C 820 1100, 640 1140, 540 980 C 440 820, 260 860, 260 980 C 260 1100, 440 1140, 540 980" pathLength="100" />
+      <g id="waggle-bee" transform="translate(540 980) scale(1.35)" opacity="0">
+        <ellipse class="bee-wing" cx="-8" cy="-26" rx="30" ry="16" transform="rotate(-28 -8 -26)" />
+        <ellipse class="bee-wing" cx="26" cy="-26" rx="30" ry="16" transform="rotate(28 26 -26)" />
+        <ellipse class="bee-body" cx="0" cy="0" rx="46" ry="28" />
+        <rect class="bee-stripe" x="-12" y="-26" width="12" height="52" rx="5" />
+        <ellipse id="waggle-abdomen" class="bee-stripe" cx="-46" cy="0" rx="22" ry="18" />
+      </g>
+    </svg>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    // ── Round dance ───────────────────────────────────────────────────────
+    gsap.set("#circle-label .inner", { opacity: 0, y: 14 });
+    tl.to("#circle-label .inner", { opacity: 1, y: 0, duration: 0.4, ease: "power3.out" }, 0.05);
+    tl.to("#circle-ring", { strokeDashoffset: 0, duration: 1.3, ease: "power2.inOut" }, 0.2);
+    tl.fromTo("#circle-bee", { opacity: 0 }, { opacity: 1, duration: 0.25 }, 0.5);
+    tl.to("#circle-bee", { rotation: 360, svgOrigin: "540 980", duration: 2.1, ease: "none" }, 0.6);
+    tl.to("#circle-bee", { opacity: 0, duration: 0.25, ease: "power2.in" }, 2.65);
+    tl.to("#circle-ring", { opacity: 0, duration: 0.3, ease: "power2.in" }, 2.7);
+    tl.to("#circle-label .inner", { opacity: 0, y: -14, duration: 0.35, ease: "power2.in" }, 2.7);
+
+    // ── Waggle: the figure eight is traced, the abdomen vibrates ───────────
+    gsap.set("#waggle-label .inner", { opacity: 0, y: 14 });
+    tl.to("#waggle-label .inner", { opacity: 1, y: 0, duration: 0.4, ease: "power3.out" }, 2.8);
+    tl.to("#waggle-eight", { strokeDashoffset: 0, duration: 2.4, ease: "power1.inOut" }, 3.2);
+    tl.fromTo("#waggle-bee", { opacity: 0 }, { opacity: 1, duration: 0.25 }, 4.7);
+    tl.to("#waggle-abdomen", { x: 10, duration: 0.06, repeat: 40, yoyo: true, ease: "none" }, 5);
+    tl.to("#waggle-bee", { x: 280, y: -180, duration: 1.5, ease: "power1.inOut" }, 5.1);
+    tl.to("#waggle-bee", { x: 0, y: 0, duration: 1.5, ease: "power1.inOut" }, 6.95);
+    tl.to("#waggle-bee", { opacity: 0, duration: 0.2, ease: "power2.in" }, 8.58);
+    tl.to("#waggle-eight", { opacity: 0, duration: 0.2, ease: "power2.in" }, 8.58);
+    tl.to("#waggle-label .inner", { opacity: 0, y: -14, duration: 0.2, ease: "power2.in" }, 8.58);
+    window.__timelines["scene-dance"] = tl;
+  </script>
+</template>

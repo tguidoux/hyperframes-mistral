@@ -1,0 +1,467 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: visible;
+      pointer-events: none;
+    }
+    /* Portrait safe area: the caption's bottom edge stays at y 1240, above the 1248 limit
+       every 9:16 platform leaves clear (references/types/vertical.md). */
+    .cap-group {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 1112px;
+      height: 112px;
+      display: flex;
+      align-items: center;
+      /* TikTok's action rail narrows the safe area to 780 px below y 840: centre on x 450. */
+      justify-content: center;
+      padding-right: 180px;
+    }
+    .cap-box {
+      display: inline-block;
+      max-width: 660px;
+      padding: 10px 26px;
+      border-radius: 14px;
+      background: rgba(26, 26, 26, 0.92);
+      border: 1px solid rgba(224, 223, 219, 0.25);
+      font-family: Inter, sans-serif;
+      font-size: 46px;
+      font-weight: 700;
+      line-height: 1.22;
+      letter-spacing: -0.01em;
+      color: #f6f5f1;
+      text-align: center;
+      overflow: visible;
+      opacity: 0;
+    }
+    .cw {
+      display: inline-block;
+      color: #e6e4de;
+      transition: none;
+    }
+    .cw-em {
+      color: #f6f5f1;
+    }
+  </style>
+  <div id="root" data-composition-id="captions" data-width="1080" data-height="1920">
+      <div
+        id="cap-0"
+        class="clip cap-group"
+        data-start="0.10"
+        data-duration="1.22"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-0-w0">Les</span> <span class="cw" id="cap-0-w1">abeilles</span> <span class="cw" id="cap-0-w2">ne</span> <span class="cw" id="cap-0-w3">parlent</span> <span class="cw" id="cap-0-w4">pas.</span></div>
+      </div>
+      <div
+        id="cap-1"
+        class="clip cap-group"
+        data-start="1.55"
+        data-duration="0.87"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-1-w0">Elles</span> <span class="cw cw-em" id="cap-1-w1">dansent.</span></div>
+      </div>
+      <div
+        id="cap-2"
+        class="clip cap-group"
+        data-start="2.85"
+        data-duration="2.12"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-2-w0">Quand</span> <span class="cw" id="cap-2-w1">une</span> <span class="cw" id="cap-2-w2">butineuse</span> <span class="cw" id="cap-2-w3">rentre</span> <span class="cw" id="cap-2-w4">à</span> <span class="cw" id="cap-2-w5">la</span> <span class="cw" id="cap-2-w6">ruche,</span></div>
+      </div>
+      <div
+        id="cap-3"
+        class="clip cap-group"
+        data-start="4.70"
+        data-duration="1.92"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-3-w0">elle</span> <span class="cw" id="cap-3-w1">raconte</span> <span class="cw" id="cap-3-w2">son</span> <span class="cw" id="cap-3-w3">voyage</span> <span class="cw" id="cap-3-w4">en</span> <span class="cw" id="cap-3-w5">bougeant.</span></div>
+      </div>
+      <div
+        id="cap-4"
+        class="clip cap-group"
+        data-start="6.85"
+        data-duration="1.71"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-4-w0">Pour</span> <span class="cw" id="cap-4-w1">un</span> <span class="cw" id="cap-4-w2">nectar</span> <span class="cw" id="cap-4-w3">proche,</span></div>
+      </div>
+      <div
+        id="cap-5"
+        class="clip cap-group"
+        data-start="8.29"
+        data-duration="1.43"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-5-w0">elle</span> <span class="cw" id="cap-5-w1">tourne</span> <span class="cw" id="cap-5-w2">en</span> <span class="cw" id="cap-5-w3">cercle.</span></div>
+      </div>
+      <div
+        id="cap-6"
+        class="clip cap-group"
+        data-start="9.55"
+        data-duration="1.62"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-6-w0">Mais</span> <span class="cw" id="cap-6-w1">si</span> <span class="cw" id="cap-6-w2">la</span> <span class="cw" id="cap-6-w3">récolte</span></div>
+      </div>
+      <div
+        id="cap-7"
+        class="clip cap-group"
+        data-start="10.90"
+        data-duration="1.62"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-7-w0">est</span> <span class="cw" id="cap-7-w1">loin,</span> <span class="cw" id="cap-7-w2">elle</span> <span class="cw cw-em" id="cap-7-w3">frétille.</span></div>
+      </div>
+      <div
+        id="cap-8"
+        class="clip cap-group"
+        data-start="12.85"
+        data-duration="1.67"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-8-w0">L'abdomen</span> <span class="cw" id="cap-8-w1">vibre</span> <span class="cw" id="cap-8-w2">en</span> <span class="cw" id="cap-8-w3">traçant</span></div>
+      </div>
+      <div
+        id="cap-9"
+        class="clip cap-group"
+        data-start="14.25"
+        data-duration="0.67"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-9-w0">un</span> <span class="cw" id="cap-9-w1">8.</span></div>
+      </div>
+      <div
+        id="cap-10"
+        class="clip cap-group"
+        data-start="15.65"
+        data-duration="1.14"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-10-w0">L'angle</span> <span class="cw" id="cap-10-w1">de</span> <span class="cw" id="cap-10-w2">cette</span> <span class="cw" id="cap-10-w3">danse</span></div>
+      </div>
+      <div
+        id="cap-11"
+        class="clip cap-group"
+        data-start="16.52"
+        data-duration="1.79"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-11-w0">indique</span> <span class="cw" id="cap-11-w1">la</span> <span class="cw" id="cap-11-w2">direction,</span></div>
+      </div>
+      <div
+        id="cap-12"
+        class="clip cap-group"
+        data-start="18.04"
+        data-duration="1.58"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-12-w0">par</span> <span class="cw" id="cap-12-w1">rapport</span> <span class="cw" id="cap-12-w2">au</span> <span class="cw cw-em" id="cap-12-w3">soleil.</span></div>
+      </div>
+      <div
+        id="cap-13"
+        class="clip cap-group"
+        data-start="20.15"
+        data-duration="1.50"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-13-w0">Et</span> <span class="cw" id="cap-13-w1">plus</span> <span class="cw" id="cap-13-w2">elle</span> <span class="cw" id="cap-13-w3">frétille</span></div>
+      </div>
+      <div
+        id="cap-14"
+        class="clip cap-group"
+        data-start="21.38"
+        data-duration="1.75"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-14-w0">longtemps,</span> <span class="cw" id="cap-14-w1">plus</span> <span class="cw" id="cap-14-w2">le</span> <span class="cw" id="cap-14-w3">trésor</span></div>
+      </div>
+      <div
+        id="cap-15"
+        class="clip cap-group"
+        data-start="22.86"
+        data-duration="0.76"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-15-w0">est</span> <span class="cw cw-em" id="cap-15-w1">loin.</span></div>
+      </div>
+      <div
+        id="cap-16"
+        class="clip cap-group"
+        data-start="23.65"
+        data-duration="1.22"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-16-w0">Une</span> <span class="cw" id="cap-16-w1">carte</span> <span class="cw" id="cap-16-w2">du</span> <span class="cw" id="cap-16-w3">monde,</span></div>
+      </div>
+      <div
+        id="cap-17"
+        class="clip cap-group"
+        data-start="24.60"
+        data-duration="2.42"
+        data-track-index="1"
+      >
+        <div class="cap-box"><span class="cw" id="cap-17-w0">dessinée</span> <span class="cw" id="cap-17-w1">en</span> <span class="cw" id="cap-17-w2">quelques</span> <span class="cw cw-em" id="cap-17-w3">secondes.</span></div>
+      </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    // Les abeilles ne parlent pas.
+    tl.fromTo(
+      "#cap-0 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      0.1,
+    );
+      tl.set("#cap-0-w0", { color: "#8be28a", fontWeight: 800 }, 0.1);
+      tl.set("#cap-0-w1", { color: "#8be28a", fontWeight: 800 }, 0.237);
+      tl.set("#cap-0-w2", { color: "#8be28a", fontWeight: 800 }, 0.65);
+      tl.set("#cap-0-w3", { color: "#8be28a", fontWeight: 800 }, 0.787);
+      tl.set("#cap-0-w4", { color: "#8be28a", fontWeight: 800 }, 1.062);
+    tl.to("#cap-0 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 1.08);
+    tl.set("#cap-0 .cap-box", { opacity: 0, visibility: "hidden" }, 1.2);
+
+    // Elles dansent.
+    tl.fromTo(
+      "#cap-1 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      1.55,
+    );
+      tl.set("#cap-1-w0", { color: "#8be28a", fontWeight: 800 }, 1.7);
+      tl.set("#cap-1-w1", { color: "#8be28a", fontWeight: 800 }, 2);
+    tl.to("#cap-1 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 2.18);
+    tl.set("#cap-1 .cap-box", { opacity: 0, visibility: "hidden" }, 2.3);
+
+    // Quand une butineuse rentre à la ruche,
+    tl.fromTo(
+      "#cap-2 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      2.85,
+    );
+      tl.set("#cap-2-w0", { color: "#8be28a", fontWeight: 800 }, 3);
+      tl.set("#cap-2-w1", { color: "#8be28a", fontWeight: 800 }, 3.206);
+      tl.set("#cap-2-w2", { color: "#8be28a", fontWeight: 800 }, 3.412);
+      tl.set("#cap-2-w3", { color: "#8be28a", fontWeight: 800 }, 4.029);
+      tl.set("#cap-2-w4", { color: "#8be28a", fontWeight: 800 }, 4.235);
+      tl.set("#cap-2-w5", { color: "#8be28a", fontWeight: 800 }, 4.441);
+      tl.set("#cap-2-w6", { color: "#8be28a", fontWeight: 800 }, 4.647);
+    tl.to("#cap-2 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 4.73);
+    tl.set("#cap-2 .cap-box", { opacity: 0, visibility: "hidden" }, 4.85);
+
+    // elle raconte son voyage en bougeant.
+    tl.fromTo(
+      "#cap-3 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      4.7,
+    );
+      tl.set("#cap-3-w0", { color: "#8be28a", fontWeight: 800 }, 4.853);
+      tl.set("#cap-3-w1", { color: "#8be28a", fontWeight: 800 }, 5.059);
+      tl.set("#cap-3-w2", { color: "#8be28a", fontWeight: 800 }, 5.471);
+      tl.set("#cap-3-w3", { color: "#8be28a", fontWeight: 800 }, 5.676);
+      tl.set("#cap-3-w4", { color: "#8be28a", fontWeight: 800 }, 5.882);
+      tl.set("#cap-3-w5", { color: "#8be28a", fontWeight: 800 }, 6.088);
+    tl.to("#cap-3 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 6.38);
+    tl.set("#cap-3 .cap-box", { opacity: 0, visibility: "hidden" }, 6.5);
+
+    // Pour un nectar proche,
+    tl.fromTo(
+      "#cap-4 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      6.85,
+    );
+      tl.set("#cap-4-w0", { color: "#8be28a", fontWeight: 800 }, 7);
+      tl.set("#cap-4-w1", { color: "#8be28a", fontWeight: 800 }, 7.289);
+      tl.set("#cap-4-w2", { color: "#8be28a", fontWeight: 800 }, 7.578);
+      tl.set("#cap-4-w3", { color: "#8be28a", fontWeight: 800 }, 8.156);
+    tl.to("#cap-4 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 8.32);
+    tl.set("#cap-4 .cap-box", { opacity: 0, visibility: "hidden" }, 8.44);
+
+    // elle tourne en cercle.
+    tl.fromTo(
+      "#cap-5 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      8.29,
+    );
+      tl.set("#cap-5-w0", { color: "#8be28a", fontWeight: 800 }, 8.444);
+      tl.set("#cap-5-w1", { color: "#8be28a", fontWeight: 800 }, 8.733);
+      tl.set("#cap-5-w2", { color: "#8be28a", fontWeight: 800 }, 9.022);
+      tl.set("#cap-5-w3", { color: "#8be28a", fontWeight: 800 }, 9.311);
+    tl.to("#cap-5 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 9.48);
+    tl.set("#cap-5 .cap-box", { opacity: 0, visibility: "hidden" }, 9.6);
+
+    // Mais si la récolte
+    tl.fromTo(
+      "#cap-6 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      9.55,
+    );
+      tl.set("#cap-6-w0", { color: "#8be28a", fontWeight: 800 }, 9.7);
+      tl.set("#cap-6-w1", { color: "#8be28a", fontWeight: 800 }, 9.97);
+      tl.set("#cap-6-w2", { color: "#8be28a", fontWeight: 800 }, 10.24);
+      tl.set("#cap-6-w3", { color: "#8be28a", fontWeight: 800 }, 10.51);
+    tl.to("#cap-6 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 10.93);
+    tl.set("#cap-6 .cap-box", { opacity: 0, visibility: "hidden" }, 11.05);
+
+    // est loin, elle frétille.
+    tl.fromTo(
+      "#cap-7 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      10.9,
+    );
+      tl.set("#cap-7-w0", { color: "#8be28a", fontWeight: 800 }, 11.05);
+      tl.set("#cap-7-w1", { color: "#8be28a", fontWeight: 800 }, 11.32);
+      tl.set("#cap-7-w2", { color: "#8be28a", fontWeight: 800 }, 11.59);
+      tl.set("#cap-7-w3", { color: "#8be28a", fontWeight: 800 }, 11.86);
+    tl.to("#cap-7 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 12.28);
+    tl.set("#cap-7 .cap-box", { opacity: 0, visibility: "hidden" }, 12.4);
+
+    // L'abdomen vibre en traçant
+    tl.fromTo(
+      "#cap-8 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      12.85,
+    );
+      tl.set("#cap-8-w0", { color: "#8be28a", fontWeight: 800 }, 13);
+      tl.set("#cap-8-w1", { color: "#8be28a", fontWeight: 800 }, 13.6);
+      tl.set("#cap-8-w2", { color: "#8be28a", fontWeight: 800 }, 13.8);
+      tl.set("#cap-8-w3", { color: "#8be28a", fontWeight: 800 }, 14);
+    tl.to("#cap-8 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 14.28);
+    tl.set("#cap-8 .cap-box", { opacity: 0, visibility: "hidden" }, 14.4);
+
+    // un 8.
+    tl.fromTo(
+      "#cap-9 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      14.25,
+    );
+      tl.set("#cap-9-w0", { color: "#8be28a", fontWeight: 800 }, 14.4);
+      tl.set("#cap-9-w1", { color: "#8be28a", fontWeight: 800 }, 14.6);
+    tl.to("#cap-9 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 14.68);
+    tl.set("#cap-9 .cap-box", { opacity: 0, visibility: "hidden" }, 14.8);
+
+    // L'angle de cette danse
+    tl.fromTo(
+      "#cap-10 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      15.65,
+    );
+      tl.set("#cap-10-w0", { color: "#8be28a", fontWeight: 800 }, 15.8);
+      tl.set("#cap-10-w1", { color: "#8be28a", fontWeight: 800 }, 16.018);
+      tl.set("#cap-10-w2", { color: "#8be28a", fontWeight: 800 }, 16.235);
+      tl.set("#cap-10-w3", { color: "#8be28a", fontWeight: 800 }, 16.453);
+    tl.to("#cap-10 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 16.55);
+    tl.set("#cap-10 .cap-box", { opacity: 0, visibility: "hidden" }, 16.67);
+
+    // indique la direction,
+    tl.fromTo(
+      "#cap-11 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      16.52,
+    );
+      tl.set("#cap-11-w0", { color: "#8be28a", fontWeight: 800 }, 16.671);
+      tl.set("#cap-11-w1", { color: "#8be28a", fontWeight: 800 }, 17.324);
+      tl.set("#cap-11-w2", { color: "#8be28a", fontWeight: 800 }, 17.541);
+    tl.to("#cap-11 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 18.07);
+    tl.set("#cap-11 .cap-box", { opacity: 0, visibility: "hidden" }, 18.19);
+
+    // par rapport au soleil.
+    tl.fromTo(
+      "#cap-12 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      18.04,
+    );
+      tl.set("#cap-12-w0", { color: "#8be28a", fontWeight: 800 }, 18.194);
+      tl.set("#cap-12-w1", { color: "#8be28a", fontWeight: 800 }, 18.412);
+      tl.set("#cap-12-w2", { color: "#8be28a", fontWeight: 800 }, 18.847);
+      tl.set("#cap-12-w3", { color: "#8be28a", fontWeight: 800 }, 19.065);
+    tl.to("#cap-12 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 19.38);
+    tl.set("#cap-12 .cap-box", { opacity: 0, visibility: "hidden" }, 19.5);
+
+    // Et plus elle frétille
+    tl.fromTo(
+      "#cap-13 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      20.15,
+    );
+      tl.set("#cap-13-w0", { color: "#8be28a", fontWeight: 800 }, 20.3);
+      tl.set("#cap-13-w1", { color: "#8be28a", fontWeight: 800 }, 20.546);
+      tl.set("#cap-13-w2", { color: "#8be28a", fontWeight: 800 }, 20.792);
+      tl.set("#cap-13-w3", { color: "#8be28a", fontWeight: 800 }, 21.038);
+    tl.to("#cap-13 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 21.41);
+    tl.set("#cap-13 .cap-box", { opacity: 0, visibility: "hidden" }, 21.53);
+
+    // longtemps, plus le trésor
+    tl.fromTo(
+      "#cap-14 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      21.38,
+    );
+      tl.set("#cap-14-w0", { color: "#8be28a", fontWeight: 800 }, 21.531);
+      tl.set("#cap-14-w1", { color: "#8be28a", fontWeight: 800 }, 22.023);
+      tl.set("#cap-14-w2", { color: "#8be28a", fontWeight: 800 }, 22.269);
+      tl.set("#cap-14-w3", { color: "#8be28a", fontWeight: 800 }, 22.515);
+    tl.to("#cap-14 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 22.89);
+    tl.set("#cap-14 .cap-box", { opacity: 0, visibility: "hidden" }, 23.01);
+
+    // est loin.
+    tl.fromTo(
+      "#cap-15 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      22.86,
+    );
+      tl.set("#cap-15-w0", { color: "#8be28a", fontWeight: 800 }, 23.008);
+      tl.set("#cap-15-w1", { color: "#8be28a", fontWeight: 800 }, 23.254);
+    tl.to("#cap-15 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 23.38);
+    tl.set("#cap-15 .cap-box", { opacity: 0, visibility: "hidden" }, 23.5);
+
+    // Une carte du monde,
+    tl.fromTo(
+      "#cap-16 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      23.65,
+    );
+      tl.set("#cap-16-w0", { color: "#8be28a", fontWeight: 800 }, 23.8);
+      tl.set("#cap-16-w1", { color: "#8be28a", fontWeight: 800 }, 24.038);
+      tl.set("#cap-16-w2", { color: "#8be28a", fontWeight: 800 }, 24.277);
+      tl.set("#cap-16-w3", { color: "#8be28a", fontWeight: 800 }, 24.515);
+    tl.to("#cap-16 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 24.63);
+    tl.set("#cap-16 .cap-box", { opacity: 0, visibility: "hidden" }, 24.75);
+
+    // dessinée en quelques secondes.
+    tl.fromTo(
+      "#cap-17 .cap-box",
+      { opacity: 0, y: 14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.2, ease: "power3.out" },
+      24.6,
+    );
+      tl.set("#cap-17-w0", { color: "#8be28a", fontWeight: 800 }, 24.754);
+      tl.set("#cap-17-w1", { color: "#8be28a", fontWeight: 800 }, 25.469);
+      tl.set("#cap-17-w2", { color: "#8be28a", fontWeight: 800 }, 25.708);
+      tl.set("#cap-17-w3", { color: "#8be28a", fontWeight: 800 }, 26.185);
+    tl.to("#cap-17 .cap-box", { opacity: 0, y: -8, duration: 0.12, ease: "power2.in" }, 26.78);
+    tl.set("#cap-17 .cap-box", { opacity: 0, visibility: "hidden" }, 26.9);
+    window.__timelines["captions"] = tl;
+  </script>
+</template>

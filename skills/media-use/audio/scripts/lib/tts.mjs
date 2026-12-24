@@ -456,6 +456,19 @@ export function synthResult(r, wavAbs, label) {
 // ── Voxtral (Mistral) ──────────────────────────────────────────────────────────
 // POST https://api.mistral.ai/v1/audio/speech → JSON with base64 `audio_data`.
 // No word timestamps → caller chains transcribeWav(). `deps` is injectable for tests.
+// `MISTRAL_API_BASE` points the call at another OpenAI-compatible Mistral endpoint
+// (a gateway, a proxy, an on-prem mirror); unset, it stays Mistral's public API.
+export function mistralApiBase(env = process.env) {
+  const raw = env.MISTRAL_API_BASE;
+  if (!raw) return "https://api.mistral.ai";
+  if (!/^https?:\/\//i.test(raw)) {
+    throw new Error(
+      "$MISTRAL_API_BASE must be an absolute http(s) URL, e.g. https://api.mistral.ai",
+    );
+  }
+  return String(raw).replace(/\/+$/, "");
+}
+
 export async function synthesizeVoxtral({ text, voiceId, wavAbs }, deps = {}) {
   const fetchImpl = deps.fetch ?? fetch;
   const transcode = deps.transcodeToWav ?? transcodeToWav;
@@ -467,7 +480,7 @@ export async function synthesizeVoxtral({ text, voiceId, wavAbs }, deps = {}) {
       error: "no $MISTRAL_API_KEY — ask the user for their Mistral API key",
     };
   try {
-    const res = await fetchImpl("https://api.mistral.ai/v1/audio/speech", {
+    const res = await fetchImpl(`${mistralApiBase()}/v1/audio/speech`, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({

@@ -1,0 +1,96 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      background: #f6f5f1;
+      overflow: hidden;
+      font-family: Inter, sans-serif;
+      color: #1a1a1a;
+    }
+    .layer {
+      position: absolute;
+      inset: 0;
+    }
+    .inner {
+      display: block;
+      width: 100%;
+    }
+    .headline {
+      position: absolute;
+      left: 120px;
+      right: 120px;
+      top: 430px;
+      text-align: center;
+      font-weight: 900;
+      font-size: 64px;
+      letter-spacing: -0.03em;
+      line-height: 1.04;
+      color: #0a0a0a;
+    }
+    .headline .accent {
+      color: #1a7a0a;
+    }
+    .hex.fill {
+      fill: #1a7a0a;
+    }
+    .stroke-draw {
+      fill: none;
+      stroke: #1a7a0a;
+      stroke-width: 4;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .flower {
+      fill: #ffffff;
+      stroke: #d0cfcb;
+      stroke-width: 2;
+    }
+    .flower-dot {
+      fill: #d97706;
+    }
+    .draw-on {
+      stroke-dasharray: 100 100;
+      stroke-dashoffset: 100;
+    }
+  </style>
+  <div id="root" data-composition-id="scene-outro" data-width="1080" data-height="1920">
+    <div id="outro-title" class="clip headline" data-start="0" data-duration="6.3" data-track-index="0">
+      <div class="inner">Une carte du monde,<br /><span class="accent">dessinée en quelques secondes.</span></div>
+    </div>
+    <svg class="layer" id="outro-svg" viewBox="0 0 1080 1920" data-layout-ignore>
+      <g id="outro-flowers"></g>
+      <path id="outro-web" class="stroke-draw draw-on" d="" pathLength="100" />
+      <g id="outro-hive" transform="translate(540 1240)" opacity="0">
+        <polygon class="hex fill" points="0,-40 35,-20 35,20 0,40 -35,20 -35,-20" />
+      </g>
+    </svg>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const spots = [[200, 860], [880, 940], [240, 1480], [860, 1500], [540, 760]];
+    (function buildFlowers() {
+      const g = document.getElementById("outro-flowers");
+      g.innerHTML = spots
+        .map(function (s, i) {
+          return (
+            '<g id="outro-flower-' + i + '" opacity="0"><circle class="flower" cx="' + s[0] + '" cy="' + s[1] + '" r="26" /><circle class="flower-dot" cx="' + s[0] + '" cy="' + s[1] + '" r="9" /></g>'
+          );
+        })
+        .join("");
+      document.getElementById("outro-web").setAttribute(
+        "d",
+        spots.map(function (s) { return "M 540 1240 L " + s[0] + " " + s[1]; }).join(" "),
+      );
+    })();
+    gsap.set("#outro-title .inner", { opacity: 0, y: 30 });
+    tl.to("#outro-title .inner", { opacity: 1, y: 0, duration: 0.5, ease: "power3.out" }, 0.1);
+    tl.fromTo("#outro-hive", { opacity: 0, scale: 0.4, svgOrigin: "540 1240" }, { opacity: 1, scale: 1, duration: 0.45, ease: "back.out(1.6)" }, 0.4);
+    for (let i = 0; i < spots.length; i++) {
+      tl.fromTo("#outro-flower-" + i, { opacity: 0, scale: 0.3, svgOrigin: spots[i][0] + " " + spots[i][1] }, { opacity: 1, scale: 1, duration: 0.4, ease: "back.out(1.6)" }, 24.4 + i * 0.18);
+    }
+    tl.to("#outro-web", { strokeDashoffset: 0, duration: 1.6, ease: "power2.inOut" }, 1.6);
+    tl.to({}, { duration: 3.2 }, 3.1);
+    window.__timelines["scene-outro"] = tl;
+  </script>
+</template>

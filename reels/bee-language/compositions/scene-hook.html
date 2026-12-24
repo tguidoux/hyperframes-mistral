@@ -1,0 +1,179 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      background: #f6f5f1;
+      overflow: hidden;
+      font-family: Inter, sans-serif;
+      color: #1a1a1a;
+    }
+    .layer {
+      position: absolute;
+      inset: 0;
+    }
+    .inner {
+      display: block;
+      width: 100%;
+    }
+    .label {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 360px;
+      text-align: center;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 30px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #6b6b6b;
+    }
+    .headline {
+      position: absolute;
+      left: 96px;
+      right: 96px;
+      top: 400px;
+      text-align: center;
+      font-weight: 900;
+      font-size: 92px;
+      letter-spacing: -0.03em;
+      line-height: 1.02;
+      color: #0a0a0a;
+    }
+    .headline .accent {
+      color: #1a7a0a;
+    }
+    .hex {
+      fill: #e9e7e1;
+      stroke: #a9a59d;
+      stroke-width: 3;
+    }
+    .stroke-draw {
+      fill: none;
+      stroke: #1a7a0a;
+      stroke-width: 5;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .bee-body {
+      fill: #1a1a1a;
+    }
+    .bee-wing {
+      fill: rgba(26, 122, 10, 0.22);
+      stroke: #1a7a0a;
+      stroke-width: 2;
+    }
+    .bee-stripe {
+      fill: #d97706;
+    }
+    /* Draw-on strokes start hidden in CSS so frame 0 never shows the full line. */
+    .draw-on {
+      stroke-dasharray: 100 100;
+      stroke-dashoffset: 100;
+    }
+  </style>
+  <div id="root" data-composition-id="scene-hook" data-width="1080" data-height="1920">
+    <svg class="layer" id="hook-hexgrid" viewBox="0 0 1080 1920" data-layout-ignore>
+      <g id="hook-hexgrid-g" opacity="0.6"></g>
+    </svg>
+
+    <div id="hook-title" class="clip headline" data-start="0" data-duration="3.2" data-track-index="0">
+      <div class="inner">Les abeilles<br />ne parlent pas.<br /><span class="accent">Elles dansent.</span></div>
+    </div>
+    <svg class="layer" id="hook-bee-svg" viewBox="0 0 1080 1920" data-layout-ignore>
+      <path id="hook-path" class="stroke-draw draw-on" d="M 120 1180 Q 300 1040 470 1120 T 820 1060" pathLength="100" />
+      <g id="hook-bee" transform="translate(120 1180)" opacity="0">
+        <ellipse class="bee-wing" cx="-10" cy="-34" rx="42" ry="22" transform="rotate(-28 -10 -34)" />
+        <ellipse class="bee-wing" cx="34" cy="-34" rx="42" ry="22" transform="rotate(28 34 -34)" />
+        <ellipse class="bee-body" cx="0" cy="0" rx="58" ry="36" />
+        <rect class="bee-stripe" x="-14" y="-34" width="14" height="68" rx="6" />
+        <rect class="bee-stripe" x="14" y="-32" width="14" height="64" rx="6" />
+      </g>
+    </svg>
+
+    <div id="hive-label" class="clip label" data-start="2.9" data-duration="4.1" data-track-index="0">
+      <div class="inner">La ruche</div>
+    </div>
+    <svg class="layer" id="hive-svg" viewBox="0 0 1080 1920" data-layout-ignore>
+      <g id="hive-hexes"></g>
+      <path id="hive-path" class="stroke-draw draw-on" d="M 900 1520 C 760 1420, 640 1380, 560 1320" pathLength="100" />
+      <g id="hive-bee" transform="translate(900 1520)" opacity="0">
+        <ellipse class="bee-body" cx="0" cy="0" rx="40" ry="25" />
+        <rect class="bee-stripe" x="-10" y="-24" width="10" height="48" rx="4" />
+        <rect class="bee-stripe" x="10" y="-22" width="10" height="44" rx="4" />
+      </g>
+    </svg>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    // Faint hex grid: deterministic, built once.
+    (function buildHexGrid() {
+      const g = document.getElementById("hook-hexgrid-g");
+      const r = 34;
+      const dx = r * Math.sqrt(3);
+      let html = "";
+      for (let row = 0; row < 24; row++) {
+        for (let col = 0; col < 13; col++) {
+          const cx = col * dx + (row % 2 ? dx / 2 : 0) - 20;
+          const cy = row * r * 1.5 + 80;
+          let pts = "";
+          for (let k = 0; k < 6; k++) {
+            const a = (Math.PI / 3) * k;
+            pts += (cx + r * Math.sin(a)) + "," + (cy - r * Math.cos(a)) + " ";
+          }
+          html += '<polygon points="' + pts.trim() + '" fill="none" stroke="#e6e4df" stroke-width="1.5" />';
+        }
+      }
+      g.innerHTML = html;
+    })();
+    // The hive: a cluster of 7 hexes around (540, 1180).
+    (function buildHive() {
+      const g = document.getElementById("hive-hexes");
+      const r = 52;
+      const cx = 540, cy = 1180;
+      const cells = [[cx, cy]];
+      for (let k = 0; k < 6; k++) {
+        const a = (Math.PI / 3) * k;
+        cells.push([cx + r * Math.sqrt(3) * Math.sin(a), cy - r * Math.sqrt(3) * Math.cos(a)]);
+      }
+      g.innerHTML = [0, 1, 2, 3, 4, 5, 6].map(function (i) {
+        const c = cells[i];
+        let pts = "";
+        for (let k = 0; k < 6; k++) {
+          const a = (Math.PI / 3) * k;
+          pts += (c[0] + r * Math.sin(a)) + "," + (c[1] - r * Math.cos(a)) + " ";
+        }
+        return '<polygon id="hive-hex-' + i + '" class="hex" points="' + pts.trim() + '" opacity="0" />';
+      }).join("");
+    })();
+
+    // ── HOOK: the bee arrives and the title lands (0 → 3.2) ────────────────
+    gsap.set("#hook-title .inner", { opacity: 0, y: 30 });
+    tl.to("#hook-title .inner", { opacity: 1, y: 0, duration: 0.5, ease: "power3.out" }, 0.05);
+    tl.fromTo("#hook-bee", { opacity: 0, scale: 0.6 }, { opacity: 1, scale: 1, duration: 0.45, ease: "back.out(1.4)" }, 0.6);
+    tl.to("#hook-bee", { x: 700, y: -120, duration: 1.9, ease: "power1.inOut" }, 0.7);
+    tl.to("#hook-path", { strokeDashoffset: 0, duration: 1.9, ease: "power1.inOut" }, 0.7);
+    tl.to("#hook-title .inner .accent", { color: "#d97706", duration: 0.3, ease: "power2.out" }, 2.0);
+    tl.to("#hook-bee", { opacity: 0, duration: 0.3, ease: "power2.in" }, 2.6);
+    tl.to("#hook-path", { opacity: 0, duration: 0.3, ease: "power2.in" }, 2.6);
+    tl.to("#hook-title .inner", { opacity: 0, y: -20, duration: 0.35, ease: "power2.in" }, 2.75);
+
+    // ── BEAT 1: the hive builds, the bee comes home (2.9 → 7) ─────────────
+    gsap.set("#hive-label .inner", { opacity: 0, y: 14 });
+    tl.to("#hive-label .inner", { opacity: 1, y: 0, duration: 0.4, ease: "power3.out" }, 2.95);
+    tl.fromTo("#hive-hex-0", { opacity: 0, scale: 0.78, svgOrigin: "540 1180" }, { opacity: 1, scale: 1, duration: 0.4, ease: "back.out(1.6)" }, 3.0);
+    for (let i = 1; i <= 6; i++) {
+      tl.fromTo("#hive-hex-" + i, { opacity: 0, scale: 0.78, svgOrigin: "540 1180" }, { opacity: 1, scale: 1, duration: 0.4, ease: "back.out(1.6)" }, 3.0 + i * 0.11);
+    }
+    tl.fromTo("#hive-bee", { opacity: 0 }, { opacity: 1, duration: 0.25 }, 3.4);
+    tl.to("#hive-bee", { x: -340, y: -200, duration: 1.4, ease: "power2.inOut" }, 3.5);
+    tl.to("#hive-bee", { x: -300, y: -240, duration: 0.6, ease: "power1.inOut" }, 5.4);
+    tl.to("#hive-bee", { x: -330, y: -180, duration: 0.6, ease: "power1.inOut" }, 6.0);
+    tl.to("#hive-path", { strokeDashoffset: 0, duration: 1.4, ease: "power2.inOut" }, 3.5);
+    tl.to("#hive-bee", { opacity: 0, duration: 0.2, ease: "power2.in" }, 6.68);
+    tl.to("#hive-hexes", { opacity: 0, duration: 0.2, ease: "power2.in" }, 6.68);
+    tl.to("#hive-path", { opacity: 0, duration: 0.2, ease: "power2.in" }, 6.68);
+    tl.to("#hive-label .inner", { opacity: 0, y: -14, duration: 0.2, ease: "power2.in" }, 6.68);
+    window.__timelines["scene-hook"] = tl;
+  </script>
+</template>

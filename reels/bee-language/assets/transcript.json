@@ -1,0 +1,428 @@
+[
+  {
+    "id": "w0",
+    "text": "Les",
+    "start": 0.1,
+    "end": 0.237
+  },
+  {
+    "id": "w1",
+    "text": "abeilles",
+    "start": 0.237,
+    "end": 0.65
+  },
+  {
+    "id": "w2",
+    "text": "ne",
+    "start": 0.65,
+    "end": 0.787
+  },
+  {
+    "id": "w3",
+    "text": "parlent",
+    "start": 0.787,
+    "end": 1.062
+  },
+  {
+    "id": "w4",
+    "text": "pas.",
+    "start": 1.062,
+    "end": 1.2
+  },
+  {
+    "id": "w5",
+    "text": "Elles",
+    "start": 1.7,
+    "end": 2
+  },
+  {
+    "id": "w6",
+    "text": "dansent.",
+    "start": 2,
+    "end": 2.3
+  },
+  {
+    "id": "w7",
+    "text": "Quand",
+    "start": 3,
+    "end": 3.206
+  },
+  {
+    "id": "w8",
+    "text": "une",
+    "start": 3.206,
+    "end": 3.412
+  },
+  {
+    "id": "w9",
+    "text": "butineuse",
+    "start": 3.412,
+    "end": 4.029
+  },
+  {
+    "id": "w10",
+    "text": "rentre",
+    "start": 4.029,
+    "end": 4.235
+  },
+  {
+    "id": "w11",
+    "text": "à",
+    "start": 4.235,
+    "end": 4.441
+  },
+  {
+    "id": "w12",
+    "text": "la",
+    "start": 4.441,
+    "end": 4.647
+  },
+  {
+    "id": "w13",
+    "text": "ruche,",
+    "start": 4.647,
+    "end": 4.853
+  },
+  {
+    "id": "w14",
+    "text": "elle",
+    "start": 4.853,
+    "end": 5.059
+  },
+  {
+    "id": "w15",
+    "text": "raconte",
+    "start": 5.059,
+    "end": 5.471
+  },
+  {
+    "id": "w16",
+    "text": "son",
+    "start": 5.471,
+    "end": 5.676
+  },
+  {
+    "id": "w17",
+    "text": "voyage",
+    "start": 5.676,
+    "end": 5.882
+  },
+  {
+    "id": "w18",
+    "text": "en",
+    "start": 5.882,
+    "end": 6.088
+  },
+  {
+    "id": "w19",
+    "text": "bougeant.",
+    "start": 6.088,
+    "end": 6.5
+  },
+  {
+    "id": "w20",
+    "text": "Pour",
+    "start": 7,
+    "end": 7.289
+  },
+  {
+    "id": "w21",
+    "text": "un",
+    "start": 7.289,
+    "end": 7.578
+  },
+  {
+    "id": "w22",
+    "text": "nectar",
+    "start": 7.578,
+    "end": 8.156
+  },
+  {
+    "id": "w23",
+    "text": "proche,",
+    "start": 8.156,
+    "end": 8.444
+  },
+  {
+    "id": "w24",
+    "text": "elle",
+    "start": 8.444,
+    "end": 8.733
+  },
+  {
+    "id": "w25",
+    "text": "tourne",
+    "start": 8.733,
+    "end": 9.022
+  },
+  {
+    "id": "w26",
+    "text": "en",
+    "start": 9.022,
+    "end": 9.311
+  },
+  {
+    "id": "w27",
+    "text": "cercle.",
+    "start": 9.311,
+    "end": 9.6
+  },
+  {
+    "id": "w28",
+    "text": "Mais",
+    "start": 9.7,
+    "end": 9.97
+  },
+  {
+    "id": "w29",
+    "text": "si",
+    "start": 9.97,
+    "end": 10.24
+  },
+  {
+    "id": "w30",
+    "text": "la",
+    "start": 10.24,
+    "end": 10.51
+  },
+  {
+    "id": "w31",
+    "text": "récolte",
+    "start": 10.51,
+    "end": 11.05
+  },
+  {
+    "id": "w32",
+    "text": "est",
+    "start": 11.05,
+    "end": 11.32
+  },
+  {
+    "id": "w33",
+    "text": "loin,",
+    "start": 11.32,
+    "end": 11.59
+  },
+  {
+    "id": "w34",
+    "text": "elle",
+    "start": 11.59,
+    "end": 11.86
+  },
+  {
+    "id": "w35",
+    "text": "frétille.",
+    "start": 11.86,
+    "end": 12.4
+  },
+  {
+    "id": "w36",
+    "text": "L'abdomen",
+    "start": 13,
+    "end": 13.6
+  },
+  {
+    "id": "w37",
+    "text": "vibre",
+    "start": 13.6,
+    "end": 13.8
+  },
+  {
+    "id": "w38",
+    "text": "en",
+    "start": 13.8,
+    "end": 14
+  },
+  {
+    "id": "w39",
+    "text": "traçant",
+    "start": 14,
+    "end": 14.4
+  },
+  {
+    "id": "w40",
+    "text": "un",
+    "start": 14.4,
+    "end": 14.6
+  },
+  {
+    "id": "w41",
+    "text": "8.",
+    "start": 14.6,
+    "end": 14.8
+  },
+  {
+    "id": "w42",
+    "text": "L'angle",
+    "start": 15.8,
+    "end": 16.018
+  },
+  {
+    "id": "w43",
+    "text": "de",
+    "start": 16.018,
+    "end": 16.235
+  },
+  {
+    "id": "w44",
+    "text": "cette",
+    "start": 16.235,
+    "end": 16.453
+  },
+  {
+    "id": "w45",
+    "text": "danse",
+    "start": 16.453,
+    "end": 16.671
+  },
+  {
+    "id": "w46",
+    "text": "indique",
+    "start": 16.671,
+    "end": 17.324
+  },
+  {
+    "id": "w47",
+    "text": "la",
+    "start": 17.324,
+    "end": 17.541
+  },
+  {
+    "id": "w48",
+    "text": "direction,",
+    "start": 17.541,
+    "end": 18.194
+  },
+  {
+    "id": "w49",
+    "text": "par",
+    "start": 18.194,
+    "end": 18.412
+  },
+  {
+    "id": "w50",
+    "text": "rapport",
+    "start": 18.412,
+    "end": 18.847
+  },
+  {
+    "id": "w51",
+    "text": "au",
+    "start": 18.847,
+    "end": 19.065
+  },
+  {
+    "id": "w52",
+    "text": "soleil.",
+    "start": 19.065,
+    "end": 19.5
+  },
+  {
+    "id": "w53",
+    "text": "Et",
+    "start": 20.3,
+    "end": 20.546
+  },
+  {
+    "id": "w54",
+    "text": "plus",
+    "start": 20.546,
+    "end": 20.792
+  },
+  {
+    "id": "w55",
+    "text": "elle",
+    "start": 20.792,
+    "end": 21.038
+  },
+  {
+    "id": "w56",
+    "text": "frétille",
+    "start": 21.038,
+    "end": 21.531
+  },
+  {
+    "id": "w57",
+    "text": "longtemps,",
+    "start": 21.531,
+    "end": 22.023
+  },
+  {
+    "id": "w58",
+    "text": "plus",
+    "start": 22.023,
+    "end": 22.269
+  },
+  {
+    "id": "w59",
+    "text": "le",
+    "start": 22.269,
+    "end": 22.515
+  },
+  {
+    "id": "w60",
+    "text": "trésor",
+    "start": 22.515,
+    "end": 23.008
+  },
+  {
+    "id": "w61",
+    "text": "est",
+    "start": 23.008,
+    "end": 23.254
+  },
+  {
+    "id": "w62",
+    "text": "loin.",
+    "start": 23.254,
+    "end": 23.5
+  },
+  {
+    "id": "w63",
+    "text": "Une",
+    "start": 23.8,
+    "end": 24.038
+  },
+  {
+    "id": "w64",
+    "text": "carte",
+    "start": 24.038,
+    "end": 24.277
+  },
+  {
+    "id": "w65",
+    "text": "du",
+    "start": 24.277,
+    "end": 24.515
+  },
+  {
+    "id": "w66",
+    "text": "monde,",
+    "start": 24.515,
+    "end": 24.754
+  },
+  {
+    "id": "w67",
+    "text": "dessinée",
+    "start": 24.754,
+    "end": 25.469
+  },
+  {
+    "id": "w68",
+    "text": "en",
+    "start": 25.469,
+    "end": 25.708
+  },
+  {
+    "id": "w69",
+    "text": "quelques",
+    "start": 25.708,
+    "end": 26.185
+  },
+  {
+    "id": "w70",
+    "text": "secondes.",
+    "start": 26.185,
+    "end": 26.9
+  }
+]

@@ -21,6 +21,7 @@ import {
   pickVoxtralVoice,
   resolveVoiceId,
   synthesizeVoxtral,
+  mistralApiBase,
   transcribeWav,
   _resetNpxResolutionWarnForTests,
 } from "./tts.mjs";
@@ -345,5 +346,59 @@ test("synthesizeVoxtral decodes base64 audio and surfaces HTTP errors", async ()
     rmSync(dir, { recursive: true, force: true });
     if (saved === undefined) delete process.env.MISTRAL_API_KEY;
     else process.env.MISTRAL_API_KEY = saved;
+  }
+});
+
+test("synthesizeVoxtral keeps api.mistral.ai by default and honors $MISTRAL_API_BASE", async () => {
+  const savedKey = process.env.MISTRAL_API_KEY;
+  const savedBase = process.env.MISTRAL_API_BASE;
+  const dir = mkdtempSync(join(tmpdir(), "hf-voxtral-base-"));
+  try {
+    process.env.MISTRAL_API_KEY = "k";
+
+    // Unset: the public Mistral endpoint, unchanged.
+    delete process.env.MISTRAL_API_BASE;
+    assert.equal(mistralApiBase(), "https://api.mistral.ai");
+    let sent;
+    await synthesizeVoxtral(
+      { text: "hi", voiceId: "fr_marie_neutral", wavAbs: join(dir, "default.mp3") },
+      {
+        fetch: async (url) => {
+          sent = url;
+          return {
+            ok: true,
+            json: async () => ({ audio_data: Buffer.from("ID3").toString("base64") }),
+          };
+        },
+      },
+    );
+    assert.equal(sent, "https://api.mistral.ai/v1/audio/speech");
+
+    // Set: every call goes to the configured base, with trailing slashes removed.
+    process.env.MISTRAL_API_BASE = "http://mistral-proxy.internal:8098///";
+    assert.equal(mistralApiBase(), "http://mistral-proxy.internal:8098");
+    await synthesizeVoxtral(
+      { text: "hi", voiceId: "fr_marie_neutral", wavAbs: join(dir, "proxied.mp3") },
+      {
+        fetch: async (url) => {
+          sent = url;
+          return {
+            ok: true,
+            json: async () => ({ audio_data: Buffer.from("ID3").toString("base64") }),
+          };
+        },
+      },
+    );
+    assert.equal(sent, "http://mistral-proxy.internal:8098/v1/audio/speech");
+
+    // A value that is not an absolute http(s) URL is refused rather than concatenated.
+    process.env.MISTRAL_API_BASE = "api.mistral.ai";
+    assert.throws(() => mistralApiBase(), /MISTRAL_API_BASE/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    if (savedKey === undefined) delete process.env.MISTRAL_API_KEY;
+    else process.env.MISTRAL_API_KEY = savedKey;
+    if (savedBase === undefined) delete process.env.MISTRAL_API_BASE;
+    else process.env.MISTRAL_API_BASE = savedBase;
   }
 });
