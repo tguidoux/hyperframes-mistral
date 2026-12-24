@@ -12,11 +12,16 @@ removes the discovery work.
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | "Raw footage" (« vidéos brutes ») | A file or URL given in the task. Otherwise there is none: write a 25–40 s French script and generate the voice (step 2). Don't search the disk for it.                                                                                       |
 | Style sheet (« fiche de style »)  | A file given in the task. Otherwise [../DESIGN.md](../DESIGN.md): ground `#f6f5f1`, ink `#1a1a1a`, accents `#1a7a0a` / `#d97706`, Inter + IBM Plex Mono, 1 px borders, 12 px radius, no shadows. Expose colours and fonts as root variables. |
-| Topic                             | Pick one at random from a seeded list (seed = the request date) and say which one you picked.                                                                                                                                                |
+| Topic                             | Pick one at random from [topics.txt](topics.txt), seeded with the request date. Skip topics that already have a `reels/<slug>/` folder, and say which one you picked.                                                                        |
 | Format                            | 1080×1920, 30 fps, 25–40 s, French.                                                                                                                                                                                                          |
 | Project folder                    | `reels/<slug>/`. The MP4 goes to `export/reel-<slug>.mp4`. Both `export/` and `reels/*/snapshots/` are git-ignored.                                                                                                                          |
 | Live preview before the render    | Start it, give the URL and the snapshot list in a message, then continue unless someone answers.                                                                                                                                             |
 | Upload                            | opens3, `s3://public/swarm/reels/reel-<slug>.mp4` (step 7).                                                                                                                                                                                  |
+
+## 0. Branch
+
+Base your work branch on `main`. If `main` doesn't have this file or the `reels/` ignore
+rules yet, add the ignore block shown in step 8 to `.gitignore` in your own PR.
 
 ## 1. Environment (set this once, in every shell)
 
@@ -51,7 +56,8 @@ hf() { node /home/agent/tguidoux/hyperframes-mistral/skills/hyperframes/scripts/
 - Copy the working implementation in `reels/bee-language/scripts/make-voiceover.mjs` (TTS,
   transcription and word spreading) and `scripts/build-captions.mjs` (caption groups). If the task
   provides raw audio, skip the TTS call and transcribe that file instead.
-- Normalise the voice with `hf normalize-audio --target voiceover --lufs=-16 --write`.
+- Normalise the voice once `index.html` exists (step 3). Before that, the command fails with "No
+  composition found": `hf normalize-audio --target voiceover --lufs=-16 --write`.
 
 ## 3. Composition patterns that pass `lint` and `check` the first time
 
@@ -67,7 +73,8 @@ hf() { node /home/agent/tguidoux/hyperframes-mistral/skills/hyperframes/scripts/
   keep the bottom edge at y ≤ 1240, the box at most about 760 px wide and centred near x 450
   (TikTok's rail below y 840). Use a dark box at opacity 0.9 or more, a highlighted word such as
   `#8be28a`, and at least 4.5:1 contrast.
-- Keep labels at 28 px or more and titles inside x 120–888. Keep a dark element on screen right
+- Keep labels at 28 px or more. Titles stay inside x 120–888, and **inside x 120–780 above
+  y 560** (TikTok). For example, use `left:120px; right:300px` with titles of about 76 px. Keep a dark element on screen right
   up to each seam: a frame that is all ground colour gets flagged as a blank span.
 - `data-duration` of the `<audio>` element is the measured duration (`ffprobe`).
 
@@ -115,6 +122,13 @@ Never print, log or commit the key.
 
 - Open a PR with `reels/<slug>/`: the source, `script.txt`, `assets/voiceover.mp3`,
   `assets/transcript.json`, the scripts, and a README that lists the assumptions. Don't commit the MP4.
-  The root `.gitignore` ignores `compositions/`, so add `!reels/*/compositions/` if it isn't there yet.
+  The root `.gitignore` ignores `compositions/`. If `main` doesn't have this block yet, add it:
+
+  ```gitignore
+  reels/*/snapshots/
+  export/
+  !reels/*/compositions/
+  ```
+
 - The final answer gives the topic, the assumptions, the preview URL and port, the snapshots, the MP4
   path, the PR URL and the public opens3 URL.

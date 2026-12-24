@@ -1,0 +1,20 @@
+# One topic per line: "slug | French title". A reel agent picks one with the request date as seed
+# and skips any slug that already has a reels/<slug>/ folder.
+bee-language | Le langage des abeilles
+pisa-tower | La tour de Pise ne tombera pas
+octopus-brains | Les neuf cerveaux de la pieuvre
+tardigrades | Le tardigrade, l'animal indestructible
+banana-radioactive | La banane est radioactive
+moon-drift | La Lune s'éloigne de la Terre
+honey-forever | Le miel ne périme jamais
+lightning-glass | Quand la foudre fabrique du verre
+eiffel-grows | La tour Eiffel grandit l'été
+coral-sunscreen | Les coraux et la crème solaire
+time-zones-china | Un seul fuseau horaire pour toute la Chine
+blue-whale-heart | Le cœur de la baleine bleue
+paper-fold-moon | Plier une feuille jusqu'à la Lune
+crows-faces | Les corbeaux se souviennent des visages
+sahara-green | Quand le Sahara était vert
+pluto-orbit | Pluton n'a pas fini un tour du Soleil
+sloth-swim | Le paresseux, champion de natation
+salt-roads | Le sel, l'or blanc des routes antiques
